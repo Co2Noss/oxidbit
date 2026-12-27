@@ -2666,12 +2666,13 @@ mod tests {
         assert_eq!(t.total_bytes, all_bytes);
 
         // Pause, then restore a full level set the way the backend does on restart.
+        // Levels are indexed by the torrent's file order, which can differ from
+        // alphabetical order between platforms (directory read order).
         manager.pause(id).await.unwrap();
-        let restored = [
-            FilePriority::VeryLow,
-            FilePriority::Normal,
-            FilePriority::VeryHigh,
-        ];
+        let mut restored = vec![FilePriority::Normal; view.files.len()];
+        restored[ia] = FilePriority::VeryLow;
+        restored[ib] = FilePriority::Normal;
+        restored[ic] = FilePriority::VeryHigh;
         manager.set_file_priorities(id, &restored).unwrap();
         let snap = manager.snapshot().await;
         let t = snap.torrents.iter().find(|t| t.id == id).unwrap();
