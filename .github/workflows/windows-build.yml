@@ -146,9 +146,17 @@ jobs:
           if (-not (Test-Path $exe)) {
             throw "Installed oxidbit.exe not found in $dir"
           }
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "Installed oxidbit.exe --version failed with exit code $LASTEXITCODE"
+          $verOut = Join-Path $env:RUNNER_TEMP 'oxidbit-installed-version.out'
+          $verErr = Join-Path $env:RUNNER_TEMP 'oxidbit-installed-version.err'
+          $ver = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $verOut -RedirectStandardError $verErr
+          Get-Content $verOut
+          if ($ver.ExitCode -ne 0) {
+            if (Test-Path $verErr) { Get-Content $verErr }
+            throw "Installed oxidbit.exe --version failed with exit code $($ver.ExitCode)"
+          }
+          $verText = (Get-Content $verOut -Raw).Trim()
+          if ($verText -ne "oxidbit ${{ steps.version.outputs.version }}") {
+            throw "Installed oxidbit.exe --version printed '$verText', expected 'oxidbit ${{ steps.version.outputs.version }}'"
           }
           if (Get-Process -Name 'oxidbit' -ErrorAction SilentlyContinue) {
             throw "Installer relaunched oxidbit.exe despite /launch=0"
