@@ -244,14 +244,14 @@ fn draw_switch(ui: &Ui, rect: Rect, on: bool, hovered: bool) {
     let p = ui.painter();
     let track = if on {
         if hovered {
-            Color32::from_rgb(33, 134, 128)
+            Color32::from_rgb(255, 106, 38)
         } else {
-            TEAL_DIM
+            ACCENT
         }
     } else if hovered {
-        Color32::from_rgb(32, 47, 62)
+        PANEL2
     } else {
-        Color32::from_rgb(25, 38, 51)
+        PANEL
     };
     p.rect_filled(rect, CornerRadius::same(10), track);
     if !on {
@@ -270,11 +270,7 @@ fn draw_switch(ui: &Ui, rect: Rect, on: bool, hovered: bool) {
     p.circle_filled(
         Pos2::new(kx, rect.center().y),
         7.0,
-        if on {
-            Color32::from_rgb(235, 255, 252)
-        } else {
-            TEXT_SOFT
-        },
+        if on { WHITE } else { TEXT_SOFT },
     );
 }
 
@@ -327,7 +323,7 @@ fn source_row(ui: &mut Ui, width: f32, s: &BlockSourceUi, actions: &mut Vec<UiAc
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let p = ui.painter().clone();
     let (bg, border) = if resp.hovered() {
-        (Color32::from_rgb(15, 24, 33), BORDER)
+        (HOVER, BORDER)
     } else {
         (PANEL3, BORDER_SOFT)
     };

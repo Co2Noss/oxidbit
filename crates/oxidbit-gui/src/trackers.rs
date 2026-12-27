@@ -200,14 +200,14 @@ fn draw_switch(ui: &Ui, rect: Rect, on: bool, hovered: bool) {
     let p = ui.painter();
     let track = if on {
         if hovered {
-            Color32::from_rgb(33, 134, 128)
+            Color32::from_rgb(255, 106, 38)
         } else {
-            TEAL_DIM
+            ACCENT
         }
     } else if hovered {
-        Color32::from_rgb(32, 47, 62)
+        PANEL2
     } else {
-        Color32::from_rgb(25, 38, 51)
+        PANEL
     };
     p.rect_filled(rect, CornerRadius::same(10), track);
     if !on {
@@ -226,11 +226,7 @@ fn draw_switch(ui: &Ui, rect: Rect, on: bool, hovered: bool) {
     p.circle_filled(
         Pos2::new(kx, rect.center().y),
         7.0,
-        if on {
-            Color32::from_rgb(235, 255, 252)
-        } else {
-            TEXT_SOFT
-        },
+        if on { WHITE } else { TEXT_SOFT },
     );
 }
 
@@ -239,9 +235,9 @@ fn source_row(ui: &mut Ui, width: f32, s: &TrackerSourceUi, actions: &mut Vec<Ui
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let p = ui.painter().clone();
     let (bg, border) = if resp.hovered() {
-        (Color32::from_rgb(15, 24, 33), BORDER)
+        (HOVER, BORDER)
     } else {
-        (PANEL3, BORDER_SOFT)
+        (PANEL3, BORDER)
     };
     p.rect_filled(rect, CornerRadius::same(7), bg);
     p.rect_stroke(
@@ -581,7 +577,7 @@ fn hosts_card(ui: &mut Ui, t: &TrackersUi) {
                     Pos2::new(rect.left() + 4.0, rect.bottom() - 6.0),
                     Vec2::new(w - 8.0, 2.5),
                 );
-                p.rect_filled(bar, CornerRadius::same(1), Color32::from_rgb(22, 33, 44));
+                p.rect_filled(bar, CornerRadius::same(1), MISSING);
                 let fw = (bar.width() * (h.count as f32 / max as f32)).max(5.0);
                 p.rect_filled(
                     Rect::from_min_size(bar.min, Vec2::new(fw.min(bar.width()), 2.5)),
@@ -609,10 +605,11 @@ fn info_card(ui: &mut Ui, t: &TrackersUi) {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("HOW LISTS WORK").font(f_semi(10.0)).color(FAINT));
             ui.add_space(7.0);
-            let steps: [(&str, String); 4] = [
+            let steps: [(&str, String); 5] = [
                 ("Sources", format!("Enabled lists are fetched from GitHub. Refresh happens automatically every {} hours.", t.auto_refresh_hours.max(1))),
                 ("Merging", "Every source is parsed, normalized, and de-duplicated. HTTP, HTTPS, and UDP trackers are kept.".to_owned()),
                 ("New torrents", "The merged list is attached to each new magnet or .torrent when it is added. Running torrents keep their original tracker set.".to_owned()),
+                ("Per-torrent trackers", "Open a torrent and select the Trackers tab to see each tracker's Working or Error status, seeds, peers, supplied peer addresses and next announce timer. Trackers reannounce automatically on their timer; right-click one tracker to reannounce it, right-click a torrent row for all trackers of selected torrents, or use Reannounce All in the Trackers tab.".to_owned()),
                 ("VPN gate", "Tracker requests go through the torrent engine, so they also wait for a verified VPN route.".to_owned()),
             ];
             for (i, (title, body)) in steps.iter().enumerate() {

@@ -866,7 +866,7 @@ fn mode_option(
     let hovered = resp.hovered();
     let p = ui.painter().clone();
     let (bg, border) = if selected {
-        (Color32::from_rgb(15, 34, 39), TEAL_DIM)
+        (ACCENT_SOFT, ACCENT_BORDER)
     } else if hovered {
         (HOVER, BORDER_STRONG)
     } else {

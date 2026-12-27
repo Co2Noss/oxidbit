@@ -1289,6 +1289,7 @@ impl Session {
         } = add_res;
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
+        let tracker_monitor = tracker_comms::TrackerCommsMonitor::new();
 
         let make_peer_rx = || {
             self.make_peer_rx(
@@ -1298,6 +1299,7 @@ impl Session {
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
                 private,
+                tracker_monitor.clone(),
             )
         };
 
@@ -1408,6 +1410,7 @@ impl Session {
                 trackers: trackers.into_iter().collect(),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
+                tracker_monitor: tracker_monitor.clone(),
                 storage_factory,
                 options: ManagedTorrentOptions {
                     force_tracker_interval: opts.force_tracker_interval,
@@ -1586,10 +1589,12 @@ impl Session {
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
+            t.shared().tracker_monitor.clone(),
         )
     }
 
     // Get a peer stream from both DHT and trackers.
+    #[allow(clippy::too_many_arguments)]
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
@@ -1598,6 +1603,7 @@ impl Session {
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
+        tracker_monitor: tracker_comms::TrackerCommsMonitor,
     ) -> Option<PeerStream> {
         let dht_rx = if is_private {
             None
@@ -1642,6 +1648,7 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
+            tracker_monitor,
         );
 
         let initial_peers_rx = if initial_peers.is_empty() {

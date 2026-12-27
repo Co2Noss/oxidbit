@@ -68,6 +68,13 @@ pub(crate) fn country_for_address(address: &str) -> Option<PeerCountry> {
     country_for_ip(parse_peer_ip(address)?)
 }
 
+/// Resolve an IP address, an `IP:port` socket address, or a bare IPv6
+/// address to a country. Returns `None` for private, reserved or unlisted
+/// addresses.
+pub fn lookup_country(address: &str) -> Option<PeerCountry> {
+    country_for_address(address)
+}
+
 fn parse_peer_ip(address: &str) -> Option<IpAddr> {
     let address = address.trim();
     if address.is_empty() {

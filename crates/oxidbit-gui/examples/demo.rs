@@ -83,6 +83,153 @@ fn make_pieces(total: usize, progress: f32, seed: u64) -> Vec<u8> {
     pieces
 }
 
+fn idle_tracker(url: &str) -> TrackerUi {
+    TrackerUi {
+        url: url.to_owned(),
+        status: TrackerStatusUi::Idle,
+        last_attempt_unix: None,
+        last_success_unix: None,
+        next_announce_unix: None,
+        interval_secs: None,
+        seeds: None,
+        peers: None,
+        downloaded: None,
+        peers_returned: None,
+        last_error: None,
+    }
+}
+
+/// Curated tracker rows for the default selected torrent (Ubuntu, id 7).
+/// Three working trackers, one HTTP error and one announce in progress.
+fn sample_ubuntu_trackers(now: u64) -> (Vec<String>, Vec<TrackerUi>) {
+    let rows = vec![
+        TrackerUi {
+            url: "udp://tracker.opentrackr.org:1337/announce".into(),
+            status: TrackerStatusUi::Working,
+            last_attempt_unix: Some(now.saturating_sub(180)),
+            last_success_unix: Some(now.saturating_sub(180)),
+            next_announce_unix: Some(now + 1_620),
+            interval_secs: Some(1_800),
+            seeds: Some(128),
+            peers: Some(42),
+            downloaded: Some(184_320),
+            peers_returned: Some(50),
+            last_error: None,
+        },
+        TrackerUi {
+            url: "udp://open.stealth.si:80/announce".into(),
+            status: TrackerStatusUi::Working,
+            last_attempt_unix: Some(now.saturating_sub(90)),
+            last_success_unix: Some(now.saturating_sub(90)),
+            next_announce_unix: Some(now + 810),
+            interval_secs: Some(900),
+            seeds: Some(64),
+            peers: Some(18),
+            downloaded: Some(92_441),
+            peers_returned: Some(40),
+            last_error: None,
+        },
+        TrackerUi {
+            url: "https://tracker.torrent.eu.org:443/announce".into(),
+            status: TrackerStatusUi::Working,
+            last_attempt_unix: Some(now.saturating_sub(420)),
+            last_success_unix: Some(now.saturating_sub(420)),
+            next_announce_unix: Some(now + 1_380),
+            interval_secs: Some(1_800),
+            seeds: Some(37),
+            peers: Some(11),
+            downloaded: Some(51_208),
+            peers_returned: Some(30),
+            last_error: None,
+        },
+        TrackerUi {
+            url: "http://tracker.openbittorrent.com:80/announce".into(),
+            status: TrackerStatusUi::Error,
+            last_attempt_unix: Some(now.saturating_sub(5)),
+            last_success_unix: None,
+            next_announce_unix: Some(now + 45),
+            interval_secs: None,
+            seeds: None,
+            peers: None,
+            downloaded: None,
+            peers_returned: None,
+            last_error: Some("HTTP 503 Service Unavailable".into()),
+        },
+        TrackerUi {
+            url: "udp://exodus.desync.com:6969/announce".into(),
+            status: TrackerStatusUi::Announcing,
+            last_attempt_unix: Some(now.saturating_sub(2)),
+            last_success_unix: None,
+            next_announce_unix: None,
+            interval_secs: None,
+            seeds: None,
+            peers: None,
+            downloaded: None,
+            peers_returned: None,
+            last_error: None,
+        },
+    ];
+    (rows.iter().map(|row| row.url.clone()).collect(), rows)
+}
+
+/// Deterministic tracker status rows for the other demo torrents.
+fn sample_tracker_details(
+    id: usize,
+    state: TorrentStateUi,
+    trackers: &[String],
+    now: u64,
+) -> Vec<TrackerUi> {
+    if matches!(state, TorrentStateUi::Paused | TorrentStateUi::Completed) {
+        return trackers.iter().map(|url| idle_tracker(url)).collect();
+    }
+    let base_seeds = 24 + ((id as u32 * 37) % 110);
+    let base_peers = 8 + ((id as u32 * 13) % 40);
+    trackers
+        .iter()
+        .enumerate()
+        .map(|(i, url)| {
+            // One failed tracker on every second active torrent; all others work.
+            if i == 2 && id % 2 == 0 {
+                let last_success = now.saturating_sub(1_920);
+                return TrackerUi {
+                    url: url.clone(),
+                    status: TrackerStatusUi::Error,
+                    last_attempt_unix: Some(now.saturating_sub(8)),
+                    last_success_unix: Some(last_success),
+                    next_announce_unix: Some(now + 40),
+                    interval_secs: Some(1_800),
+                    seeds: Some(base_seeds / 2),
+                    peers: Some(base_peers / 2),
+                    downloaded: Some(18_400 + id as u64 * 211),
+                    peers_returned: Some(12),
+                    last_error: Some(if url.starts_with("http") {
+                        "HTTP 503 Service Unavailable".into()
+                    } else {
+                        "UDP announce failed: request timed out".into()
+                    }),
+                };
+            }
+            let elapsed = 45 + (i as u64 * 23) % 120;
+            let interval: u64 = if i % 2 == 0 { 1_800 } else { 900 };
+            let seeds = base_seeds + i as u32 * 7;
+            let peers = base_peers + i as u32 * 3;
+            TrackerUi {
+                url: url.clone(),
+                status: TrackerStatusUi::Working,
+                last_attempt_unix: Some(now.saturating_sub(elapsed)),
+                last_success_unix: Some(now.saturating_sub(elapsed)),
+                next_announce_unix: Some(now + interval.saturating_sub(elapsed)),
+                interval_secs: Some(interval),
+                seeds: Some(seeds),
+                peers: Some(peers),
+                downloaded: Some(24_000 + id as u64 * 733 + i as u64 * 97),
+                peers_returned: Some(peers + 6 + i as u32),
+                last_error: None,
+            }
+        })
+        .collect()
+}
+
 fn sample_peers() -> Vec<PeerUi> {
     vec![
         PeerUi {
@@ -96,6 +243,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(0.9),
             downloaded: 512 * 1024 * 1024,
             uploaded: 148 * 1024 * 1024,
+            progress: Some(0.74),
             is_seed: Some(false),
         },
         PeerUi {
@@ -109,6 +257,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(1.1),
             downloaded: 890 * 1024 * 1024,
             uploaded: 210 * 1024 * 1024,
+            progress: Some(0.52),
             is_seed: Some(false),
         },
         PeerUi {
@@ -122,6 +271,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(0.4),
             downloaded: 1_240 * 1024 * 1024,
             uploaded: 96 * 1024 * 1024,
+            progress: Some(1.0),
             is_seed: Some(true),
         },
         PeerUi {
@@ -135,6 +285,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(0.2),
             downloaded: 305 * 1024 * 1024,
             uploaded: 41 * 1024 * 1024,
+            progress: Some(0.88),
             is_seed: Some(false),
         },
         PeerUi {
@@ -145,6 +296,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(0.0),
             downloaded: 465 * 1024 * 1024,
             uploaded: 12 * 1024 * 1024,
+            progress: Some(0.31),
             is_seed: Some(false),
         },
         PeerUi {
@@ -158,6 +310,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(0.0),
             downloaded: 208 * 1024 * 1024,
             uploaded: 33 * 1024 * 1024,
+            progress: Some(1.0),
             is_seed: Some(true),
         },
         PeerUi {
@@ -171,6 +324,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(0.0),
             downloaded: 64 * 1024 * 1024,
             uploaded: 4 * 1024 * 1024,
+            progress: Some(0.06),
             is_seed: Some(false),
         },
         PeerUi {
@@ -184,6 +338,7 @@ fn sample_peers() -> Vec<PeerUi> {
             upload_bps: mibps(0.0),
             downloaded: 18 * 1024 * 1024,
             uploaded: 0,
+            progress: None,
             is_seed: None,
         },
     ]
@@ -220,7 +375,13 @@ fn torrent(
     let sampled = total_pieces.min(1500) as usize;
     let pieces = make_pieces(sampled, progress, id as u64 + 9);
     let pieces_have = ((total_pieces as f32) * progress.clamp(0.0, 1.0)).round() as u32;
-    let trackers = base_trackers().into_iter().take(8 + (id % 3)).collect();
+    let (trackers, tracker_details) = if id == 7 {
+        sample_ubuntu_trackers(now)
+    } else {
+        let trackers: Vec<String> = base_trackers().into_iter().take(8 + (id % 3)).collect();
+        let details = sample_tracker_details(id, state, &trackers, now);
+        (trackers, details)
+    };
     TorrentUi {
         id,
         info_hash: info_hash_override
@@ -244,6 +405,7 @@ fn torrent(
         total_pieces,
         pieces_have,
         trackers,
+        tracker_details,
         files: files
             .into_iter()
             .enumerate()
@@ -254,6 +416,20 @@ fn torrent(
                 included: true,
             })
             .collect(),
+        self_peer: Some(PeerUi {
+            address: "186.247.175.112:51413".into(),
+            client: Some(format!("OxidBit {}", env!("CARGO_PKG_VERSION"))),
+            country: Some(PeerCountryUi {
+                code: "BR".into(),
+                name: "Brazil".into(),
+            }),
+            download_bps: mibps(down_mib),
+            upload_bps: mibps(up_mib),
+            downloaded,
+            uploaded,
+            progress: Some(progress.clamp(0.0, 1.0)),
+            is_seed: None,
+        }),
         peers_detail: if id == 7 {
             sample_peers()
         } else {
@@ -527,6 +703,91 @@ fn sample_peerblock() -> PeerBlockUi {
         test_blocked: Some(true),
         test_sources: vec!["OxidBit Reserved & Bogon (generated)".to_owned()],
     }
+}
+
+/// Demo version newer than the running crate version, even after a release
+/// bumps the minor version (for example 0.1.0 -> 0.2.0, 0.2.0 -> 0.3.0).
+fn next_minor_version(current: &str) -> String {
+    let raw = current.trim().trim_start_matches(['v', 'V']);
+    let mut parts = raw.split('.');
+    let major = parts.next().and_then(|part| part.parse::<u64>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+    match (major, minor) {
+        (Some(major), Some(minor)) => format!("{}.{}.0", major, minor.saturating_add(1)),
+        _ => "0.2.0".to_owned(),
+    }
+}
+
+fn sample_update(now: u64) -> UpdateUi {
+    let current = env!("CARGO_PKG_VERSION").to_owned();
+    let latest = next_minor_version(&current);
+    let mut update = UpdateUi {
+        current_version: current.clone(),
+        status: UpdateStatusUi::Available,
+        latest_version: Some(latest.clone()),
+        release_url: Some(format!(
+            "https://github.com/Co2Noss/oxidbit/releases/tag/v{latest}"
+        )),
+        notes: "In this release:\n- Updates come from GitHub Releases.\n- New Windows installer with Start Menu and desktop shortcuts.\n- Custom title bar with minimize, maximize and close buttons.\n- Only one copy of OxidBit can run at a time.\n- Country flags and your own client row in Peers.".to_owned(),
+        published_at: Some("2026-12-27T00:00:00Z".to_owned()),
+        asset_name: Some(format!("OxidBit-Setup-{latest}.exe")),
+        asset_size: Some(18_500_000),
+        downloaded_bytes: 0,
+        progress: 0.0,
+        error: None,
+        last_checked_unix: Some(now.saturating_sub(120)),
+        installer_ready: false,
+        exit_requested: false,
+    };
+    match std::env::var("OXIDBIT_DEMO_UPDATE")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "ready" => {
+            update.status = UpdateStatusUi::ReadyToInstall;
+            update.installer_ready = true;
+            update.downloaded_bytes = 18_500_000;
+            update.progress = 1.0;
+        }
+        "downloading" => {
+            update.status = UpdateStatusUi::Downloading;
+            update.downloaded_bytes = 7_400_000;
+            update.progress = 7_400_000.0 / 18_500_000.0;
+        }
+        "uptodate" => {
+            update.status = UpdateStatusUi::UpToDate;
+            update.latest_version = Some(current);
+            update.release_url =
+                Some("https://github.com/Co2Noss/oxidbit/releases/latest".to_owned());
+            update.notes.clear();
+            update.asset_name = None;
+            update.asset_size = None;
+        }
+        "error" => {
+            update.status = UpdateStatusUi::Error;
+            update.error = Some(
+                "Could not download update from GitHub: connection timed out.".to_owned(),
+            );
+        }
+        "idle" => {
+            update.status = UpdateStatusUi::Idle;
+            update.latest_version = None;
+            update.release_url = None;
+            update.notes.clear();
+            update.asset_name = None;
+            update.asset_size = None;
+            update.last_checked_unix = None;
+        }
+        "installing" => {
+            update.status = UpdateStatusUi::Installing;
+            update.installer_ready = true;
+            update.downloaded_bytes = 18_500_000;
+            update.progress = 1.0;
+        }
+        _ => {}
+    }
+    update
 }
 
 fn demo_model() -> UiModel {
@@ -871,6 +1132,18 @@ fn demo_model() -> UiModel {
     if std::env::var("OXIDBIT_DEMO_EMPTY").is_ok() {
         torrents_out.clear();
         running = false;
+        vpn.gate_open = false;
+        vpn.checking = false;
+        vpn.adapter_name = None;
+        vpn.adapter_ip = None;
+        vpn.exit_ip = None;
+        vpn.exit_org = None;
+        vpn.exit_country = None;
+        vpn.exit_asn = None;
+        vpn.wireguard_connected = false;
+        vpn.leak_guard_armed = false;
+        vpn.external_ip = None;
+        vpn.external_ip_source = ExternalIpSourceUi::Unknown;
     }
     checks.clear();
 
@@ -889,6 +1162,12 @@ fn demo_model() -> UiModel {
     }
 
     let dht_nodes = if running { 489 } else { 0 };
+    let mut peerblock = sample_peerblock();
+    if !running {
+        peerblock.engine_active = false;
+        peerblock.blocked_incoming = 0;
+        peerblock.blocked_outgoing = 0;
+    }
     UiModel {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         vpn,
@@ -915,13 +1194,14 @@ fn demo_model() -> UiModel {
         },
         speed_history: sample_history(),
         trackers: sample_trackers(),
-        peerblock: sample_peerblock(),
+        peerblock,
         settings,
         platform: PlatformUi {
             is_admin: true,
             magnet_handler_registered: true,
             torrent_handler_registered: true,
         },
+        update: sample_update(now),
         notices,
         settings_rev: 1,
     }
@@ -1073,10 +1353,11 @@ fn usage() {
          \x20 cargo run -p oxidbit-gui --example demo -- --size 1180x720 --screenshot <file.png>\n\
          \n\
          Environment:\n\
-         \x20 OXIDBIT_DEMO_VIEW=transfers|vpn|peerblock|trackers|settings|add\n\
+         \x20 OXIDBIT_DEMO_VIEW=transfers|vpn|peerblock|trackers|statistics|settings|add\n\
          \x20 OXIDBIT_DEMO_TAB=general|speedgraph|pieces|peers|trackers|files\n\
          \x20 OXIDBIT_DEMO_MODAL=remove       open the remove confirmation modal\n\
          \x20 OXIDBIT_DEMO_VPN=closed      show the closed-gate state\n\
+         \x20 OXIDBIT_DEMO_UPDATE=available|ready|downloading|uptodate|error|idle|installing\n\
          \x20 OXIDBIT_DEMO_TOASTS=1        show sample toasts\n\
          \x20 OXIDBIT_DEMO_EMPTY=1         show the empty transfers state"
     );
@@ -1145,6 +1426,7 @@ fn main() -> eframe::Result {
             ("vpn", "vpn-gate.png"),
             ("peerblock", "peerblocker.png"),
             ("trackers", "trackers.png"),
+            ("statistics", "statistics.png"),
             ("settings", "settings.png"),
             ("add", "add-modal.png"),
         ] {
@@ -1165,6 +1447,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("OxidBit")
             .with_app_id("OxidBit")
+            .with_icon(window_icon())
+            .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size(window_size)
             .with_min_inner_size([1180.0, 720.0]),
         ..Default::default()
@@ -1195,4 +1480,20 @@ fn main() -> eframe::Result {
             }
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_minor_version;
+
+    #[test]
+    fn demo_update_version_stays_newer_after_a_version_bump() {
+        assert_eq!(next_minor_version("0.1.0"), "0.2.0");
+        assert_eq!(next_minor_version("0.2.0"), "0.3.0");
+        assert_eq!(next_minor_version("v1.9.4"), "1.10.0");
+        assert_ne!(
+            next_minor_version(env!("CARGO_PKG_VERSION")),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 }

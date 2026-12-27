@@ -8,8 +8,13 @@
 //! * Native file/folder pickers, Explorer and URL launching, NordVPN detection.
 //! * Small pure helpers: magnet argument extraction and human-readable
 //!   byte/speed/ETA/ratio formatting.
-//! * A single-instance forwarder on `127.0.0.1:47823` that accepts `magnet:`
-//!   lines and existing `.torrent` file paths from other local OxidBit processes.
+//! * A single-instance guard: a Windows named mutex (`Global\OxidBit.SingleInstance`,
+//!   with a `Local\OxidBit.SingleInstance` fallback if the global name is denied)
+//!   guarantees one GUI copy, and a local forwarder on `127.0.0.1:47823` sends
+//!   `magnet:` links and existing `.torrent` file paths from later launches to the
+//!   primary process. New builds answer a short handshake; older builds without the
+//!   handshake are recognized by a running `oxidbit.exe` window. A second launch
+//!   also restores and focuses the primary window.
 //!
 //! Registry helpers touch only `HKEY_CURRENT_USER\Software\Classes`. They mark
 //! the keys they create with `OxidBitOwned = "1"` so unregistering never removes
@@ -29,6 +34,22 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HWND,
+    LPARAM, SetLastError,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindow,
+    GetWindowThreadProcessId, GW_OWNER, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+    SW_RESTORE, SW_SHOW,
+};
 
 use thiserror::Error;
 use winreg::RegKey;
@@ -43,6 +64,12 @@ pub const SINGLE_INSTANCE_PORT: u16 = 47823;
 
 const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47823";
 
+/// Machine-wide named mutex that makes GUI startup race-safe and exclusive.
+const SINGLE_INSTANCE_MUTEX: &str = "Global\\OxidBit.SingleInstance";
+/// Session-local fallback used only when Windows denies the global name
+/// (for example, a locked-down account without global-object access).
+const SINGLE_INSTANCE_MUTEX_SESSION: &str = "Local\\OxidBit.SingleInstance";
+
 const MAGNET_KEY: &str = r"Software\Classes\magnet";
 const TORRENT_EXT_KEY: &str = r"Software\Classes\.torrent";
 const TORRENT_PROGID: &str = "OxidBit.torrent";
@@ -54,6 +81,11 @@ const MAX_MAGNET_LEN: usize = 8 * 1024;
 const MAX_LINKS_PER_CALL: usize = 32;
 const MAX_QUEUED_LINKS: usize = 256;
 const MAX_FORWARD_BYTES: u64 = 64 * 1024;
+
+/// First line a new build sends before its forwarded magnet/torrent lines.
+const FORWARD_HELLO_LINE: &str = "OXIDBIT-FORWARD/1";
+/// Reply from a new-build listener; older OxidBit builds send nothing.
+const FORWARD_READY_LINE: &str = "OXIDBIT-READY/1";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -706,10 +738,214 @@ pub fn format_ratio(ratio: f64) -> String {
 
 /// Result of trying to become the primary OxidBit process.
 pub enum InstanceRole {
-    /// This process owns the single-instance listener.
+    /// This process owns the single-instance mutex and listener.
     Primary(SingleInstance),
     /// An existing OxidBit process received our magnet arguments; exit now.
     Forwarded,
+}
+
+/// Owning handle for the Windows named mutex. Closing the handle (or exiting
+/// the process) releases the mutex.
+struct NamedMutex {
+    #[cfg(windows)]
+    handle: isize,
+}
+
+impl Drop for NamedMutex {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            CloseHandle(self.handle as HANDLE);
+        }
+    }
+}
+
+fn acquire_named_mutex_named(name: &str) -> io::Result<Option<NamedMutex>> {
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // Windows does not clear the thread's last error on success. Reset it
+        // before CreateMutexW so a stale ERROR_ALREADY_EXISTS cannot make a
+        // freshly created mutex look like an existing one.
+        // SAFETY: SetLastError has no preconditions and affects only this thread.
+        unsafe {
+            SetLastError(0);
+        }
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string for this call.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        if handle.is_null() {
+            // Keep the OS error (access denied or privilege not held) so the
+            // caller can decide whether to forward or try the local fallback.
+            return Err(io::Error::last_os_error());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Ok(None);
+        }
+        Ok(Some(NamedMutex {
+            handle: handle as isize,
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Ok(None)
+    }
+}
+
+#[cfg(windows)]
+static ACTIVATION_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn activate_window_for_process(pid: u32) -> bool {
+    struct Search {
+        pid: u32,
+        hwnd: HWND,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: `lparam` is the valid `&mut Search` passed to EnumWindows
+        // below, and the callback runs synchronously on this thread.
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut owner = 0u32;
+        // SAFETY: `hwnd` is a window handle supplied by EnumWindows.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut owner);
+        }
+        // Only unowned top-level windows: skip dialogs and other owned windows.
+        if owner == search.pid
+            && unsafe { IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() }
+        {
+            search.hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        pid,
+        hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(
+            Some(callback),
+            &mut search as *mut Search as LPARAM,
+        );
+        if search.hwnd.is_null() {
+            return false;
+        }
+        // Only un-minimize a minimized window; do not un-maximize a maximized one.
+        if IsIconic(search.hwnd) != 0 {
+            ShowWindow(search.hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(search.hwnd, SW_SHOW);
+        }
+        BringWindowToTop(search.hwnd);
+        SetForegroundWindow(search.hwnd);
+    }
+    true
+}
+
+/// Bring the primary window forward when another launch reaches us. A launch
+/// during startup can arrive before the window exists, so retry for a while.
+#[cfg(windows)]
+fn request_activation() {
+    if ACTIVATION_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("oxidbit-activate".to_string())
+        .spawn(|| {
+            for _ in 0..150 {
+                if activate_window_for_process(std::process::id()) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            ACTIVATION_PENDING.store(false, Ordering::SeqCst);
+        });
+}
+
+#[cfg(not(windows))]
+fn request_activation() {}
+
+#[cfg(windows)]
+fn process_image_is_oxidbit(pid: u32) -> bool {
+    // SAFETY: documented Win32 calls; the process handle is checked and closed.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut buffer = vec![0u16; 32_768];
+        let mut len = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            buffer.as_mut_ptr(),
+            &mut len,
+        );
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buffer[..len as usize]);
+        Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("oxidbit.exe"))
+    }
+}
+
+/// True when another `oxidbit.exe` process owns a top-level window. Older
+/// builds hold the single-instance port without a mutex or handshake reply;
+/// this check keeps a new launch from treating them as an unrelated listener.
+#[cfg(windows)]
+fn has_running_oxidbit_window() -> bool {
+    struct Search {
+        own_pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: `lparam` is the valid `&mut Search` passed to EnumWindows
+        // below, and the callback runs synchronously on this thread.
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        if search.found {
+            return 0;
+        }
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` is a window handle supplied by EnumWindows.
+        let owned = unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            GetWindow(hwnd, GW_OWNER)
+        };
+        if pid == 0 || pid == search.own_pid || !owned.is_null() {
+            return 1;
+        }
+        if process_image_is_oxidbit(pid) {
+            search.found = true;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        own_pid: std::process::id(),
+        found: false,
+    };
+    // SAFETY: the callback and pointer stay valid for the synchronous call.
+    unsafe {
+        EnumWindows(
+            Some(callback),
+            &mut search as *mut Search as LPARAM,
+        );
+    }
+    search.found
+}
+
+#[cfg(not(windows))]
+fn has_running_oxidbit_window() -> bool {
+    false
 }
 
 /// A running single-instance listener. Incoming magnet links are queued until
@@ -718,13 +954,14 @@ pub struct SingleInstance {
     queue: Arc<Mutex<VecDeque<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    _mutex: Option<NamedMutex>,
 }
 
 impl SingleInstance {
-    /// Bind the fixed single-instance port, or forward magnet arguments to the
+    /// Take the machine-wide single-instance mutex, or forward arguments to the
     /// running instance and return [`InstanceRole::Forwarded`].
     ///
-    /// Only `magnet:` arguments are forwarded. Any other arguments are ignored.
+    /// Only `magnet:` arguments and existing `.torrent` files are forwarded.
     pub fn acquire_or_forward() -> io::Result<InstanceRole> {
         let addr: SocketAddr = SINGLE_INSTANCE_ADDR
             .parse()
@@ -733,11 +970,148 @@ impl SingleInstance {
         Self::acquire_or_forward_at(addr, &args)
     }
 
+    #[cfg(windows)]
     fn acquire_or_forward_at(addr: SocketAddr, args: &[String]) -> io::Result<InstanceRole> {
+        Self::acquire_or_forward_with_fallback(
+            addr,
+            args,
+            SINGLE_INSTANCE_MUTEX,
+            SINGLE_INSTANCE_MUTEX_SESSION,
+            acquire_named_mutex_named,
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn acquire_or_forward_at(addr: SocketAddr, args: &[String]) -> io::Result<InstanceRole> {
+        Self::acquire_or_forward_with_mutex(addr, args, SINGLE_INSTANCE_MUTEX)
+    }
+
+    #[cfg(windows)]
+    fn acquire_or_forward_with_fallback<F>(
+        addr: SocketAddr,
+        args: &[String],
+        global_name: &str,
+        session_name: &str,
+        acquire: F,
+    ) -> io::Result<InstanceRole>
+    where
+        F: Fn(&str) -> io::Result<Option<NamedMutex>>,
+    {
+        match acquire(global_name) {
+            Ok(Some(mutex)) => {
+                Self::primary_or_forward_with_mutex(addr, args, mutex, has_running_oxidbit_window)
+            }
+            Ok(None) => Self::forward_existing(addr, args),
+            Err(err) if is_mutex_permission_error(&err) => {
+                // Windows normally lets a standard user create Global\ mutexes,
+                // but locked-down systems can deny it. Forward to a primary if
+                // one answers; otherwise use the session-local mutex so one
+                // copy can still run in this session.
+                if let Ok(role) = Self::forward_existing(addr, args) {
+                    return Ok(role);
+                }
+                match acquire(session_name)? {
+                    Some(mutex) => Self::primary_or_forward_with_mutex(
+                        addr,
+                        args,
+                        mutex,
+                        has_running_oxidbit_window,
+                    ),
+                    None => Self::forward_existing(addr, args),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(windows)]
+    fn forward_existing(addr: SocketAddr, args: &[String]) -> io::Result<InstanceRole> {
+        match forward_with_retry(addr, args) {
+            Ok(()) => Ok(InstanceRole::Forwarded),
+            Err(err) => Err(io::Error::new(
+                err.kind(),
+                format!("OxidBit is already running, but the running copy did not accept this launch: {err}"),
+            )),
+        }
+    }
+
+    #[cfg(all(windows, test))]
+    fn acquire_or_forward_with_mutex(
+        addr: SocketAddr,
+        args: &[String],
+        mutex_name: &str,
+    ) -> io::Result<InstanceRole> {
+        Self::acquire_or_forward_with_mutex_and_legacy(addr, args, mutex_name, || false)
+    }
+
+    #[cfg(all(windows, test))]
+    fn acquire_or_forward_with_mutex_and_legacy<F>(
+        addr: SocketAddr,
+        args: &[String],
+        mutex_name: &str,
+        legacy_running: F,
+    ) -> io::Result<InstanceRole>
+    where
+        F: Fn() -> bool,
+    {
+        // The named mutex is the source of truth for exclusivity. It is race
+        // safe: exactly one process gets a new mutex handle; all others get
+        // ERROR_ALREADY_EXISTS and forward instead of starting another GUI.
+        match acquire_named_mutex_named(mutex_name)? {
+            Some(mutex) => {
+                Self::primary_or_forward_with_mutex(addr, args, mutex, legacy_running)
+            }
+            None => Self::forward_existing(addr, args),
+        }
+    }
+
+    #[cfg(windows)]
+    fn primary_or_forward_with_mutex<F>(
+        addr: SocketAddr,
+        args: &[String],
+        mutex: NamedMutex,
+        legacy_running: F,
+    ) -> io::Result<InstanceRole>
+    where
+        F: Fn() -> bool,
+    {
         match TcpListener::bind(addr) {
             Ok(listener) => {
                 listener.set_nonblocking(true)?;
-                Ok(InstanceRole::Primary(Self::start_listener(listener)?))
+                Ok(InstanceRole::Primary(Self::start_listener(
+                    listener,
+                    Some(mutex),
+                )?))
+            }
+            Err(_bind_err) => {
+                // New builds answer the hello line. Older builds ignore it and
+                // still accept the forwarded lines, but send no welcome. If no
+                // welcome arrives, only treat the port as an existing OxidBit
+                // when another oxidbit.exe window is running; an unrelated
+                // listener must not block startup.
+                if forward_to(addr, args).is_ok() {
+                    drop(mutex);
+                    return Ok(InstanceRole::Forwarded);
+                }
+                if legacy_running() {
+                    drop(mutex);
+                    return Ok(InstanceRole::Forwarded);
+                }
+                Ok(InstanceRole::Primary(Self::without_listener(Some(mutex))))
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn acquire_or_forward_with_mutex(
+        addr: SocketAddr,
+        args: &[String],
+        _mutex_name: &str,
+    ) -> io::Result<InstanceRole> {
+        match TcpListener::bind(addr) {
+            Ok(listener) => {
+                listener.set_nonblocking(true)?;
+                Ok(InstanceRole::Primary(Self::start_listener(listener, None)?))
             }
             Err(bind_err) => match forward_to(addr, args) {
                 Ok(()) => Ok(InstanceRole::Forwarded),
@@ -751,7 +1125,7 @@ impl SingleInstance {
         }
     }
 
-    fn start_listener(listener: TcpListener) -> io::Result<Self> {
+    fn start_listener(listener: TcpListener, mutex: Option<NamedMutex>) -> io::Result<Self> {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_queue = Arc::clone(&queue);
@@ -762,6 +1136,8 @@ impl SingleInstance {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            // Any second launch, with or without inputs, raises the window.
+                            request_activation();
                             handle_connection(stream, &thread_queue);
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -777,7 +1153,17 @@ impl SingleInstance {
             queue,
             stop,
             thread: Some(handle),
+            _mutex: mutex,
         })
+    }
+
+    fn without_listener(mutex: Option<NamedMutex>) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            _mutex: mutex,
+        }
     }
 
     /// Drain magnet links forwarded by other OxidBit launches since the last poll.
@@ -796,6 +1182,7 @@ impl Drop for SingleInstance {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        // `_mutex` drops after the listener stops, releasing the guard.
     }
 }
 
@@ -832,45 +1219,117 @@ fn forwarded_inputs(args: &[String]) -> Vec<String> {
     out
 }
 
-fn handle_connection(stream: TcpStream, queue: &Arc<Mutex<VecDeque<String>>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    // Bound the bytes a local client can make us read per connection.
-    let reader = BufReader::new(stream.take(MAX_FORWARD_BYTES));
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        let mut items = extract_magnet_links(std::slice::from_ref(&line));
-        if items.is_empty() {
-            if let Some(path) = forwarded_torrent_path(&line) {
-                items.push(path);
-            }
+fn process_forward_line(line: &str, queue: &Arc<Mutex<VecDeque<String>>>) {
+    let owned = line.to_owned();
+    let mut items = extract_magnet_links(std::slice::from_ref(&owned));
+    if items.is_empty() {
+        if let Some(path) = forwarded_torrent_path(line) {
+            items.push(path);
         }
-        if items.is_empty() {
-            continue;
-        }
-        let Ok(mut queue) = queue.lock() else {
-            break;
-        };
-        for item in items {
-            if queue.len() < MAX_QUEUED_LINKS {
-                queue.push_back(item);
-            }
+    }
+    if items.is_empty() {
+        return;
+    }
+    let Ok(mut queue) = queue.lock() else {
+        return;
+    };
+    for item in items {
+        if queue.len() < MAX_QUEUED_LINKS {
+            queue.push_back(item);
         }
     }
 }
 
+fn handle_connection(stream: TcpStream, queue: &Arc<Mutex<VecDeque<String>>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    // Bound the bytes a local client can make us read per connection.
+    let mut reader = BufReader::new(stream.take(MAX_FORWARD_BYTES));
+    let mut first = String::new();
+    match reader.read_line(&mut first) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+    if first.trim_end_matches(['\r', '\n']) == FORWARD_HELLO_LINE {
+        let inner = reader.get_mut();
+        if inner.get_mut().write_all(FORWARD_READY_LINE.as_bytes()).is_err()
+            || inner.get_mut().write_all(b"\n").is_err()
+            || inner.get_mut().flush().is_err()
+        {
+            return;
+        }
+    } else {
+        process_forward_line(first.trim_end_matches(['\r', '\n']), queue);
+    }
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        process_forward_line(&line, queue);
+    }
+}
+
+#[cfg(windows)]
+fn is_mutex_permission_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PRIVILEGE_NOT_HELD as i32
+    )
+}
+
+/// Retry briefly when a second launch races the primary's listener startup.
+fn forward_with_retry(addr: SocketAddr, args: &[String]) -> io::Result<()> {
+    const ATTEMPTS: usize = 6;
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        match forward_to(addr, args) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+                ) && attempt + 1 < ATTEMPTS =>
+            {
+                last = Some(err);
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "forward failed")))
+}
+
 fn forward_to(addr: SocketAddr, args: &[String]) -> io::Result<()> {
     let items = forwarded_inputs(args);
+    // A freshly launched second copy normally has foreground rights. Pass them
+    // on so the running copy can raise its window.
+    #[cfg(windows)]
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))?;
     stream.set_write_timeout(Some(Duration::from_millis(800)))?;
+    stream.write_all(FORWARD_HELLO_LINE.as_bytes())?;
+    stream.write_all(b"\n")?;
     for item in items {
         stream.write_all(item.as_bytes())?;
         stream.write_all(b"\n")?;
     }
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
+    // New builds reply with the welcome line. Older builds send nothing, so a
+    // short timeout is expected when forwarding to a legacy instance.
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut reader = BufReader::new(stream.take(64));
+    let mut welcome = String::new();
+    reader.read_line(&mut welcome)?;
+    if welcome.trim_end_matches(['\r', '\n']) != FORWARD_READY_LINE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "listener did not identify as OxidBit",
+        ));
+    }
     Ok(())
 }
 
@@ -1170,11 +1629,144 @@ mod tests {
     }
 
     #[test]
+    fn new_listener_answers_handshake_and_queues_inputs() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral listener");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let primary =
+            SingleInstance::start_listener(listener, None).expect("start listener thread");
+
+        let link = format!("magnet:?xt=urn:btih:{HASH_A}");
+        let mut stream = TcpStream::connect(addr).expect("connect listener");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .expect("set read timeout");
+        let payload = format!("{FORWARD_HELLO_LINE}\n{link}\n");
+        stream.write_all(payload.as_bytes()).expect("write hello");
+        stream.flush().expect("flush hello");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+
+        let mut reader = BufReader::new(stream);
+        let mut welcome = String::new();
+        reader.read_line(&mut welcome).expect("read welcome");
+        assert_eq!(
+            welcome.trim_end_matches(['\r', '\n']),
+            FORWARD_READY_LINE,
+            "new listener must answer the handshake"
+        );
+
+        let mut received = Vec::new();
+        for _ in 0..80 {
+            received.extend(primary.poll_forwarded());
+            if !received.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(received, vec![link]);
+    }
+
+    #[test]
+    fn forward_to_rejects_listener_without_handshake_welcome() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind dummy listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 128];
+                let _ = stream.read(&mut buf);
+            }
+        });
+        let link = format!("magnet:?xt=urn:btih:{HASH_A}");
+        let result = forward_to(addr, std::slice::from_ref(&link));
+        assert!(
+            result.is_err(),
+            "a listener that sends no welcome must not count as OxidBit"
+        );
+        server.join().expect("join dummy server");
+    }
+
+    #[cfg(windows)]
+    fn busy_unrelated_listener() -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind dummy listener");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 128];
+                let _ = stream.read(&mut buf);
+            }
+        });
+        (addr, handle)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unrelated_listener_does_not_block_primary_startup() {
+        let (addr, server) = busy_unrelated_listener();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mutex_name = format!("Local\\OxidBitUnrelatedTest-{}-{nanos}", std::process::id());
+
+        // The user's old OxidBit build may be running during tests, so inject
+        // the legacy predicate instead of probing real windows here.
+        let role = SingleInstance::acquire_or_forward_with_mutex_and_legacy(
+            addr,
+            &[],
+            &mutex_name,
+            || false,
+        )
+        .expect("startup with busy unrelated listener");
+        match role {
+            InstanceRole::Primary(instance) => {
+                assert!(instance.poll_forwarded().is_empty());
+            }
+            InstanceRole::Forwarded => {
+                panic!("unrelated listener must not count as an existing OxidBit")
+            }
+        }
+        server.join().expect("join dummy server");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_oxidbit_predicate_forwards_without_welcome() {
+        let (addr, server) = busy_unrelated_listener();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mutex_name = format!("Local\\OxidBitLegacyTest-{}-{nanos}", std::process::id());
+
+        let role = SingleInstance::acquire_or_forward_with_mutex_and_legacy(
+            addr,
+            &[],
+            &mutex_name,
+            || true,
+        )
+        .expect("legacy startup");
+        assert!(
+            matches!(role, InstanceRole::Forwarded),
+            "a legacy oxidbit.exe without welcome must still count as running"
+        );
+        let probe = acquire_named_mutex_named(&mutex_name).expect("probe mutex");
+        assert!(
+            probe.is_some(),
+            "the legacy forwarded path must release the mutex"
+        );
+        drop(probe);
+        server.join().expect("join dummy server");
+    }
+
+    #[test]
     fn single_instance_forwards_only_magnets() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral listener");
         listener.set_nonblocking(true).expect("set nonblocking");
         let addr = listener.local_addr().expect("local addr");
-        let primary = SingleInstance::start_listener(listener).expect("start listener thread");
+        let primary =
+            SingleInstance::start_listener(listener, None).expect("start listener thread");
 
         let link_a = format!("magnet:?xt=urn:btih:{HASH_A}&dn=First File");
         let link_b = format!("magnet:?xt=urn:btih:{HASH_B}");
@@ -1220,6 +1812,156 @@ mod tests {
         assert!(primary.poll_forwarded().is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn named_mutex_is_exclusive_and_releases_on_drop() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!("Local\\OxidBitTest-{}-{nanos}", std::process::id());
+        let first = acquire_named_mutex_named(&name).expect("first mutex acquire");
+        assert!(first.is_some(), "first owner must get the mutex");
+        let second = acquire_named_mutex_named(&name).expect("second mutex acquire");
+        assert!(second.is_none(), "second owner must see the existing mutex");
+        drop(second);
+        drop(first);
+        let again = acquire_named_mutex_named(&name).expect("mutex acquire after drop");
+        assert!(again.is_some(), "mutex must be released when its handle drops");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_last_error_does_not_hide_new_mutex() {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("Local\\OxidBitStaleErrorTest-{}-{seq}", std::process::id());
+
+        // Simulate earlier work on this thread leaving ERROR_ALREADY_EXISTS set.
+        unsafe {
+            SetLastError(ERROR_ALREADY_EXISTS);
+        }
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_ALREADY_EXISTS as i32)
+        );
+
+        let first = acquire_named_mutex_named(&name)
+            .expect("fresh mutex acquire")
+            .expect("stale last error must not mark a newly created mutex as existing");
+        drop(first);
+        let again = acquire_named_mutex_named(&name)
+            .expect("mutex reacquire after drop")
+            .expect("mutex must be released when its handle drops");
+        drop(again);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn global_mutex_permission_error_falls_back_to_session_mutex() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral listener");
+        let addr = listener.local_addr().expect("local addr");
+        drop(listener);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let global_name = format!("Global\\OxidBitDeniedTest-{}-{nanos}", std::process::id());
+        let local_name = format!("Local\\OxidBitFallbackTest-{}-{nanos}", std::process::id());
+
+        let acquire = |name: &str| -> io::Result<Option<NamedMutex>> {
+            if name == global_name {
+                Err(io::Error::from_raw_os_error(ERROR_PRIVILEGE_NOT_HELD as i32))
+            } else {
+                acquire_named_mutex_named(name)
+            }
+        };
+
+        let primary = match SingleInstance::acquire_or_forward_with_fallback(
+            addr,
+            &[],
+            &global_name,
+            &local_name,
+            acquire,
+        )
+        .expect("fallback primary acquire")
+        {
+            InstanceRole::Primary(instance) => instance,
+            InstanceRole::Forwarded => panic!("global denial with no primary must fall back"),
+        };
+        // The session-local mutex must now be held by the primary.
+        assert!(
+            acquire_named_mutex_named(&local_name)
+                .expect("probe local mutex")
+                .is_none(),
+            "fallback primary must hold the session-local mutex"
+        );
+
+        let link = format!("magnet:?xt=urn:btih:{HASH_A}");
+        let second = SingleInstance::acquire_or_forward_with_fallback(
+            addr,
+            std::slice::from_ref(&link),
+            &global_name,
+            &local_name,
+            acquire,
+        )
+        .expect("second launch");
+        assert!(
+            matches!(second, InstanceRole::Forwarded),
+            "second launch must forward to the fallback primary"
+        );
+        let mut received = Vec::new();
+        for _ in 0..80 {
+            received.extend(primary.poll_forwarded());
+            if !received.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(received, vec![link]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_launch_forwards_and_exits_while_primary_holds_mutex() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral listener");
+        let addr = listener.local_addr().expect("local addr");
+        drop(listener);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mutex_name = format!("Local\\OxidBitTest-{}-{nanos}", std::process::id());
+
+        let primary =
+            match SingleInstance::acquire_or_forward_with_mutex(addr, &[], &mutex_name)
+                .expect("primary acquire")
+            {
+                InstanceRole::Primary(instance) => instance,
+                InstanceRole::Forwarded => panic!("first launch must become primary"),
+            };
+        let link = format!("magnet:?xt=urn:btih:{HASH_A}");
+        let second = SingleInstance::acquire_or_forward_with_mutex(
+            addr,
+            std::slice::from_ref(&link),
+            &mutex_name,
+        )
+        .expect("second launch");
+        assert!(
+            matches!(second, InstanceRole::Forwarded),
+            "second launch must forward and exit while the primary mutex is held"
+        );
+        let mut received = Vec::new();
+        for _ in 0..80 {
+            received.extend(primary.poll_forwarded());
+            if !received.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(received, vec![link]);
+    }
+
     #[test]
     fn single_instance_forwards_existing_torrent_files() {
         let dir = temp_test_dir("forward-torrent");
@@ -1230,7 +1972,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral listener");
         listener.set_nonblocking(true).expect("set nonblocking");
         let addr = listener.local_addr().expect("local addr");
-        let primary = SingleInstance::start_listener(listener).expect("start listener thread");
+        let primary =
+            SingleInstance::start_listener(listener, None).expect("start listener thread");
 
         let link = format!("magnet:?xt=urn:btih:{HASH_A}");
         let args = vec![

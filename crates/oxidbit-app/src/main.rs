@@ -378,10 +378,9 @@ fn run_gui(
         Ok(InstanceRole::Primary(instance)) => Some(Arc::new(instance)),
         Ok(InstanceRole::Forwarded) => return ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!(
-                "OxidBit: single-instance listener unavailable ({err}); continuing without it."
-            );
-            None
+            // Never start a second GUI copy when exclusivity cannot be confirmed.
+            eprintln!("OxidBit: {err}");
+            return ExitCode::from(1);
         }
     };
 
@@ -426,6 +425,9 @@ fn run_gui(
         viewport: egui::ViewportBuilder::default()
             .with_title("OxidBit")
             .with_app_id("OxidBit")
+            .with_icon(oxidbit_gui::window_icon())
+            .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size([1600.0, 900.0])
             .with_min_inner_size([1180.0, 720.0]),
         ..Default::default()

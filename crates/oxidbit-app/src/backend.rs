@@ -21,13 +21,14 @@ use oxidbit_blocklist::{AUTO_REFRESH_HOURS, BlocklistManager, BlocklistRefresh, 
 use oxidbit_gui::{
     BlockSourceUi, CategoryUi, ExternalIpSourceUi, FileUi, HostCountUi, NoticeLevel, NoticeUi,
     PeerBlockUi, PeerCountryUi, PeerUi, PendingUi, PlatformUi, SessionUi, SettingsUi, SpeedPoint,
-    TorrentStateUi,
-    TorrentUi, TrackerSourceUi, TrackersUi, UiAction, UiModel, VpnCheckUi, VpnModeUi, VpnUi,
+    TorrentStateUi, TorrentUi, TrackerSourceUi, TrackerStatusUi, TrackerUi, TrackersUi, UiAction,
+    UiModel, VpnCheckUi, VpnModeUi, VpnUi,
 };
 use oxidbit_platform as platform;
 use oxidbit_torrent::{
     AddOptions, AddOutcome, AddSource, EngineSnapshot, PeerView, SessionView, TorrentCategory,
-    TorrentConfig, TorrentFileView, TorrentManager, TorrentState, TorrentView,
+    TorrentConfig, TorrentFileView, TorrentManager, TorrentState, TorrentView, TrackerStateView,
+    TrackerView,
 };
 use oxidbit_trackers::{TrackerManager, TrackerRefresh};
 use oxidbit_vpn::{
@@ -43,6 +44,9 @@ use crate::parse::{AddJobInfo, parse_add_input, truncate_chars};
 use crate::settings::{
     MAX_PENDING_INPUTS, PersistedSettings, VpnModeSetting, wireguard_summary_line,
 };
+
+#[path = "updater.rs"]
+mod updater;
 
 const MAX_CONCURRENT_ADDS: usize = 2;
 
@@ -122,6 +126,23 @@ pub enum InternalEvent {
         ip: Option<IpAddr>,
         epoch: u64,
     },
+    OwnIpProbe {
+        ip: Option<IpAddr>,
+        epoch: u64,
+    },
+    UpdateCheckDone {
+        token: u64,
+        result: Result<updater::CheckOutcome, String>,
+    },
+    UpdateDownloadProgress {
+        token: u64,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    UpdateDownloadDone {
+        token: u64,
+        result: Result<PathBuf, String>,
+    },
     PickedTorrentFile(Option<PathBuf>),
     PickedBlocklistFile(Option<PathBuf>),
     PickedWireguardConf(Option<PathBuf>),
@@ -179,6 +200,15 @@ fn map_state(s: TorrentState) -> TorrentStateUi {
     }
 }
 
+fn map_tracker_status(state: TrackerStateView) -> TrackerStatusUi {
+    match state {
+        TrackerStateView::Idle => TrackerStatusUi::Idle,
+        TrackerStateView::Announcing => TrackerStatusUi::Announcing,
+        TrackerStateView::Working => TrackerStatusUi::Working,
+        TrackerStateView::Error => TrackerStatusUi::Error,
+    }
+}
+
 fn torrent_to_ui(v: TorrentView) -> TorrentUi {
     TorrentUi {
         id: v.id,
@@ -201,6 +231,23 @@ fn torrent_to_ui(v: TorrentView) -> TorrentUi {
         total_pieces: v.total_pieces,
         pieces_have: v.pieces_have,
         trackers: v.trackers,
+        tracker_details: v
+            .tracker_details
+            .into_iter()
+            .map(|tr| TrackerUi {
+                url: tr.url,
+                status: map_tracker_status(tr.state),
+                last_attempt_unix: tr.last_attempt_unix,
+                last_success_unix: tr.last_success_unix,
+                next_announce_unix: tr.next_announce_unix,
+                interval_secs: tr.interval_secs,
+                seeds: tr.seeds,
+                peers: tr.peers,
+                downloaded: tr.downloaded,
+                peers_returned: tr.peers_returned,
+                last_error: tr.last_error,
+            })
+            .collect(),
         files: v
             .files
             .into_iter()
@@ -211,6 +258,8 @@ fn torrent_to_ui(v: TorrentView) -> TorrentUi {
                 included: f.included,
             })
             .collect(),
+        // Injected by `build_model` while the engine is running.
+        self_peer: None,
         peers_detail: v
             .peers_detail
             .into_iter()
@@ -225,6 +274,7 @@ fn torrent_to_ui(v: TorrentView) -> TorrentUi {
                 upload_bps: p.upload_bps,
                 downloaded: p.downloaded,
                 uploaded: p.uploaded,
+                progress: p.progress,
                 is_seed: p.is_seed,
             })
             .collect(),
@@ -257,7 +307,61 @@ fn held_view(mut v: TorrentView) -> TorrentUi {
     v.seeds = 0;
     v.peers = 0;
     v.peers_detail.clear();
+    // A held torrent has no active announce loops; keep its tracker URLs but
+    // drop old status/counts so the UI does not show stale "Working" data.
+    v.tracker_details = v
+        .trackers
+        .iter()
+        .map(|url| TrackerView {
+            url: url.clone(),
+            ..Default::default()
+        })
+        .collect();
     torrent_to_ui(v)
+}
+
+/// This client's own row for the Peers tab. It uses the verified external IP
+/// (or loopback when no public IP is known), the live listen port, and local
+/// DB-IP lookup for the country flag.
+fn own_peer_external_ip(
+    vpn_external_ip: Option<&str>,
+    direct: bool,
+    running: bool,
+    direct_ip: Option<IpAddr>,
+) -> Option<String> {
+    match vpn_external_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
+        Some(ip) => Some(ip.to_owned()),
+        None if direct && running => direct_ip.map(|ip| ip.to_string()),
+        None => None,
+    }
+}
+
+fn own_peer_ui(external_ip: Option<&str>, listen_port: u16, t: &TorrentUi) -> PeerUi {
+    let ip = external_ip.map(str::trim).filter(|ip| !ip.is_empty());
+    let address = match ip {
+        Some(ip) if ip.parse::<std::net::Ipv6Addr>().is_ok() => {
+            format!("[{ip}]:{listen_port}")
+        }
+        Some(ip) => format!("{ip}:{listen_port}"),
+        None => format!("127.0.0.1:{listen_port}"),
+    };
+    let country = ip
+        .and_then(oxidbit_torrent::lookup_country)
+        .map(|c| PeerCountryUi {
+            code: c.code,
+            name: c.name,
+        });
+    PeerUi {
+        address,
+        client: Some(format!("OxidBit {}", env!("CARGO_PKG_VERSION"))),
+        country,
+        download_bps: t.download_bps,
+        upload_bps: t.upload_bps,
+        downloaded: t.downloaded_bytes,
+        uploaded: t.uploaded_bytes,
+        progress: Some(t.progress.clamp(0.0, 1.0)),
+        is_seed: None,
+    }
 }
 
 fn stopped_snapshot(settings: &PersistedSettings) -> EngineSnapshot {
@@ -531,6 +635,7 @@ pub struct Backend {
     wg_summary: Option<WgSummary>,
 
     http: Client,
+    updater: updater::Updater,
     input_tx: mpsc::UnboundedSender<Input>,
     model_tx: Option<watch::Sender<UiModel>>,
     gate_shared: GateShared,
@@ -547,6 +652,9 @@ pub struct Backend {
     engine_starting: bool,
     baseline_probe_in_flight: bool,
     baseline_next_probe: Instant,
+    own_ip_probe_in_flight: bool,
+    own_ip_next_probe: Instant,
+    own_direct_ip: Option<IpAddr>,
 
     // UI-facing state.
     notices: Vec<(NoticeUi, Instant)>,
@@ -682,6 +790,7 @@ impl Backend {
             builtin_pending_disconnect: false,
             wg_summary,
             http,
+            updater: updater::Updater::new(),
             input_tx,
             model_tx: None,
             gate_shared,
@@ -696,6 +805,9 @@ impl Backend {
             engine_starting: false,
             baseline_probe_in_flight: false,
             baseline_next_probe: Instant::now(),
+            own_ip_probe_in_flight: false,
+            own_ip_next_probe: Instant::now(),
+            own_direct_ip: None,
             notices: Vec::new(),
             notice_seq: 0,
             history: VecDeque::new(),
@@ -1113,6 +1225,8 @@ impl Backend {
         self.maybe_auto_trackers();
         self.maybe_auto_blocklists();
         self.maybe_start_baseline_probe(false);
+        self.maybe_start_own_ip_probe();
+        self.maybe_start_update_check();
         self.maybe_start_engine().await;
 
         if self.gate_open
@@ -1183,6 +1297,283 @@ impl Backend {
         }
     }
 
+    fn engine_starting_notice(&self) -> &'static str {
+        if self.settings.vpn_mode == VpnModeSetting::Direct {
+            "Direct connection mode is starting. Try again in a moment."
+        } else {
+            "The torrent engine is not running. Reconnect the VPN or wait for it to start."
+        }
+    }
+
+    fn resume_blocked_notice(&self) -> &'static str {
+        if self.settings.vpn_mode == VpnModeSetting::Direct {
+            "Direct connection mode is starting. Try again in a moment."
+        } else {
+            "VPN gate is closed. Resuming is blocked until NordVPN is verified."
+        }
+    }
+
+    async fn pause_torrents(&mut self, ids: &[usize]) {
+        if !self.torrent.is_running() {
+            self.notice(NoticeLevel::Warning, self.engine_starting_notice());
+            self.refresh_engine_view().await;
+            return;
+        }
+        let mut first_error = None;
+        for &id in ids {
+            if let Err(err) = self.torrent.pause(id).await {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            let msg = if ids.len() == 1 {
+                format!("Could not pause torrent: {err}")
+            } else {
+                format!("Could not pause some torrents: {err}")
+            };
+            self.notice(NoticeLevel::Error, msg);
+        }
+        self.refresh_engine_view().await;
+    }
+
+    async fn resume_torrents(&mut self, ids: &[usize]) {
+        if !self.gate_open {
+            self.notice(NoticeLevel::Warning, self.resume_blocked_notice());
+            self.refresh_engine_view().await;
+            return;
+        }
+        if !self.torrent.is_running() {
+            self.notice(
+                NoticeLevel::Warning,
+                "The torrent engine is still starting. Try again in a moment.",
+            );
+            self.refresh_engine_view().await;
+            return;
+        }
+        let mut first_error = None;
+        for &id in ids {
+            if let Err(err) = self.torrent.resume(id).await {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            let msg = if ids.len() == 1 {
+                format!("Could not resume torrent: {err}")
+            } else {
+                format!("Could not resume some torrents: {err}")
+            };
+            self.notice(NoticeLevel::Error, msg);
+        }
+        self.refresh_engine_view().await;
+    }
+
+    async fn reannounce_trackers(&mut self, ids: &[usize], tracker: Option<&str>) {
+        if !self.torrent.is_running() {
+            self.notice(NoticeLevel::Warning, self.engine_starting_notice());
+            self.refresh_engine_view().await;
+            return;
+        }
+        let mut total = 0usize;
+        let mut first_error = None;
+        for &id in ids {
+            match self.torrent.reannounce_trackers(id, tracker) {
+                Ok(count) => total += count,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        self.refresh_engine_view().await;
+        if let Some(err) = first_error {
+            let msg = if ids.len() == 1 {
+                format!("Could not reannounce trackers: {err}")
+            } else {
+                format!("Could not reannounce some trackers: {err}")
+            };
+            self.notice(NoticeLevel::Error, msg);
+        } else if total == 0 {
+            self.notice(
+                NoticeLevel::Warning,
+                if tracker.is_some() {
+                    "That tracker is not active. Resume the torrent and try again."
+                } else {
+                    "No active tracker announces. Resume the torrent and try again."
+                },
+            );
+        } else {
+            let msg = if total == 1 {
+                "Reannounce requested for 1 tracker.".to_string()
+            } else {
+                format!("Reannounce requested for {total} trackers.")
+            };
+            self.notice(NoticeLevel::Info, msg);
+        }
+    }
+
+    async fn remove_torrents(&mut self, ids: &[usize], delete_files: bool) {
+        if !self.torrent.is_running() {
+            self.notice(
+                NoticeLevel::Warning,
+                "The torrent engine is not running. Wait for it to start before changing the library.",
+            );
+            return;
+        }
+        let mut removed = 0usize;
+        let mut first_error = None;
+        for &id in ids {
+            match self.torrent.remove(id, delete_files).await {
+                Ok(()) => {
+                    self.library.retain(|t| t.id != id);
+                    removed += 1;
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            let failed = ids.len().saturating_sub(removed);
+            let msg = if removed > 0 {
+                format!("Removed {removed} torrent(s), but could not remove {failed}: {err}")
+            } else if ids.len() == 1 {
+                format!("Could not remove torrent: {err}")
+            } else {
+                format!("Could not remove torrents: {err}")
+            };
+            self.notice(NoticeLevel::Error, msg);
+        }
+        if removed > 0 {
+            let msg = if removed == 1 {
+                if delete_files {
+                    "Torrent removed and its files deleted.".to_owned()
+                } else {
+                    "Torrent removed. Downloaded files were kept.".to_owned()
+                }
+            } else if delete_files {
+                format!("{removed} torrents removed and their files deleted.")
+            } else {
+                format!("{removed} torrents removed. Downloaded files were kept.")
+            };
+            self.notice(NoticeLevel::Info, msg);
+        }
+        self.refresh_engine_view().await;
+    }
+
+    // -----------------------------------------------------------------------
+    // GitHub Releases updater
+    // -----------------------------------------------------------------------
+
+    fn maybe_start_update_check(&mut self) {
+        if let Some(token) = self.updater.begin_auto_check() {
+            self.spawn_update_check(token);
+        }
+    }
+
+    fn spawn_update_check(&self, token: u64) {
+        let client = self.updater.client();
+        let tx = self.input_tx.clone();
+        let current = updater::current_version().to_owned();
+        tokio::spawn(async move {
+            let result = updater::fetch_latest_release(&client, &current).await;
+            let _ = tx.send(Input::Internal(InternalEvent::UpdateCheckDone { token, result }));
+        });
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        match self.updater.begin_check(manual) {
+            Some(token) => {
+                self.spawn_update_check(token);
+                self.publish_model();
+            }
+            None if manual => {
+                let status = self.updater.ui().status;
+                let message = if status == oxidbit_gui::UpdateStatusUi::ReadyToInstall {
+                    "An update is already downloaded and ready to install."
+                } else if status == oxidbit_gui::UpdateStatusUi::Downloading {
+                    "The update is already downloading."
+                } else {
+                    "An update check is already in progress."
+                };
+                self.notice(NoticeLevel::Info, message);
+            }
+            None => {}
+        }
+    }
+
+    fn start_update_download(&mut self) {
+        let Some(job) = self.updater.begin_download() else {
+            let status = self.updater.ui().status;
+            let message = if status == oxidbit_gui::UpdateStatusUi::Downloading {
+                "The update is already downloading."
+            } else if status == oxidbit_gui::UpdateStatusUi::ReadyToInstall {
+                "The update is already downloaded and ready to install."
+            } else {
+                "No update is available to download."
+            };
+            self.notice(NoticeLevel::Info, message);
+            return;
+        };
+        let client = self.updater.client();
+        let tx = self.input_tx.clone();
+        tokio::spawn(async move {
+            let token = job.token;
+            let progress_tx = tx.clone();
+            let result = updater::download_installer(&client, &job, move |downloaded, total| {
+                let _ = progress_tx.send(Input::Internal(
+                    InternalEvent::UpdateDownloadProgress {
+                        token,
+                        downloaded,
+                        total,
+                    },
+                ));
+            })
+            .await;
+            let _ = tx.send(Input::Internal(InternalEvent::UpdateDownloadDone {
+                token,
+                result,
+            }));
+        });
+        self.publish_model();
+    }
+
+    fn install_update(&mut self) {
+        let installer = match self.updater.prepare_install() {
+            Ok(path) => path,
+            Err(err) => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Could not install the update: {err}"),
+                );
+                self.publish_model();
+                return;
+            }
+        };
+        match updater::spawn_relaunch_helper(&installer) {
+            Ok(()) => {
+                self.updater.mark_installing();
+                self.notice(
+                    NoticeLevel::Info,
+                    "OxidBit will close, install the update, and reopen automatically.",
+                );
+                self.publish_model();
+            }
+            Err(err) => {
+                let message = format!("Could not start the update installer: {err}");
+                self.updater.fail_install(message.clone());
+                self.notice(NoticeLevel::Error, message);
+                self.publish_model();
+            }
+        }
+    }
+
     async fn handle_ui(&mut self, action: UiAction) {
         match action {
             UiAction::AddInput { input } => {
@@ -1218,45 +1609,19 @@ impl Backend {
                 self.spawn_pick_torrent_file();
             }
             UiAction::Pause(id) => {
-                if !self.torrent.is_running() {
-                    self.notice(
-                        NoticeLevel::Warning,
-                        if self.settings.vpn_mode == VpnModeSetting::Direct {
-                            "Direct connection mode is starting. Try again in a moment."
-                        } else {
-                            "The torrent engine is not running. Reconnect the VPN or wait for it to start."
-                        },
-                    );
-                } else if let Err(err) = self.torrent.pause(id).await {
-                    self.notice(
-                        NoticeLevel::Error,
-                        format!("Could not pause torrent: {err}"),
-                    );
-                }
-                self.refresh_engine_view().await;
+                self.pause_torrents(&[id]).await;
             }
             UiAction::Resume(id) => {
-                if !self.gate_open {
-                    self.notice(
-                        NoticeLevel::Warning,
-                        if self.settings.vpn_mode == VpnModeSetting::Direct {
-                            "Direct connection mode is starting. Try again in a moment."
-                        } else {
-                            "VPN gate is closed. Resuming is blocked until NordVPN is verified."
-                        },
-                    );
-                } else if !self.torrent.is_running() {
-                    self.notice(
-                        NoticeLevel::Warning,
-                        "The torrent engine is still starting. Try again in a moment.",
-                    );
-                } else if let Err(err) = self.torrent.resume(id).await {
-                    self.notice(
-                        NoticeLevel::Error,
-                        format!("Could not resume torrent: {err}"),
-                    );
-                }
-                self.refresh_engine_view().await;
+                self.resume_torrents(&[id]).await;
+            }
+            UiAction::PauseMany(ids) => {
+                self.pause_torrents(&ids).await;
+            }
+            UiAction::ResumeMany(ids) => {
+                self.resume_torrents(&ids).await;
+            }
+            UiAction::ReannounceTrackers { ids, tracker } => {
+                self.reannounce_trackers(&ids, tracker.as_deref()).await;
             }
             UiAction::PauseAll => {
                 if !self.torrent.is_running() {
@@ -1300,28 +1665,10 @@ impl Backend {
                 self.refresh_engine_view().await;
             }
             UiAction::Remove { id, delete_files } => {
-                if !self.torrent.is_running() {
-                    self.notice(
-                        NoticeLevel::Warning,
-                        "The torrent engine is not running. Wait for it to start before changing the library.",
-                    );
-                } else if let Err(err) = self.torrent.remove(id, delete_files).await {
-                    self.notice(
-                        NoticeLevel::Error,
-                        format!("Could not remove torrent: {err}"),
-                    );
-                } else {
-                    self.library.retain(|t| t.id != id);
-                    self.notice(
-                        NoticeLevel::Info,
-                        if delete_files {
-                            "Torrent removed and its files deleted."
-                        } else {
-                            "Torrent removed. Downloaded files were kept."
-                        },
-                    );
-                    self.refresh_engine_view().await;
-                }
+                self.remove_torrents(&[id], delete_files).await;
+            }
+            UiAction::RemoveMany { ids, delete_files } => {
+                self.remove_torrents(&ids, delete_files).await;
             }
             UiAction::SelectTorrent(_id) => {
                 // Details are included in every snapshot; nothing to load.
@@ -1615,6 +1962,15 @@ impl Backend {
             UiAction::ClearFinished => {
                 self.clear_finished().await;
             }
+            UiAction::CheckForUpdates => {
+                self.start_update_check(true);
+            }
+            UiAction::DownloadUpdate => {
+                self.start_update_download();
+            }
+            UiAction::InstallUpdate => {
+                self.install_update();
+            }
             UiAction::Quit => {
                 // Window close is handled by the eframe wrapper; nothing else to do.
             }
@@ -1642,6 +1998,8 @@ impl Backend {
         self.full_epoch = None;
         self.full_mode = None;
         self.gate_open = false;
+        self.own_direct_ip = None;
+        self.own_ip_next_probe = Instant::now();
         self.trigger_full_check();
         if self.torrent.is_running() {
             self.notice(
@@ -1960,6 +2318,48 @@ impl Backend {
                 .flatten();
             let _ = tx.send(Input::Internal(InternalEvent::BaselineProbe { ip, epoch }));
         });
+    }
+
+    /// In Direct mode, learn this machine's public IP so the own row in the
+    /// Peers tab can show the real external address and country flag. VPN
+    /// modes use the verified exit IP from the gate instead.
+    fn maybe_start_own_ip_probe(&mut self) {
+        if self.own_ip_probe_in_flight
+            || self.settings.vpn_mode != VpnModeSetting::Direct
+            || !self.gate_open
+            || !self.torrent.is_running()
+        {
+            return;
+        }
+        let now = Instant::now();
+        if now < self.own_ip_next_probe {
+            return;
+        }
+        let epoch = self.current_epoch();
+        self.own_ip_probe_in_flight = true;
+        self.own_ip_next_probe = now + Duration::from_secs(300);
+        let tx = self.input_tx.clone();
+        tokio::spawn(async move {
+            let ip = timeout(Duration::from_secs(15), fetch_public_ip())
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.send(Input::Internal(InternalEvent::OwnIpProbe { ip, epoch }));
+        });
+    }
+
+    fn handle_own_ip_probe(&mut self, ip: Option<IpAddr>, epoch: u64) {
+        self.own_ip_probe_in_flight = false;
+        if epoch != self.current_epoch()
+            || self.settings.vpn_mode != VpnModeSetting::Direct
+            || !self.gate_open
+            || !self.torrent.is_running()
+        {
+            return;
+        }
+        if let Some(ip) = ip {
+            self.own_direct_ip = Some(ip);
+        }
     }
 
     fn handle_baseline_probe(&mut self, ip: Option<IpAddr>, epoch: u64) {
@@ -2809,6 +3209,71 @@ impl Backend {
             InternalEvent::BaselineProbe { ip, epoch } => {
                 self.handle_baseline_probe(ip, epoch);
             }
+            InternalEvent::OwnIpProbe { ip, epoch } => {
+                self.handle_own_ip_probe(ip, epoch);
+            }
+            InternalEvent::UpdateCheckDone { token, result } => {
+                match self.updater.finish_check(token, result) {
+                    updater::CheckNotice::None => {}
+                    updater::CheckNotice::Available { version } => {
+                        self.notice(
+                            NoticeLevel::Info,
+                            format!("OxidBit v{version} is available on GitHub Releases."),
+                        );
+                        self.publish_model();
+                    }
+                    updater::CheckNotice::UpToDate { manual } => {
+                        if manual {
+                            self.notice(
+                                NoticeLevel::Success,
+                                format!(
+                                    "OxidBit is up to date (v{}).",
+                                    updater::current_version()
+                                ),
+                            );
+                        }
+                        self.publish_model();
+                    }
+                    updater::CheckNotice::Error { manual, message } => {
+                        if manual {
+                            self.notice(
+                                NoticeLevel::Error,
+                                format!("Update check failed: {message}"),
+                            );
+                        }
+                        self.publish_model();
+                    }
+                }
+            }
+            InternalEvent::UpdateDownloadProgress {
+                token,
+                downloaded,
+                total,
+            } => {
+                self.updater
+                    .set_download_progress(token, downloaded, total);
+            }
+            InternalEvent::UpdateDownloadDone { token, result } => {
+                match self.updater.finish_download(token, result) {
+                    updater::DownloadNotice::None => {}
+                    updater::DownloadNotice::Ready { version } => {
+                        self.notice(
+                            NoticeLevel::Success,
+                            format!(
+                                "OxidBit v{version} is ready to install. Open Updates and select Install Update."
+                            ),
+                        );
+                        self.publish_model();
+                    }
+                    updater::DownloadNotice::Failed { message } => {
+                        self.notice(
+                            NoticeLevel::Error,
+                            format!("Update download failed: {message}"),
+                        );
+                        self.publish_model();
+                    }
+                }
+            }
             InternalEvent::PickedTorrentFile(Some(path)) => {
                 self.enqueue_raw(&path.to_string_lossy());
             }
@@ -2873,7 +3338,7 @@ impl Backend {
     fn build_model(&self) -> UiModel {
         let running = self.torrent.is_running();
         let snap = &self.engine_snapshot;
-        let torrents: Vec<TorrentUi> = if running {
+        let mut torrents: Vec<TorrentUi> = if running {
             snap.torrents.iter().cloned().map(torrent_to_ui).collect()
         } else {
             self.library.iter().cloned().map(held_view).collect()
@@ -3066,6 +3531,18 @@ impl Backend {
         } else {
             self.settings.listen_port
         };
+        if running {
+            let own_ip = own_peer_external_ip(
+                vpn.external_ip.as_deref(),
+                direct,
+                running,
+                self.own_direct_ip,
+            );
+            for t in &mut torrents {
+                let peer = own_peer_ui(own_ip.as_deref(), listen_port, t);
+                t.self_peer = Some(peer);
+            }
+        }
         let session = SessionUi {
             engine_running: running,
             download_bps: down_bps,
@@ -3132,6 +3609,7 @@ impl Backend {
                 magnet_handler_registered: magnet_registered,
                 torrent_handler_registered: torrent_registered,
             },
+            update: self.updater.ui(),
             notices: self.active_notices(),
             settings_rev: self.settings_rev,
         }
@@ -3201,6 +3679,7 @@ mod tests {
             total_pieces: 4,
             pieces_have: 3,
             trackers: vec!["udp://a.example:1337/announce".to_string()],
+            tracker_details: vec![],
             files: vec![],
             peers_detail: vec![],
             pieces: vec![1, 1, 1, 0],
@@ -3211,8 +3690,105 @@ mod tests {
     }
 
     #[test]
+    fn peer_completion_and_role_map_through_to_ui() {
+        let mut view = sample_view(TorrentState::Downloading, 0.4);
+        view.peers_detail = vec![PeerView {
+            address: "203.0.113.5:6881".into(),
+            client: Some("Test client".into()),
+            country: None,
+            download_bps: 0,
+            upload_bps: 0,
+            downloaded: 123,
+            uploaded: 456,
+            progress: Some(0.625),
+            is_seed: Some(false),
+        }];
+        let ui = torrent_to_ui(view);
+        let peer = &ui.peers_detail[0];
+        assert_eq!(peer.client.as_deref(), Some("Test client"));
+        assert_eq!(peer.progress, Some(0.625));
+        assert_eq!(peer.is_seed, Some(false));
+    }
+
+    #[test]
+    fn tracker_details_and_health_map_through_to_ui() {
+        let mut view = sample_view(TorrentState::Downloading, 0.4);
+        view.tracker_details = vec![
+            TrackerView {
+                url: "udp://a.example:1337/announce".into(),
+                state: TrackerStateView::Working,
+                last_attempt_unix: Some(100),
+                last_success_unix: Some(101),
+                next_announce_unix: Some(191),
+                interval_secs: Some(90),
+                seeds: Some(12),
+                peers: Some(4),
+                downloaded: Some(77),
+                peers_returned: Some(50),
+                last_error: None,
+            },
+            TrackerView {
+                url: "https://b.example/announce".into(),
+                state: TrackerStateView::Error,
+                last_attempt_unix: Some(105),
+                next_announce_unix: Some(115),
+                last_error: Some("HTTP 503 Service Unavailable".into()),
+                ..Default::default()
+            },
+            TrackerView {
+                url: "http://c.example/announce".into(),
+                state: TrackerStateView::Announcing,
+                last_attempt_unix: Some(110),
+                ..Default::default()
+            },
+            TrackerView {
+                url: "http://d.example/announce".into(),
+                state: TrackerStateView::Idle,
+                ..Default::default()
+            },
+        ];
+        let ui = torrent_to_ui(view);
+        assert_eq!(ui.tracker_details.len(), 4);
+        let working = &ui.tracker_details[0];
+        assert_eq!(working.url, "udp://a.example:1337/announce");
+        assert_eq!(working.status, TrackerStatusUi::Working);
+        assert_eq!(working.last_attempt_unix, Some(100));
+        assert_eq!(working.last_success_unix, Some(101));
+        assert_eq!(working.next_announce_unix, Some(191));
+        assert_eq!(working.interval_secs, Some(90));
+        assert_eq!(working.seeds, Some(12));
+        assert_eq!(working.peers, Some(4));
+        assert_eq!(working.downloaded, Some(77));
+        assert_eq!(working.peers_returned, Some(50));
+        assert_eq!(working.last_error, None);
+        let error = &ui.tracker_details[1];
+        assert_eq!(error.status, TrackerStatusUi::Error);
+        assert_eq!(error.next_announce_unix, Some(115));
+        assert_eq!(
+            error.last_error.as_deref(),
+            Some("HTTP 503 Service Unavailable")
+        );
+        assert_eq!(ui.tracker_details[2].status, TrackerStatusUi::Announcing);
+        assert_eq!(ui.tracker_details[3].status, TrackerStatusUi::Idle);
+    }
+
+    #[test]
     fn held_view_pauses_active_torrents_and_zeroes_live_values() {
-        let ui = held_view(sample_view(TorrentState::Downloading, 0.7));
+        let mut view = sample_view(TorrentState::Downloading, 0.7);
+        view.tracker_details = vec![TrackerView {
+            url: "udp://a.example:1337/announce".into(),
+            state: TrackerStateView::Working,
+            last_attempt_unix: Some(100),
+            last_success_unix: Some(101),
+            next_announce_unix: Some(191),
+            interval_secs: Some(90),
+            seeds: Some(12),
+            peers: Some(4),
+            downloaded: Some(77),
+            peers_returned: Some(50),
+            last_error: Some("old error".into()),
+        }];
+        let ui = held_view(view);
         assert_eq!(ui.state, TorrentStateUi::Paused);
         assert_eq!(ui.download_bps, 0);
         assert_eq!(ui.upload_bps, 0);
@@ -3221,6 +3797,16 @@ mod tests {
         assert_eq!(ui.eta_secs, None);
         assert_eq!(ui.info_hash, "c3b0c44298fc1c149afbf4c8996fb92427ae41e4");
         assert_eq!(ui.pieces, vec![1, 1, 1, 0]);
+        assert_eq!(ui.tracker_details.len(), 1);
+        let tracker = &ui.tracker_details[0];
+        assert_eq!(tracker.url, "udp://a.example:1337/announce");
+        assert_eq!(tracker.status, TrackerStatusUi::Idle);
+        assert_eq!(tracker.seeds, None);
+        assert_eq!(tracker.peers, None);
+        assert_eq!(tracker.peers_returned, None);
+        assert_eq!(tracker.last_success_unix, None);
+        assert_eq!(tracker.next_announce_unix, None);
+        assert_eq!(tracker.last_error, None);
 
         let complete = held_view(sample_view(TorrentState::Seeding, 1.0));
         assert_eq!(complete.state, TorrentStateUi::Completed);
@@ -3280,6 +3866,194 @@ mod tests {
         let (ip, source) = external_ip_view(true, Some("   "), Some(false), Some(direct));
         assert!(ip.is_none());
         assert_eq!(source, ExternalIpSourceUi::Unknown);
+    }
+
+    fn next_test_version() -> String {
+        let mut parts = updater::parse_version(updater::current_version())
+            .expect("crate version must be major.minor.patch");
+        parts[2] += 1;
+        format!("{}.{}.{}", parts[0], parts[1], parts[2])
+    }
+
+    fn test_release_json() -> String {
+        let version = next_test_version();
+        format!(
+            r#"{{
+                "tag_name": "v{version}",
+                "html_url": "https://github.com/Co2Noss/oxidbit/releases/tag/v{version}",
+                "body": "Release notes",
+                "published_at": "2026-12-27T00:00:00Z",
+                "assets": [{{
+                    "name": "OxidBit-Setup-{version}.exe",
+                    "browser_download_url": "https://github.com/Co2Noss/oxidbit/releases/download/v{version}/OxidBit-Setup-{version}.exe",
+                    "size": 12345678
+                }}]
+            }}"#
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_events_update_model_and_download_ready_state() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let mut backend = test_backend(root.path(), manager.clone());
+        let next = next_test_version();
+        let outcome = updater::parse_release_json(&test_release_json(), updater::current_version())
+            .expect("sample release must parse");
+        let token = backend.updater.begin_check(true).expect("check starts");
+        backend
+            .handle_internal(InternalEvent::UpdateCheckDone {
+                token,
+                result: Ok(outcome),
+            })
+            .await;
+        let update = backend.build_model().update;
+        assert_eq!(update.status, oxidbit_gui::UpdateStatusUi::Available);
+        assert_eq!(update.latest_version.as_deref(), Some(next.as_str()));
+        assert!(update.can_download());
+        assert!(backend
+            .active_notices()
+            .iter()
+            .any(|n| n.message.contains(&format!("OxidBit v{next} is available"))));
+
+        // Simulate the async download finishing with a valid MZ file.
+        let job = backend.updater.begin_download().expect("download starts");
+        let installer = root.path().join(format!("OxidBit-Setup-{next}.exe"));
+        std::fs::write(&installer, b"MZ fake installer").unwrap();
+        backend
+            .handle_internal(InternalEvent::UpdateDownloadProgress {
+                token: job.token,
+                downloaded: 6_172_839,
+                total: Some(12_345_678),
+            })
+            .await;
+        let downloading = backend.updater.ui();
+        assert_eq!(downloading.status, oxidbit_gui::UpdateStatusUi::Downloading);
+        assert!((downloading.progress - 0.5).abs() < 0.001);
+        backend
+            .handle_internal(InternalEvent::UpdateDownloadDone {
+                token: job.token,
+                result: Ok(installer),
+            })
+            .await;
+        let update = backend.build_model().update;
+        assert_eq!(update.status, oxidbit_gui::UpdateStatusUi::ReadyToInstall);
+        assert!(update.installer_ready);
+        assert!(update.can_install());
+        assert!(!backend.updater.ui().exit_requested);
+
+        // Install without a valid path handled elsewhere; a stale done event
+        // must not change the ready state.
+        backend
+            .handle_internal(InternalEvent::UpdateDownloadDone {
+                token: job.token,
+                result: Err("late".into()),
+            })
+            .await;
+        assert_eq!(
+            backend.build_model().update.status,
+            oxidbit_gui::UpdateStatusUi::ReadyToInstall
+        );
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn install_update_without_download_reports_error_without_spawning() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let mut backend = test_backend(root.path(), manager.clone());
+        backend.handle_ui(UiAction::InstallUpdate).await;
+        assert!(backend
+            .active_notices()
+            .iter()
+            .any(|n| n.level == NoticeLevel::Error && n.message.contains("Could not install")));
+        assert!(!backend.updater.ui().exit_requested);
+        manager.stop().await;
+    }
+
+    #[test]
+    fn own_peer_row_uses_verified_address_listen_port_and_country() {
+        let t = TorrentUi {
+            download_bps: 1234,
+            upload_bps: 99,
+            downloaded_bytes: 5000,
+            uploaded_bytes: 700,
+            progress: 0.4,
+            ..Default::default()
+        };
+        let expected_client = format!("OxidBit {}", env!("CARGO_PKG_VERSION"));
+
+        let peer = own_peer_ui(Some("8.8.8.8"), 51413, &t);
+        assert_eq!(peer.address, "8.8.8.8:51413");
+        assert_eq!(peer.client.as_deref(), Some(expected_client.as_str()));
+        assert_eq!(
+            peer.country,
+            Some(PeerCountryUi {
+                code: "US".to_owned(),
+                name: "United States".to_owned(),
+            })
+        );
+        assert_eq!(peer.download_bps, 1234);
+        assert_eq!(peer.upload_bps, 99);
+        assert_eq!(peer.downloaded, 5000);
+        assert_eq!(peer.uploaded, 700);
+        assert_eq!(peer.progress, Some(0.4));
+        assert_eq!(peer.is_seed, None);
+
+        // IPv6 exit addresses use bracket notation.
+        let peer = own_peer_ui(Some(" 2001:4860:4860::8888 "), 6881, &t);
+        assert_eq!(peer.address, "[2001:4860:4860::8888]:6881");
+        assert_eq!(peer.country.as_ref().map(|c| c.code.as_str()), Some("CA"));
+
+        // Without a verified external IP the row is local and has no flag.
+        for ip in [None, Some("   ")] {
+            let peer = own_peer_ui(ip, 51413, &t);
+            assert_eq!(peer.address, "127.0.0.1:51413");
+            assert_eq!(peer.country, None);
+        }
+    }
+
+    #[test]
+    fn own_row_ip_prefers_verified_vpn_exit_and_falls_back_in_direct_mode() {
+        let direct_ip: IpAddr = "73.187.11.109".parse().unwrap();
+        assert_eq!(
+            own_peer_external_ip(Some(" 186.247.175.112 "), false, true, Some(direct_ip)),
+            Some("186.247.175.112".to_owned())
+        );
+        // VPN modes never fall back to the direct public IP.
+        assert_eq!(own_peer_external_ip(None, false, true, Some(direct_ip)), None);
+        assert_eq!(
+            own_peer_external_ip(None, true, true, Some(direct_ip)),
+            Some("73.187.11.109".to_owned())
+        );
+        // Direct fallback only applies while the engine is running.
+        assert_eq!(own_peer_external_ip(None, true, false, Some(direct_ip)), None);
+        assert_eq!(own_peer_external_ip(Some("   "), true, true, None), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn own_ip_probe_updates_direct_mode_row_only_for_current_epoch() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let mut backend = test_backend(root.path(), manager.clone());
+        let epoch = backend.current_epoch();
+        let ip: IpAddr = "8.8.8.8".parse().unwrap();
+
+        backend.own_ip_probe_in_flight = true;
+        backend.handle_own_ip_probe(Some(ip), epoch);
+        assert_eq!(backend.own_direct_ip, Some(ip));
+        assert!(!backend.own_ip_probe_in_flight);
+
+        // A stale epoch result is ignored.
+        backend.own_direct_ip = None;
+        backend.handle_own_ip_probe(Some(ip), epoch + 1);
+        assert_eq!(backend.own_direct_ip, None);
+
+        // VPN modes do not use the direct probe result.
+        backend.settings.vpn_mode = VpnModeSetting::NordApp;
+        backend.handle_own_ip_probe(Some(ip), epoch);
+        assert_eq!(backend.own_direct_ip, None);
+        manager.stop().await;
     }
 
     fn pending_entry(id: u64, raw: &str) -> PendingEntry {
@@ -3385,6 +4159,7 @@ mod tests {
             builtin_pending_disconnect: false,
             wg_summary: None,
             http: Client::new(),
+            updater: updater::Updater::new(),
             input_tx,
             model_tx: None,
             gate_shared,
@@ -3399,6 +4174,9 @@ mod tests {
             engine_starting: false,
             baseline_probe_in_flight: false,
             baseline_next_probe: Instant::now(),
+            own_ip_probe_in_flight: false,
+            own_ip_next_probe: Instant::now(),
+            own_direct_ip: None,
             notices: Vec::new(),
             notice_seq: 0,
             history: VecDeque::new(),
@@ -3548,6 +4326,128 @@ mod tests {
         );
         assert!(snap.torrents.iter().any(|t| t.id == existing.id));
         assert!(backend.cancel_hashes.is_empty());
+        manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reannounce_trackers_without_running_engine_warns() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("downloads"),
+            state_dir: root.path().join("state"),
+            ..Default::default()
+        });
+        let mut backend = test_backend(root.path(), manager);
+        let expected = backend.engine_starting_notice();
+        backend
+            .handle_ui(UiAction::ReannounceTrackers {
+                ids: vec![7],
+                tracker: Some("udp://a.example:1337/announce".into()),
+            })
+            .await;
+        let notices = backend.active_notices();
+        assert!(
+            notices.iter().any(|notice| notice.level == NoticeLevel::Warning
+                && notice.message == expected),
+            "stopped engine must explain why reannounce failed: {notices:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reannounce_trackers_with_no_active_trackers_warns() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(minimal_torrent("no-trackers")),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut backend = test_backend(root.path(), manager.clone());
+        backend
+            .handle_ui(UiAction::ReannounceTrackers {
+                ids: vec![added.id],
+                tracker: None,
+            })
+            .await;
+        let notices = backend.active_notices();
+        assert!(
+            notices.iter().any(|notice| notice.level == NoticeLevel::Warning
+                && notice.message.contains("No active tracker announces")),
+            "torrent without active trackers must warn: {notices:?}"
+        );
+        manager.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_resume_and_remove_many_apply_to_each_selected_torrent() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let first = manager
+            .add(
+                AddSource::TorrentBytes(minimal_torrent("first")),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let second = manager
+            .add(
+                AddSource::TorrentBytes(minimal_torrent("second")),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let ids = vec![first.id, second.id];
+        let mut backend = test_backend(root.path(), manager.clone());
+
+        backend.handle_ui(UiAction::PauseMany(ids.clone())).await;
+        let mut paused = false;
+        for _ in 0..80 {
+            let snap = manager.snapshot().await;
+            if ids.iter().all(|id| {
+                snap.torrents
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .is_some_and(|t| matches!(t.state, TorrentState::Paused | TorrentState::Completed))
+            }) {
+                paused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(paused, "PauseMany must pause every selected torrent");
+
+        backend.handle_ui(UiAction::ResumeMany(ids.clone())).await;
+        let mut resumed = false;
+        for _ in 0..80 {
+            let snap = manager.snapshot().await;
+            if ids.iter().all(|id| {
+                snap.torrents
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .is_some_and(|t| {
+                        !matches!(t.state, TorrentState::Paused | TorrentState::Completed)
+                    })
+            }) {
+                resumed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(resumed, "ResumeMany must resume every selected torrent");
+
+        backend
+            .handle_ui(UiAction::RemoveMany {
+                ids: ids.clone(),
+                delete_files: false,
+            })
+            .await;
+        let snap = manager.snapshot().await;
+        assert!(
+            snap.torrents.iter().all(|t| !ids.contains(&t.id)),
+            "RemoveMany must remove every selected torrent"
+        );
         manager.stop().await;
     }
 

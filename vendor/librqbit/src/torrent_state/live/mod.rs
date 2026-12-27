@@ -104,7 +104,7 @@ use self::{
         PeerRx, PeerState, PeerTx, RemoveInflightRequestResult,
         stats::{
             atomic::PeerCountersAtomic as AtomicPeerCounters,
-            snapshot::{PeerStatsFilter, PeerStatsSnapshot},
+            snapshot::{PeerStats, PeerStatsFilter, PeerStatsSnapshot},
         },
     },
     peers::PeerStates,
@@ -756,13 +756,19 @@ impl TorrentStateLive {
     }
 
     pub fn per_peer_stats_snapshot(&self, filter: PeerStatsFilter) -> PeerStatsSnapshot {
+        let total_pieces = self.lengths.total_pieces() as usize;
         PeerStatsSnapshot {
             peers: self
                 .peers
                 .states
                 .iter()
                 .filter(|e| filter.state.matches(e.value().get_state()))
-                .map(|e| (e.key().to_string(), e.value().into()))
+                .map(|e| {
+                    (
+                        e.key().to_string(),
+                        PeerStats::from_peer(e.value(), total_pieces),
+                    )
+                })
                 .collect(),
         }
     }
@@ -882,6 +888,9 @@ impl TorrentStateLive {
             if chunks.get_selected_pieces()[id.get_usize()] {
                 locked.try_flush_bitv(&self.shared, false);
                 info!(id=self.shared.id, info_hash=?self.shared.info_hash, "torrent finished downloading");
+                // Wake tracker loops so the one-time `completed` announce is
+                // sent now, not after the next tracker interval.
+                self.shared.tracker_monitor.notify_completed();
             }
             self.finished_notify.notify_waiters();
 
@@ -1331,6 +1340,10 @@ impl PeerHandler {
             }
         };
 
+        let deliberate_disconnect = matches!(
+            &error,
+            Some(crate::Error::Disconnect | crate::Error::DisconnectWithSource(_))
+        );
         let _error = match error {
             Some(e) => e,
             None => {
@@ -1342,7 +1355,13 @@ impl PeerHandler {
 
         self.counters.errors.fetch_add(1, Ordering::Relaxed);
 
-        if self.state.is_finished_and_no_active_streams() {
+        // Failed outgoing peers keep the normal bounded backoff retry even
+        // after the torrent finishes downloading: a finished torrent is still
+        // seeding and must be able to reach tracker-supplied leechers again.
+        // Deliberate disconnects (for example another full seed) are not
+        // retried; incoming peers are not dialed back.
+        let retry_after_finish = !self.incoming && !deliberate_disconnect;
+        if self.state.is_finished_and_no_active_streams() && !retry_after_finish {
             debug!("torrent finished, not re-queueing");
             pe.value_mut().set_state(PeerState::NotNeeded, peers);
             return Ok(());

@@ -46,7 +46,7 @@ use serde::Serialize;
 
 mod geoip;
 mod magnet;
-pub use geoip::PeerCountry;
+pub use geoip::{PeerCountry, lookup_country};
 pub use magnet::{PreparedMagnet, is_bare_info_hash, prepare_magnet_link};
 
 /// Configuration for the torrent engine. All fields are plain data so the
@@ -156,7 +156,39 @@ pub struct PeerView {
     pub upload_bps: u64,
     pub downloaded: u64,
     pub uploaded: u64,
+    /// Completion of the torrent on this peer (0.0..=1.0), when known.
+    pub progress: Option<f32>,
     pub is_seed: Option<bool>,
+}
+
+/// Health of one tracker announce loop, for the UI.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub enum TrackerStateView {
+    #[default]
+    Idle,
+    Announcing,
+    Working,
+    Error,
+}
+
+/// Per-tracker announce status, health, counts and next announce time.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TrackerView {
+    pub url: String,
+    pub state: TrackerStateView,
+    pub last_attempt_unix: Option<u64>,
+    pub last_success_unix: Option<u64>,
+    pub next_announce_unix: Option<u64>,
+    pub interval_secs: Option<u64>,
+    /// Seeders reported by the tracker.
+    pub seeds: Option<u32>,
+    /// Leechers reported by the tracker.
+    pub peers: Option<u32>,
+    /// Completed downloads reported by the tracker, when it sends that count.
+    pub downloaded: Option<u64>,
+    /// Peer addresses supplied by the tracker in the last successful announce.
+    pub peers_returned: Option<u32>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -181,6 +213,7 @@ pub struct TorrentView {
     pub total_pieces: u32,
     pub pieces_have: u32,
     pub trackers: Vec<String>,
+    pub tracker_details: Vec<TrackerView>,
     pub files: Vec<TorrentFileView>,
     pub peers_detail: Vec<PeerView>,
     /// Sampled piece map (1 = have, 0 = missing). At most 4096 entries.
@@ -700,6 +733,12 @@ impl TorrentManager {
             .collect();
 
         let live = stats.live.as_ref();
+        let tracker_statuses = if live.is_some() {
+            handle.tracker_statuses()
+        } else {
+            Vec::new()
+        };
+        let tracker_details = build_tracker_details(&trackers, &tracker_statuses, live.is_some());
         let download_bps = live.map(|l| l.download_speed.as_bytes()).unwrap_or(0);
         let upload_bps = live.map(|l| l.upload_speed.as_bytes()).unwrap_or(0);
         let mut peers = live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
@@ -768,6 +807,7 @@ impl TorrentManager {
             total_pieces,
             pieces_have,
             trackers,
+            tracker_details,
             files,
             peers_detail,
             pieces,
@@ -783,6 +823,18 @@ impl TorrentManager {
         id: usize,
     ) -> Result<Arc<ManagedTorrent>, TorrentError> {
         session.get(id.into()).ok_or(TorrentError::NotFound(id))
+    }
+
+    /// Ask the engine to reannounce one tracker, or all active trackers for
+    /// the torrent. Returns the number of active trackers that matched.
+    pub fn reannounce_trackers(
+        &self,
+        id: usize,
+        tracker: Option<&str>,
+    ) -> Result<usize, TorrentError> {
+        let session = self.session().ok_or(TorrentError::NotRunning)?;
+        let handle = self.handle(&session, id)?;
+        Ok(handle.reannounce_trackers(tracker))
     }
 
     pub async fn pause(&self, id: usize) -> Result<(), TorrentError> {
@@ -1015,6 +1067,8 @@ fn build_peer_view(
     client: Option<String>,
     downloaded: u64,
     uploaded: u64,
+    progress: Option<f32>,
+    is_seed: Option<bool>,
 ) -> PeerView {
     let country = geoip::country_for_address(&address);
     PeerView {
@@ -1027,9 +1081,58 @@ fn build_peer_view(
         upload_bps: 0,
         downloaded,
         uploaded,
-        // Peer seed state is not part of the public snapshot in 9.1.
-        is_seed: None,
+        progress: progress.map(|p| p.clamp(0.0, 1.0)),
+        is_seed,
     }
+}
+
+fn map_tracker_state(state: librqbit::TrackerAnnounceState) -> TrackerStateView {
+    match state {
+        librqbit::TrackerAnnounceState::Idle => TrackerStateView::Idle,
+        librqbit::TrackerAnnounceState::Announcing => TrackerStateView::Announcing,
+        librqbit::TrackerAnnounceState::Ok => TrackerStateView::Working,
+        librqbit::TrackerAnnounceState::Error => TrackerStateView::Error,
+    }
+}
+
+/// Join the torrent's tracker URL list with the engine's live announce
+/// snapshots. Non-live torrents and missing trackers stay Idle with no stale
+/// counts from an earlier run.
+fn build_tracker_details(
+    trackers: &[String],
+    statuses: &[librqbit::TrackerStatusSnapshot],
+    live: bool,
+) -> Vec<TrackerView> {
+    trackers
+        .iter()
+        .map(|url| {
+            if !live {
+                return TrackerView {
+                    url: url.clone(),
+                    ..Default::default()
+                };
+            }
+            let Some(status) = statuses.iter().find(|status| status.url == *url) else {
+                return TrackerView {
+                    url: url.clone(),
+                    ..Default::default()
+                };
+            };
+            TrackerView {
+                url: url.clone(),
+                state: map_tracker_state(status.state),
+                last_attempt_unix: status.last_attempt_unix,
+                last_success_unix: status.last_success_unix,
+                next_announce_unix: status.next_announce_unix,
+                interval_secs: status.interval_secs,
+                seeds: status.seeds,
+                peers: status.peers,
+                downloaded: status.downloaded,
+                peers_returned: status.peers_returned,
+                last_error: status.last_error.clone(),
+            }
+        })
+        .collect()
 }
 
 fn collect_peer_details(handle: &Arc<ManagedTorrent>) -> Vec<PeerView> {
@@ -1046,6 +1149,8 @@ fn collect_peer_details(handle: &Arc<ManagedTorrent>) -> Vec<PeerView> {
                 stats.client_name,
                 stats.counters.fetched_bytes,
                 stats.counters.uploaded_bytes,
+                stats.progress,
+                stats.is_seed,
             )
         })
         .collect();
@@ -1626,18 +1731,18 @@ mod tests {
 
     #[test]
     fn peer_view_resolves_country_from_address() {
-        let us = build_peer_view("8.8.8.8:51413".into(), None, 10, 20);
+        let us = build_peer_view("8.8.8.8:51413".into(), None, 10, 20, Some(0.42), Some(false));
         let country = us.country.expect("public IPv4 peer must resolve");
         assert_eq!(country.code, "US");
         assert_eq!(country.name, "United States");
 
-        let ca = build_peer_view("[2001:4860:4860::8888]:6881".into(), None, 0, 0);
+        let ca = build_peer_view("[2001:4860:4860::8888]:6881".into(), None, 0, 0, Some(1.0), Some(true));
         let country = ca.country.expect("public IPv6 peer must resolve");
         assert_eq!(country.code, "CA");
         assert_eq!(country.name, "Canada");
 
-        assert!(build_peer_view("127.0.0.1:51413".into(), None, 0, 0).country.is_none());
-        assert!(build_peer_view("192.0.2.88:52114".into(), None, 0, 0).country.is_none());
+        assert!(build_peer_view("127.0.0.1:51413".into(), None, 0, 0, None, None).country.is_none());
+        assert!(build_peer_view("192.0.2.88:52114".into(), None, 0, 0, Some(0.5), Some(false)).country.is_none());
     }
 
     #[test]
@@ -2056,6 +2161,91 @@ mod tests {
         assert!(add_trackers_to_torrent_bytes(b"d4:infoi1ee trailing", &trackers).is_none());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_torrent_can_resume_to_seeding() {
+        // A finished torrent that is paused maps to `Completed`. Resume must
+        // make it live again (seeding), both for one torrent and for Resume All.
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Resume Test";
+        let seed_root = root.path().join("seed");
+        let source = seed_root.join(name);
+        std::fs::create_dir_all(&source).unwrap();
+        let payload: Vec<u8> = (0..64_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(source.join("payload.bin"), &payload).unwrap();
+        // A second file keeps this a multi-file torrent stored in a folder
+        // named after the torrent.
+        std::fs::write(source.join("readme.txt"), b"oxidbit resume test\n").unwrap();
+
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: Vec::new(),
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: seed_root.clone(),
+            state_dir: root.path().join("state"),
+            listen_port: port,
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            ..Default::default()
+        });
+        manager.start().await.unwrap();
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let id = added.id;
+
+        let wait_for = |manager: TorrentManager, wanted: TorrentState| async move {
+            let mut last = String::from("no snapshot");
+            for _ in 0..200 {
+                let snap = manager.snapshot().await;
+                if let Some(t) = snap.torrents.iter().find(|t| t.id == id) {
+                    last = format!("state={:?} progress={}", t.state, t.progress);
+                    if t.state == wanted {
+                        return t.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("torrent did not reach {wanted:?}: {last}");
+        };
+
+        let seeding = wait_for(manager.clone(), TorrentState::Seeding).await;
+        assert!((seeding.progress - 1.0).abs() < 0.001);
+
+        manager.pause(id).await.unwrap();
+        wait_for(manager.clone(), TorrentState::Completed).await;
+
+        // Resume All (the toolbar action with no row selection) un-pauses it.
+        manager.resume_all().await.unwrap();
+        wait_for(manager.clone(), TorrentState::Seeding).await;
+
+        manager.pause(id).await.unwrap();
+        wait_for(manager.clone(), TorrentState::Completed).await;
+
+        // Per-torrent Resume (toolbar selection or context menu) also works.
+        manager.resume(id).await.unwrap();
+        wait_for(manager.clone(), TorrentState::Seeding).await;
+
+        manager.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mse_forced_peers_transfer_between_two_engines() {
         // Both engines require MSE/PE. A successful transfer proves that the
@@ -2075,6 +2265,191 @@ mod tests {
     async fn mse_on_seeder_accepts_plain_off_leecher() {
         // The On side accepts an incoming plaintext peer.
         run_peer_transfer(MseMode::Enabled, MseMode::Disabled).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn partial_peer_progress_is_reported_from_live_bitfield() {
+        // A leecher does not send Have messages for pieces a seeder already
+        // has. To see partial completion in a real engine snapshot, a third
+        // peer connects to the leecher while it holds only some pieces: the
+        // leecher sends its partial bitfield and the observer reports progress.
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Partial Peer Test";
+        let seed_root = root.path().join("seed");
+        let source = seed_root.join(name);
+        std::fs::create_dir_all(&source).unwrap();
+        let payload: Vec<u8> = (0..96_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(source.join("payload.bin"), &payload).unwrap();
+        std::fs::write(source.join("readme.txt"), b"oxidbit partial peer test\n").unwrap();
+
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: Vec::new(),
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let free_port = || {
+            let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let seed_port = free_port();
+        let mut leech_port = free_port();
+        while leech_port == seed_port {
+            leech_port = free_port();
+        }
+        let mut observer_port = free_port();
+        while observer_port == seed_port || observer_port == leech_port {
+            observer_port = free_port();
+        }
+
+        let seeder = TorrentManager::new(TorrentConfig {
+            download_dir: seed_root.clone(),
+            state_dir: root.path().join("seed-state"),
+            listen_port: seed_port,
+            download_limit_kib: 0,
+            // Slow upload keeps the leecher partial while the observer connects.
+            upload_limit_kib: 32,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        seeder.start().await.unwrap();
+        let seeded = seeder
+            .add(
+                AddSource::TorrentBytes(torrent_bytes.clone()),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut seeder_ready = false;
+        for _ in 0..120 {
+            let snap = seeder.snapshot().await;
+            if snap
+                .torrents
+                .iter()
+                .any(|t| t.id == seeded.id && (t.progress >= 1.0 || t.state == TorrentState::Seeding))
+            {
+                seeder_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(seeder_ready, "seeder did not finish checking seed files");
+
+        let leecher = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("leech"),
+            state_dir: root.path().join("leech-state"),
+            listen_port: leech_port,
+            download_limit_kib: 0,
+            upload_limit_kib: 0,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        leecher.start().await.unwrap();
+        let leecher_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), leech_port);
+        let seeder_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), seed_port);
+        let leech_session = leecher.session().unwrap();
+        let leech_response = leech_session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    initial_peers: Some(vec![seeder_addr]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let _leech_handle = leech_response.into_handle().unwrap();
+
+        let mut leecher_partial = false;
+        for _ in 0..600 {
+            let snap = leecher.snapshot().await;
+            if snap
+                .torrents
+                .iter()
+                .any(|t| t.pieces_have > 0 && t.pieces_have < t.total_pieces)
+            {
+                leecher_partial = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            leecher_partial,
+            "leecher never held partial pieces before the observer connected"
+        );
+
+        let observer = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("observer"),
+            state_dir: root.path().join("observer-state"),
+            listen_port: observer_port,
+            download_limit_kib: 0,
+            upload_limit_kib: 0,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        observer.start().await.unwrap();
+        let observer_session = observer.session().unwrap();
+        let observer_response = observer_session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    initial_peers: Some(vec![leecher_addr]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let _observer_handle = observer_response.into_handle().unwrap();
+
+        let mut found = None;
+        let mut last_seen = String::from("no peers in observer snapshots");
+        for _ in 0..600 {
+            let snap = observer.snapshot().await;
+            for peer in snap.torrents.into_iter().flat_map(|t| t.peers_detail) {
+                last_seen = format!(
+                    "address={} progress={:?} is_seed={:?}",
+                    peer.address, peer.progress, peer.is_seed
+                );
+                if peer.is_seed == Some(false)
+                    && peer.progress.is_some_and(|progress| progress > 0.0 && progress < 1.0)
+                {
+                    found = Some((peer.progress, peer.is_seed));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        observer.stop().await;
+        leecher.stop().await;
+        seeder.stop().await;
+        assert!(
+            found.is_some(),
+            "expected a live partial peer in observer snapshots; last: {last_seen}"
+        );
     }
 
     async fn run_peer_transfer(seeder_mode: MseMode, leecher_mode: MseMode) {
@@ -2117,7 +2492,9 @@ mod tests {
             state_dir: root.path().join("seed-state"),
             listen_port: seed_port,
             download_limit_kib: 0,
-            upload_limit_kib: 0,
+            // Keep the tiny loopback transfer alive long enough for the
+            // snapshots below to sample the connected peer reliably.
+            upload_limit_kib: 64,
             max_peers: Some(20),
             enable_dht: false,
             enable_lsd: false,
@@ -2183,37 +2560,58 @@ mod tests {
             .await
             .unwrap();
         let handle = response.into_handle().unwrap();
-        let (transfer, observed_peer) = tokio::time::timeout(Duration::from_secs(35), async {
-            let wait = handle.wait_until_completed();
-            tokio::pin!(wait);
-            let mut seen: Option<PeerView> = None;
-            loop {
-                let done = match tokio::time::timeout(Duration::from_millis(5), &mut wait).await {
-                    Ok(done) => Some(done),
-                    Err(_) => None,
-                };
-                if seen.is_none() {
-                    for manager in [&seeder, &leecher] {
-                        let snap = manager.snapshot().await;
-                        if let Some(peer) = snap
-                            .torrents
-                            .into_iter()
-                            .flat_map(|t| t.peers_detail)
-                            .next()
-                        {
-                            seen = Some(peer);
-                            break;
+        let (transfer, observed_peer, saw_seed_100) =
+            tokio::time::timeout(Duration::from_secs(40), async {
+                let wait = handle.wait_until_completed();
+                tokio::pin!(wait);
+                let mut seen: Option<PeerView> = None;
+                let mut saw_seed_100 = false;
+                let mut completed = None;
+                let mut peer_deadline = None;
+                loop {
+                    if completed.is_none() {
+                        match tokio::time::timeout(Duration::from_millis(5), &mut wait).await {
+                            Ok(done) => {
+                                completed = Some(done);
+                                peer_deadline =
+                                    Some(std::time::Instant::now() + Duration::from_secs(5));
+                            }
+                            Err(_) => {}
                         }
                     }
+                    if seen.is_none() || !saw_seed_100 {
+                        for manager in [&seeder, &leecher] {
+                            let snap = manager.snapshot().await;
+                            for peer in snap.torrents.into_iter().flat_map(|t| t.peers_detail) {
+                                if peer.is_seed == Some(true) && peer.progress == Some(1.0) {
+                                    saw_seed_100 = true;
+                                }
+                                if seen.is_none() {
+                                    seen = Some(peer);
+                                }
+                            }
+                        }
+                    }
+                    if completed.is_some() {
+                        // Small loopback transfers can finish before a snapshot
+                        // samples the live peers. Keep polling briefly after
+                        // completion so the assertions are not timing-flaky.
+                        let deadline_passed = peer_deadline
+                            .is_some_and(|deadline| std::time::Instant::now() >= deadline);
+                        if (seen.is_some() && saw_seed_100) || deadline_passed {
+                            return (completed.take().unwrap(), seen, saw_seed_100);
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
                 }
-                if let Some(done) = done {
-                    return (done, seen);
-                }
-            }
-        })
-        .await
-        .expect("peer-encryption test transfer timed out");
+            })
+            .await
+            .expect("peer-encryption test transfer timed out");
         transfer.expect("peer-encryption test transfer failed");
+        assert!(
+            saw_seed_100,
+            "expected a remote seeder at 100% done in engine snapshots"
+        );
         let peer = observed_peer
             .expect("no connected peer appeared in engine snapshots during transfer");
         assert!(
@@ -2241,6 +2639,1536 @@ mod tests {
 
         leecher.stop().await;
         seeder.stop().await;
+    }
+
+    #[test]
+    fn tracker_details_keep_order_and_clear_stale_stats() {
+        let trackers = vec![
+            "udp://a.example:1337/announce".to_string(),
+            "https://b.example/announce".to_string(),
+            "http://c.example/announce".to_string(),
+        ];
+        let statuses = vec![
+            librqbit::TrackerStatusSnapshot {
+                url: trackers[1].clone(),
+                state: librqbit::TrackerAnnounceState::Ok,
+                last_attempt_unix: Some(100),
+                last_success_unix: Some(101),
+                next_announce_unix: Some(191),
+                interval_secs: Some(90),
+                seeds: Some(12),
+                peers: Some(4),
+                downloaded: Some(77),
+                peers_returned: Some(50),
+                last_error: None,
+            },
+            librqbit::TrackerStatusSnapshot {
+                url: trackers[2].clone(),
+                state: librqbit::TrackerAnnounceState::Error,
+                last_attempt_unix: Some(105),
+                last_success_unix: None,
+                next_announce_unix: Some(115),
+                interval_secs: None,
+                seeds: None,
+                peers: None,
+                downloaded: None,
+                peers_returned: None,
+                last_error: Some("HTTP 503 Service Unavailable".into()),
+            },
+        ];
+
+        let details = build_tracker_details(&trackers, &statuses, true);
+        assert_eq!(details.len(), 3);
+        for (detail, url) in details.iter().zip(&trackers) {
+            assert_eq!(&detail.url, url, "tracker order must match the engine list");
+        }
+        // No status entry: Idle, no invented counts.
+        assert_eq!(details[0].state, TrackerStateView::Idle);
+        assert_eq!(details[0].seeds, None);
+        assert_eq!(details[0].last_success_unix, None);
+
+        assert_eq!(details[1].state, TrackerStateView::Working);
+        assert_eq!(details[1].last_attempt_unix, Some(100));
+        assert_eq!(details[1].last_success_unix, Some(101));
+        assert_eq!(details[1].next_announce_unix, Some(191));
+        assert_eq!(details[1].interval_secs, Some(90));
+        assert_eq!(details[1].seeds, Some(12));
+        assert_eq!(details[1].peers, Some(4));
+        assert_eq!(details[1].downloaded, Some(77));
+        assert_eq!(details[1].peers_returned, Some(50));
+        assert_eq!(details[1].last_error, None);
+
+        assert_eq!(details[2].state, TrackerStateView::Error);
+        assert_eq!(details[2].next_announce_unix, Some(115));
+        assert_eq!(
+            details[2].last_error.as_deref(),
+            Some("HTTP 503 Service Unavailable")
+        );
+
+        // Non-live torrents never carry stale announce stats.
+        let idle = build_tracker_details(&trackers, &statuses, false);
+        assert_eq!(idle.len(), 3);
+        assert!(
+            idle.iter().all(|detail| detail.state == TrackerStateView::Idle
+                && detail.seeds.is_none()
+                && detail.peers.is_none()
+                && detail.downloaded.is_none()
+                && detail.peers_returned.is_none()
+                && detail.last_attempt_unix.is_none()
+                && detail.last_success_unix.is_none()
+                && detail.next_announce_unix.is_none()
+                && detail.last_error.is_none()),
+            "paused/idle trackers must not show old stats: {idle:?}"
+        );
+
+        let stopped = TorrentManager::new(TorrentConfig::default());
+        assert!(matches!(
+            stopped.reannounce_trackers(1, None),
+            Err(TorrentError::NotRunning)
+        ));
+    }
+
+    async fn spawn_http_tracker(
+        interval_secs: u64,
+        complete: u32,
+        incomplete: u32,
+        downloaded: u64,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_http_tracker_after_failures(
+            0,
+            interval_secs,
+            Some(complete),
+            Some(incomplete),
+            Some(downloaded),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracker_announces_report_health_counts_and_reannounce_on_timer() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Tracker Test";
+        let seed_root = root.path().join("seed");
+        let source = seed_root.join(name);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("payload.bin"), b"oxidbit tracker test").unwrap();
+
+        let interval_secs = 3;
+        let (tracker_url, requests, tracker_task) =
+            spawn_http_tracker(interval_secs, 17, 5, 99).await;
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: vec![tracker_url.clone()],
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: seed_root.clone(),
+            state_dir: root.path().join("state"),
+            listen_port: port,
+            download_limit_kib: 0,
+            upload_limit_kib: 0,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        manager.start().await.unwrap();
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut working = None;
+        for _ in 0..120 {
+            let snap = manager.snapshot().await;
+            if let Some(t) = snap.torrents.iter().find(|t| t.id == added.id) {
+                if let Some(tr) = t.tracker_details.iter().find(|tr| tr.url == tracker_url) {
+                    if tr.state == TrackerStateView::Working && tr.last_success_unix.is_some() {
+                        working = Some(tr.clone());
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let tr = working.expect("tracker did not reach Working");
+        assert_eq!(tr.seeds, Some(17));
+        assert_eq!(tr.peers, Some(5));
+        assert_eq!(tr.downloaded, Some(99));
+        assert_eq!(tr.peers_returned, Some(1));
+        assert_eq!(tr.interval_secs, Some(interval_secs));
+        assert!(tr.last_attempt_unix.is_some());
+        assert!(tr.next_announce_unix.is_some());
+        assert!(tr.next_announce_unix >= tr.last_success_unix);
+        assert!(tr.last_error.is_none());
+        assert!(requests.load(Ordering::SeqCst) >= 1);
+
+        // An unknown tracker URL matches nothing.
+        assert_eq!(
+            manager
+                .reannounce_trackers(added.id, Some("http://127.0.0.1:1/announce"))
+                .unwrap(),
+            0
+        );
+
+        // Helper: wait for this torrent's tracker snapshot to reach the seed
+        // count that the server reports on announce attempt N (17 + N - 1).
+        async fn wait_for_tracker_seeds(
+            manager: &TorrentManager,
+            id: usize,
+            url: &str,
+            seeds: u32,
+            attempts: usize,
+        ) -> TrackerView {
+            for _ in 0..attempts {
+                let snap = manager.snapshot().await;
+                if let Some(tr) = snap
+                    .torrents
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.tracker_details.iter().find(|tr| tr.url == url))
+                {
+                    if tr.state == TrackerStateView::Working && tr.seeds == Some(seeds) {
+                        return tr.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("tracker snapshot did not refresh to seeds={seeds}");
+        }
+
+        // Manual reannounce interrupts the timer wait, reaches the tracker and
+        // refreshes the reported counts.
+        let before_manual = requests.load(Ordering::SeqCst);
+        assert_eq!(
+            manager
+                .reannounce_trackers(added.id, Some(&tracker_url))
+                .unwrap(),
+            1
+        );
+        let refreshed = wait_for_tracker_seeds(&manager, added.id, &tracker_url, 18, 20).await;
+        assert_eq!(refreshed.peers, Some(5));
+        assert_eq!(refreshed.downloaded, Some(100));
+        let after_manual = requests.load(Ordering::SeqCst);
+        assert!(
+            after_manual > before_manual,
+            "manual reannounce did not reach the tracker"
+        );
+
+        // The automatic timer sends another announce without a manual call.
+        let refreshed = wait_for_tracker_seeds(&manager, added.id, &tracker_url, 19, 120).await;
+        assert_eq!(refreshed.downloaded, Some(101));
+        let after_auto = requests.load(Ordering::SeqCst);
+        assert!(
+            after_auto > after_manual,
+            "tracker did not reannounce on its timer"
+        );
+
+        // Reannounce all (no target) also reaches the active tracker.
+        assert_eq!(manager.reannounce_trackers(added.id, None).unwrap(), 1);
+        let refreshed = wait_for_tracker_seeds(&manager, added.id, &tracker_url, 20, 20).await;
+        assert_eq!(refreshed.downloaded, Some(102));
+        let after_all = requests.load(Ordering::SeqCst);
+        assert!(
+            after_all > after_auto,
+            "reannounce-all did not reach the tracker"
+        );
+
+        // Paused torrents expose Idle trackers with no stale counts.
+        manager.pause(added.id).await.unwrap();
+        assert_eq!(manager.reannounce_trackers(added.id, None).unwrap(), 0);
+        let paused = manager.snapshot().await;
+        let paused_t = paused
+            .torrents
+            .iter()
+            .find(|t| t.id == added.id)
+            .expect("paused torrent stays listed");
+        let paused_tr = paused_t
+            .tracker_details
+            .iter()
+            .find(|tr| tr.url == tracker_url)
+            .expect("paused tracker stays listed");
+        assert_eq!(paused_tr.state, TrackerStateView::Idle);
+        assert_eq!(paused_tr.seeds, None);
+        assert_eq!(paused_tr.last_success_unix, None);
+        assert_eq!(paused_tr.next_announce_unix, None);
+
+        manager.stop().await;
+        tracker_task.abort();
+    }
+
+    async fn start_tracker_test_manager(
+        root: &Path,
+        seed_root: &Path,
+        state_name: &str,
+    ) -> TorrentManager {
+        let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: seed_root.to_path_buf(),
+            state_dir: root.join(state_name),
+            listen_port: port,
+            download_limit_kib: 0,
+            upload_limit_kib: 0,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        manager.start().await.unwrap();
+        manager
+    }
+
+    async fn wait_for_tracker_row(
+        manager: &TorrentManager,
+        torrent_id: usize,
+        url: &str,
+        attempts: usize,
+        mut ready: impl FnMut(&TrackerView) -> bool,
+    ) -> TrackerView {
+        let mut last = None;
+        for _ in 0..attempts {
+            let snap = manager.snapshot().await;
+            if let Some(row) = snap
+                .torrents
+                .iter()
+                .find(|t| t.id == torrent_id)
+                .and_then(|t| t.tracker_details.iter().find(|tr| tr.url == url))
+            {
+                last = Some(row.clone());
+                if ready(row) {
+                    return row.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("tracker row for {url} did not reach expected state; last={last:?}");
+    }
+
+    /// Minimal loopback HTTP tracker that fails the first `fail_first`
+    /// requests with HTTP 503, then answers with bencoded announce results.
+    async fn spawn_http_tracker_after_failures(
+        fail_first: usize,
+        interval_secs: u64,
+        complete: Option<u32>,
+        incomplete: Option<u32>,
+        downloaded: Option<u64>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+                if attempt < fail_first {
+                    let response = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+                // Change the reported counts on every announce so tests can
+                // prove that snapshots refresh after manual and timer calls.
+                // Keys stay in bencode order; omitted counts stay absent.
+                let mut body = b"d".to_vec();
+                if let Some(complete) = complete {
+                    body.extend_from_slice(
+                        format!("8:completei{}e", complete.saturating_add(attempt as u32))
+                            .as_bytes(),
+                    );
+                }
+                if let Some(downloaded) = downloaded {
+                    body.extend_from_slice(
+                        format!(
+                            "10:downloadedi{}e",
+                            downloaded.saturating_add(attempt as u64)
+                        )
+                        .as_bytes(),
+                    );
+                }
+                if let Some(incomplete) = incomplete {
+                    body.extend_from_slice(format!("10:incompletei{incomplete}e").as_bytes());
+                }
+                body.extend_from_slice(format!("8:intervali{interval_secs}e5:peers6:").as_bytes());
+                // One compact IPv4 peer: 127.0.0.1:6881.
+                body.extend_from_slice(&[127, 0, 0, 1, 0x1a, 0xe1]);
+                body.push(b'e');
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/announce"), requests, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracker_error_reports_status_and_manual_reannounce_recovers() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Tracker Error Test";
+        let seed_root = root.path().join("seed");
+        let source = seed_root.join(name);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("payload.bin"), b"oxidbit tracker error test").unwrap();
+
+        // First announce fails with HTTP 503; the next announce succeeds.
+        let interval_secs = 60;
+        let (tracker_url, requests, tracker_task) =
+            spawn_http_tracker_after_failures(1, interval_secs, Some(30), Some(6), Some(120)).await;
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: vec![tracker_url.clone()],
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let manager = start_tracker_test_manager(root.path(), &seed_root, "state").await;
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let failed = wait_for_tracker_row(&manager, added.id, &tracker_url, 400, |tr| {
+            tr.state == TrackerStateView::Error
+        })
+        .await;
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|err| err.contains("503")),
+            "tracker error should contain HTTP 503, got {:?}",
+            failed.last_error
+        );
+        assert!(failed.last_attempt_unix.is_some());
+        assert!(failed.last_success_unix.is_none());
+        let retry_at = failed
+            .next_announce_unix
+            .expect("tracker error must schedule a retry");
+        assert!(retry_at >= failed.last_attempt_unix.unwrap());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Manual reannounce must not wait for the 10s error backoff.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            manager
+                .reannounce_trackers(added.id, Some(&tracker_url))
+                .unwrap(),
+            1
+        );
+        let recovered = wait_for_tracker_row(&manager, added.id, &tracker_url, 200, |tr| {
+            tr.state == TrackerStateView::Working && tr.last_error.is_none()
+        })
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "manual reannounce waited for the error backoff: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(recovered.seeds, Some(31));
+        assert_eq!(recovered.peers, Some(6));
+        assert_eq!(recovered.downloaded, Some(121));
+        assert_eq!(recovered.peers_returned, Some(1));
+        assert_eq!(recovered.interval_secs, Some(interval_secs));
+        assert!(recovered.last_success_unix.is_some());
+        assert_eq!(recovered.last_error, None);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        manager.stop().await;
+        tracker_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracker_missing_http_counts_stay_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Tracker Missing Counts Test";
+        let seed_root = root.path().join("seed");
+        let source = seed_root.join(name);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("payload.bin"), b"oxidbit missing counts test").unwrap();
+
+        let interval_secs = 60;
+        let (tracker_url, requests, tracker_task) =
+            spawn_http_tracker_after_failures(0, interval_secs, None, None, None).await;
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: vec![tracker_url.clone()],
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let manager = start_tracker_test_manager(root.path(), &seed_root, "state").await;
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let row = wait_for_tracker_row(&manager, added.id, &tracker_url, 400, |tr| {
+            tr.state == TrackerStateView::Working
+        })
+        .await;
+        assert_eq!(
+            row.seeds, None,
+            "a tracker that omits complete must not report 0 seeds"
+        );
+        assert_eq!(
+            row.peers, None,
+            "a tracker that omits incomplete must not report 0 peers"
+        );
+        assert_eq!(row.downloaded, None);
+        assert_eq!(row.peers_returned, Some(1));
+        assert_eq!(row.interval_secs, Some(interval_secs));
+        assert_eq!(row.last_error, None);
+        assert!(requests.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        manager.stop().await;
+        tracker_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reannounce_targets_only_selected_tracker() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Two Tracker Test";
+        let seed_root = root.path().join("seed");
+        let source = seed_root.join(name);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("payload.bin"), b"oxidbit two tracker test").unwrap();
+
+        // Long intervals keep the automatic timer out of this test.
+        let interval_secs = 60;
+        let (url_a, requests_a, task_a) = spawn_http_tracker(interval_secs, 10, 2, 40).await;
+        let (url_b, requests_b, task_b) = spawn_http_tracker(interval_secs, 20, 3, 70).await;
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: vec![url_a.clone(), url_b.clone()],
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let manager = start_tracker_test_manager(root.path(), &seed_root, "state").await;
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let row_a = wait_for_tracker_row(&manager, added.id, &url_a, 400, |tr| {
+            tr.state == TrackerStateView::Working
+        })
+        .await;
+        let row_b = wait_for_tracker_row(&manager, added.id, &url_b, 400, |tr| {
+            tr.state == TrackerStateView::Working
+        })
+        .await;
+        assert_eq!(row_a.seeds, Some(10));
+        assert_eq!(row_a.peers, Some(2));
+        assert_eq!(row_a.downloaded, Some(40));
+        assert_eq!(row_a.peers_returned, Some(1));
+        assert_eq!(row_a.interval_secs, Some(interval_secs));
+        assert_eq!(row_b.seeds, Some(20));
+        assert_eq!(row_b.peers, Some(3));
+        assert_eq!(row_b.downloaded, Some(70));
+        assert_eq!(row_b.peers_returned, Some(1));
+        assert_eq!(row_b.interval_secs, Some(interval_secs));
+        assert_eq!(requests_a.load(Ordering::SeqCst), 1);
+        assert_eq!(requests_b.load(Ordering::SeqCst), 1);
+
+        // Reannounce only tracker A. Tracker B must receive no request.
+        assert_eq!(
+            manager
+                .reannounce_trackers(added.id, Some(&url_a))
+                .unwrap(),
+            1
+        );
+        let row_a2 = wait_for_tracker_row(&manager, added.id, &url_a, 200, |tr| {
+            tr.state == TrackerStateView::Working && tr.seeds == Some(11)
+        })
+        .await;
+        assert_eq!(row_a2.peers, Some(2));
+        assert_eq!(row_a2.downloaded, Some(41));
+        assert_eq!(requests_a.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            requests_b.load(Ordering::SeqCst),
+            1,
+            "reannouncing one tracker must not announce the other tracker"
+        );
+        let row_b_after = wait_for_tracker_row(&manager, added.id, &url_b, 4, |tr| {
+            tr.state == TrackerStateView::Working
+        })
+        .await;
+        assert_eq!(row_b_after.seeds, Some(20));
+
+        // Reannounce all reaches both trackers.
+        assert_eq!(manager.reannounce_trackers(added.id, None).unwrap(), 2);
+        let row_a3 = wait_for_tracker_row(&manager, added.id, &url_a, 200, |tr| {
+            tr.state == TrackerStateView::Working && tr.seeds == Some(12)
+        })
+        .await;
+        let row_b3 = wait_for_tracker_row(&manager, added.id, &url_b, 200, |tr| {
+            tr.state == TrackerStateView::Working && tr.seeds == Some(21)
+        })
+        .await;
+        assert_eq!(row_a3.downloaded, Some(42));
+        assert_eq!(row_b3.downloaded, Some(71));
+        assert_eq!(requests_a.load(Ordering::SeqCst), 3);
+        assert_eq!(requests_b.load(Ordering::SeqCst), 2);
+
+        manager.stop().await;
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[derive(Clone, Default)]
+    struct SwarmTracker {
+        inner: Arc<std::sync::Mutex<SwarmTrackerState>>,
+    }
+
+    #[derive(Default)]
+    struct SwarmTrackerState {
+        peers: std::collections::BTreeMap<u16, ()>,
+        events: std::collections::BTreeMap<u16, Vec<String>>,
+        announces: std::collections::BTreeMap<u16, usize>,
+        lefts: std::collections::BTreeMap<u16, Vec<Option<u64>>>,
+        last_peers_returned: std::collections::BTreeMap<u16, Vec<u16>>,
+    }
+
+    impl SwarmTracker {
+        fn has_peer(&self, port: u16) -> bool {
+            self.inner.lock().unwrap().peers.contains_key(&port)
+        }
+
+        /// Record one announce and return the other known peer ports.
+        fn record_announce(&self, port: u16, event: Option<&str>, left: Option<u64>) -> Vec<u16> {
+            let mut state = self.inner.lock().unwrap();
+            let name = event.unwrap_or("none").to_owned();
+            *state.announces.entry(port).or_default() += 1;
+            state.events.entry(port).or_default().push(name);
+            state.lefts.entry(port).or_default().push(left);
+            if event == Some("stopped") {
+                state.peers.remove(&port);
+            } else {
+                state.peers.insert(port, ());
+            }
+            let others: Vec<u16> = state
+                .peers
+                .keys()
+                .copied()
+                .filter(|p| *p != port)
+                .collect();
+            state.last_peers_returned.insert(port, others.clone());
+            others
+        }
+
+        fn lefts_for(&self, port: u16) -> Vec<Option<u64>> {
+            self.inner
+                .lock()
+                .unwrap()
+                .lefts
+                .get(&port)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn remove_peer(&self, port: u16) {
+            self.inner.lock().unwrap().peers.remove(&port);
+        }
+
+        fn add_peer(&self, port: u16) {
+            self.inner.lock().unwrap().peers.insert(port, ());
+        }
+
+        fn events_for(&self, port: u16) -> Vec<String> {
+            self.inner
+                .lock()
+                .unwrap()
+                .events
+                .get(&port)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn completed_count(&self, port: u16) -> usize {
+            self.events_for(port)
+                .iter()
+                .filter(|event| event.as_str() == "completed")
+                .count()
+        }
+
+        fn announces_for(&self, port: u16) -> usize {
+            self.inner
+                .lock()
+                .unwrap()
+                .announces
+                .get(&port)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn peers_returned_to(&self, port: u16) -> Vec<u16> {
+            self.inner
+                .lock()
+                .unwrap()
+                .last_peers_returned
+                .get(&port)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    /// Minimal multi-peer HTTP tracker. It records every announce per listen
+    /// port and returns all other known peers as compact IPv4 addresses.
+    async fn spawn_swarm_http_tracker(
+        interval_secs: u64,
+    ) -> (
+        String,
+        SwarmTracker,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tracker = SwarmTracker::default();
+        let shared = tracker.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let target = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let query = target
+                    .split_once('?')
+                    .map(|(_, query)| query)
+                    .unwrap_or("");
+
+                let mut port: Option<u16> = None;
+                let mut event: Option<String> = None;
+                let mut left: Option<u64> = None;
+                for pair in query.split('&') {
+                    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                    match key {
+                        "port" => port = value.parse().ok(),
+                        "event" => event = Some(value.to_owned()),
+                        "left" => left = value.parse().ok(),
+                        _ => {}
+                    }
+                }
+
+                let peer_ports = port
+                    .map(|port| shared.record_announce(port, event.as_deref(), left))
+                    .unwrap_or_default();
+                let complete = peer_ports.len();
+
+                let mut peers = Vec::with_capacity(peer_ports.len() * 6);
+                for peer_port in peer_ports {
+                    peers.extend_from_slice(&[
+                        127,
+                        0,
+                        0,
+                        1,
+                        (peer_port >> 8) as u8,
+                        (peer_port & 0xff) as u8,
+                    ]);
+                }
+                let mut body = format!(
+                    "d8:completei{complete}e10:downloadedi0e10:incompletei0e8:intervali{interval_secs}e5:peers{}:",
+                    peers.len()
+                )
+                .into_bytes();
+                body.extend_from_slice(&peers);
+                body.push(b'e');
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/announce"), tracker, task)
+    }
+
+    /// Minimal BEP 15 UDP tracker. It records announces per listen port and
+    /// returns the other known peers as compact IPv4 addresses.
+    async fn spawn_swarm_udp_tracker(
+        interval_secs: u32,
+    ) -> (String, SwarmTracker, tokio::task::JoinHandle<()>) {
+        let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let tracker = SwarmTracker::default();
+        let shared = tracker.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((len, peer_addr)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                if len < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let tid = &buf[12..16];
+                match action {
+                    0 => {
+                        // Connect: action, same transaction id, connection id.
+                        let mut resp = Vec::with_capacity(16);
+                        resp.extend_from_slice(&0u32.to_be_bytes());
+                        resp.extend_from_slice(tid);
+                        resp.extend_from_slice(&0x41727101980u64.to_be_bytes());
+                        let _ = socket.send_to(&resp, peer_addr).await;
+                    }
+                    1 if len >= 98 => {
+                        // Announce: left at 64..72, event at 80..84, port at 96..98.
+                        let left = u64::from_be_bytes(buf[64..72].try_into().unwrap());
+                        let event = u32::from_be_bytes(buf[80..84].try_into().unwrap());
+                        let port = u16::from_be_bytes(buf[96..98].try_into().unwrap());
+                        let name = match event {
+                            1 => "completed",
+                            2 => "started",
+                            3 => "stopped",
+                            _ => "none",
+                        };
+                        let peer_ports = shared.record_announce(port, Some(name), Some(left));
+                        let mut resp = Vec::with_capacity(20 + peer_ports.len() * 6);
+                        resp.extend_from_slice(&1u32.to_be_bytes());
+                        resp.extend_from_slice(tid);
+                        resp.extend_from_slice(&interval_secs.to_be_bytes());
+                        resp.extend_from_slice(&(peer_ports.len() as u32).to_be_bytes()); // leechers
+                        resp.extend_from_slice(&0u32.to_be_bytes()); // seeders
+                        for peer_port in peer_ports {
+                            resp.extend_from_slice(&[
+                                127,
+                                0,
+                                0,
+                                1,
+                                (peer_port >> 8) as u8,
+                                (peer_port & 0xff) as u8,
+                            ]);
+                        }
+                        let _ = socket.send_to(&resp, peer_addr).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (format!("udp://{addr}/announce"), tracker, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn completed_torrent_reannounces_and_seeds_new_leecher() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Seeding Test";
+        let seed_root = root.path().join("seed");
+        std::fs::create_dir_all(&seed_root).unwrap();
+        let payload: Vec<u8> = (0..65_536u32).map(|i| ((i * 7) % 251) as u8).collect();
+        std::fs::write(seed_root.join("payload.bin"), &payload).unwrap();
+
+        let tracker_interval = 3u64;
+        let (tracker_url, tracker, tracker_task) =
+            spawn_swarm_http_tracker(tracker_interval).await;
+        let created = create_torrent(
+            &seed_root,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: vec![tracker_url.clone()],
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let free_port = || {
+            let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let source_port = free_port();
+        let mut target_port = free_port();
+        while target_port == source_port {
+            target_port = free_port();
+        }
+        let mut leecher_port = free_port();
+        while leecher_port == source_port || leecher_port == target_port {
+            leecher_port = free_port();
+        }
+
+        let make_manager = |download_dir: &Path, state_name: &str, listen_port: u16| {
+            TorrentManager::new(TorrentConfig {
+                download_dir: download_dir.to_path_buf(),
+                state_dir: root.path().join(state_name),
+                listen_port,
+                download_limit_kib: 0,
+                upload_limit_kib: 0,
+                max_peers: Some(20),
+                enable_dht: false,
+                enable_lsd: false,
+                ipv4_only: true,
+                blocklist_file: None,
+                mse_mode: MseMode::Disabled,
+            })
+        };
+
+        // Source seeder already holds the data and registers with the tracker.
+        let source_mgr = make_manager(&seed_root, "source-state", source_port);
+        source_mgr.start().await.unwrap();
+        let source_added = source_mgr
+            .add(
+                AddSource::TorrentBytes(torrent_bytes.clone()),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut source_ready = false;
+        let mut source_diag = String::from("no snapshot");
+        for _ in 0..400 {
+            let snap = source_mgr.snapshot().await;
+            if let Some(t) = snap.torrents.iter().find(|t| t.id == source_added.id) {
+                source_diag = format!(
+                    "state={:?} progress={} pieces={}/{} save_path={:?} files={:?} error={:?}",
+                    t.state, t.progress, t.pieces_have, t.total_pieces, t.save_path, t.files, t.error
+                );
+                if t.state == TorrentState::Seeding && tracker.has_peer(source_port) {
+                    source_ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            source_ready,
+            "source seeder did not register with the tracker: {source_diag}; events={:?}",
+            tracker.events_for(source_port)
+        );
+
+        // Target downloads from source, completes, and must become a live seed.
+        let target_root = root.path().join("target");
+        let target_mgr = make_manager(&target_root, "target-state", target_port);
+        target_mgr.start().await.unwrap();
+        let target_added = target_mgr
+            .add(
+                AddSource::TorrentBytes(torrent_bytes.clone()),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let downloaded_path = target_root.join("payload.bin");
+        let mut target_seeding = false;
+        for _ in 0..600 {
+            let snap = target_mgr.snapshot().await;
+            let state = snap
+                .torrents
+                .iter()
+                .find(|t| t.id == target_added.id)
+                .map(|t| t.state);
+            if state == Some(TorrentState::Seeding)
+                && std::fs::read(&downloaded_path).ok().as_deref() == Some(payload.as_slice())
+            {
+                target_seeding = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            target_seeding,
+            "target did not complete and enter Seeding; events={:?}",
+            tracker.events_for(target_port)
+        );
+
+        let mut completed_seen = false;
+        for _ in 0..400 {
+            if tracker.completed_count(target_port) >= 1 {
+                completed_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let events_after_completion = tracker.events_for(target_port);
+        assert!(
+            completed_seen,
+            "tracker did not receive event=completed after target finished: {events_after_completion:?}"
+        );
+        assert_eq!(
+            events_after_completion
+                .iter()
+                .filter(|event| event.as_str() == "started")
+                .count(),
+            1,
+            "started event must be sent once: {events_after_completion:?}"
+        );
+        assert_eq!(
+            events_after_completion
+                .iter()
+                .filter(|event| event.as_str() == "completed")
+                .count(),
+            1,
+            "completed event must be sent once: {events_after_completion:?}"
+        );
+        assert_eq!(
+            events_after_completion.first().map(String::as_str),
+            Some("started"),
+            "first announce must be started: {events_after_completion:?}"
+        );
+
+        let target_row = wait_for_tracker_row(
+            &target_mgr,
+            target_added.id,
+            &tracker_url,
+            200,
+            |tr| tr.state == TrackerStateView::Working && tr.next_announce_unix.is_some(),
+        )
+        .await;
+        assert!(target_row.last_success_unix.is_some());
+
+        // Automatic reannounce must continue after completion.
+        let announces_at_completion = tracker.announces_for(target_port);
+        let mut reannounced = false;
+        for _ in 0..400 {
+            if tracker.announces_for(target_port) > announces_at_completion {
+                reannounced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let events_after_timer = tracker.events_for(target_port);
+        assert!(
+            reannounced,
+            "completed torrent stopped announcing on its timer: {events_after_timer:?}"
+        );
+        assert_eq!(
+            tracker.completed_count(target_port),
+            1,
+            "completed event must not repeat on later announces: {events_after_timer:?}"
+        );
+        let completed_index = events_after_timer
+            .iter()
+            .position(|event| event.as_str() == "completed")
+            .expect("completed event");
+        assert!(
+            events_after_timer[completed_index + 1..]
+                .iter()
+                .all(|event| event.as_str() == "none"),
+            "later announces must not resend started/completed: {events_after_timer:?}"
+        );
+        let target_lefts = tracker.lefts_for(target_port);
+        assert_eq!(
+            target_lefts.get(completed_index).copied().flatten(),
+            Some(0),
+            "completed announce must report left=0: {target_lefts:?}"
+        );
+
+        // Leave target as the only seed. A fresh leecher must learn it from the
+        // tracker and download the full payload from the completed target.
+        source_mgr.stop().await;
+        tracker.remove_peer(source_port);
+        let uploaded_before = target_mgr
+            .snapshot()
+            .await
+            .torrents
+            .into_iter()
+            .find(|t| t.id == target_added.id)
+            .map(|t| t.uploaded_bytes)
+            .unwrap_or(0);
+
+        let leecher_root = root.path().join("leecher");
+        let leecher_mgr = make_manager(&leecher_root, "leecher-state", leecher_port);
+        leecher_mgr.start().await.unwrap();
+        let leecher_added = leecher_mgr
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let leecher_path = leecher_root.join("payload.bin");
+        let mut leecher_seeding = false;
+        for _ in 0..600 {
+            let snap = leecher_mgr.snapshot().await;
+            let state = snap
+                .torrents
+                .iter()
+                .find(|t| t.id == leecher_added.id)
+                .map(|t| t.state);
+            if state == Some(TorrentState::Seeding)
+                && std::fs::read(&leecher_path).ok().as_deref() == Some(payload.as_slice())
+            {
+                leecher_seeding = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let leecher_peers = tracker.peers_returned_to(leecher_port);
+        assert!(
+            leecher_peers.contains(&target_port),
+            "tracker did not give the completed target peer to the new leecher: {leecher_peers:?}"
+        );
+        assert!(
+            leecher_seeding,
+            "new leecher did not download from the completed target; target events={:?} target peers={:?} leecher events={:?}",
+            tracker.events_for(target_port),
+            tracker.peers_returned_to(leecher_port),
+            tracker.events_for(leecher_port)
+        );
+
+        let target_snap = target_mgr.snapshot().await;
+        let target_after = target_snap
+            .torrents
+            .iter()
+            .find(|t| t.id == target_added.id)
+            .expect("target stays listed");
+        assert_eq!(target_after.state, TorrentState::Seeding);
+        assert!(
+            target_after.uploaded_bytes > uploaded_before,
+            "completed target did not upload to the new leecher: before={uploaded_before} after={} peers={:?}",
+            target_after.uploaded_bytes,
+            target_after.peers_detail
+        );
+        let final_row = target_after
+            .tracker_details
+            .iter()
+            .find(|tr| tr.url == tracker_url)
+            .expect("target tracker row stays listed");
+        assert_eq!(final_row.state, TrackerStateView::Working);
+        assert!(final_row.next_announce_unix.is_some());
+
+        leecher_mgr.stop().await;
+        target_mgr.stop().await;
+        tracker_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn udp_tracker_sends_completed_once_and_keeps_announcing() {
+        let root = tempfile::tempdir().unwrap();
+        let seed_root = root.path().join("seed");
+        std::fs::create_dir_all(&seed_root).unwrap();
+        let payload: Vec<u8> = (0..65_536u32).map(|i| ((i * 11) % 251) as u8).collect();
+        std::fs::write(seed_root.join("payload.bin"), &payload).unwrap();
+
+        // The engine clamps the tracker interval to 5 seconds. An interval of 1
+        // lets the test check that completed is sent promptly (not on the next
+        // timer tick) and that later timer announces keep running.
+        let (tracker_url, tracker, tracker_task) = spawn_swarm_udp_tracker(1).await;
+        let created = create_torrent(
+            &seed_root,
+            CreateTorrentOptions {
+                name: Some("OxidBit UDP Test"),
+                trackers: vec![tracker_url.clone()],
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let free_port = || {
+            let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let source_port = free_port();
+        let mut target_port = free_port();
+        while target_port == source_port {
+            target_port = free_port();
+        }
+
+        let make_manager = |download_dir: &Path, state_name: &str, listen_port: u16| {
+            TorrentManager::new(TorrentConfig {
+                download_dir: download_dir.to_path_buf(),
+                state_dir: root.path().join(state_name),
+                listen_port,
+                download_limit_kib: 0,
+                upload_limit_kib: 0,
+                max_peers: Some(20),
+                enable_dht: false,
+                enable_lsd: false,
+                ipv4_only: true,
+                blocklist_file: None,
+                mse_mode: MseMode::Disabled,
+            })
+        };
+
+        let source_mgr = make_manager(&seed_root, "source-state", source_port);
+        source_mgr.start().await.unwrap();
+        let source_added = source_mgr
+            .add(
+                AddSource::TorrentBytes(torrent_bytes.clone()),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut source_ready = false;
+        for _ in 0..400 {
+            let snap = source_mgr.snapshot().await;
+            if snap.torrents.iter().any(|t| {
+                t.id == source_added.id && t.state == TorrentState::Seeding
+            }) && tracker.has_peer(source_port)
+            {
+                source_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            source_ready,
+            "source seed did not start and announce to the UDP tracker: events={:?}",
+            tracker.events_for(source_port)
+        );
+
+        // Target learns the source from the UDP tracker peer list. Its tracker
+        // announce reports started, then completed, then no event.
+        let target_root = root.path().join("target");
+        let target_mgr = make_manager(&target_root, "target-state", target_port);
+        target_mgr.start().await.unwrap();
+        let target_added = target_mgr
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let downloaded_path = target_root.join("payload.bin");
+        let mut target_seeding = false;
+        for _ in 0..600 {
+            let snap = target_mgr.snapshot().await;
+            let state = snap
+                .torrents
+                .iter()
+                .find(|t| t.id == target_added.id)
+                .map(|t| t.state);
+            if state == Some(TorrentState::Seeding)
+                && std::fs::read(&downloaded_path).ok().as_deref() == Some(payload.as_slice())
+            {
+                target_seeding = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            target_seeding,
+            "target did not complete via UDP-tracked torrent; events={:?}",
+            tracker.events_for(target_port)
+        );
+
+        // The timer interval is 5 seconds, so completed within 3 seconds must
+        // come from the completion wake-up, not a periodic timer announce.
+        let mut completed_seen = false;
+        for _ in 0..60 {
+            if tracker.completed_count(target_port) >= 1 {
+                completed_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let events_after_completion = tracker.events_for(target_port);
+        assert!(
+            completed_seen,
+            "UDP tracker did not receive a prompt completed event: {events_after_completion:?}"
+        );
+        assert_eq!(
+            events_after_completion
+                .iter()
+                .filter(|event| event.as_str() == "started")
+                .count(),
+            1,
+            "UDP started event must be sent once: {events_after_completion:?}"
+        );
+        assert_eq!(
+            tracker.completed_count(target_port),
+            1,
+            "UDP completed event must be sent once: {events_after_completion:?}"
+        );
+        assert_eq!(
+            events_after_completion.first().map(String::as_str),
+            Some("started"),
+            "first UDP announce must be started: {events_after_completion:?}"
+        );
+
+        let announces_at_completion = tracker.announces_for(target_port);
+        let mut reannounced = false;
+        for _ in 0..240 {
+            if tracker.announces_for(target_port) > announces_at_completion {
+                reannounced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let events_after_timer = tracker.events_for(target_port);
+        assert!(
+            reannounced,
+            "completed torrent stopped UDP announces on its timer: {events_after_timer:?}"
+        );
+        assert_eq!(
+            tracker.completed_count(target_port),
+            1,
+            "UDP completed event must not repeat on later announces: {events_after_timer:?}"
+        );
+        let completed_index = events_after_timer
+            .iter()
+            .position(|event| event.as_str() == "completed")
+            .expect("completed event");
+        assert!(
+            events_after_timer[completed_index + 1..]
+                .iter()
+                .all(|event| event.as_str() == "none"),
+            "later UDP announces must not resend started/completed: {events_after_timer:?}"
+        );
+        assert_eq!(
+            tracker.lefts_for(target_port)
+                .get(completed_index)
+                .copied()
+                .flatten(),
+            Some(0),
+            "UDP completed announce must report left=0"
+        );
+
+        let row = wait_for_tracker_row(
+            &target_mgr,
+            target_added.id,
+            &tracker_url,
+            200,
+            |tr| tr.state == TrackerStateView::Working && tr.next_announce_unix.is_some(),
+        )
+        .await;
+        assert!(row.last_success_unix.is_some());
+
+        source_mgr.stop().await;
+        target_mgr.stop().await;
+        tracker_task.abort();
+    }
+
+    /// A finished seeder must keep the bounded retry for outgoing peers that
+    /// fail to connect. Before this fix, the finished state parked every failed
+    /// peer as NotNeeded forever, and later tracker replies ignored it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_seeder_retries_failed_outgoing_peer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let seed_root = root.path().join("seed");
+        std::fs::create_dir_all(&seed_root).unwrap();
+        let payload: Vec<u8> = (0..32_768u32).map(|i| (i % 239) as u8).collect();
+        std::fs::write(seed_root.join("payload.bin"), &payload).unwrap();
+
+        // A long tracker interval isolates retries from periodic announces.
+        let (tracker_url, tracker, tracker_task) = spawn_swarm_http_tracker(300).await;
+
+        // A fake peer port accepts TCP and closes before the handshake, so each
+        // outgoing attempt fails quickly.
+        let fake_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let fake_port = fake_listener.local_addr().unwrap().port();
+        tracker.add_peer(fake_port);
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let attempts_task = attempts.clone();
+        let fake_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = fake_listener.accept().await else {
+                    break;
+                };
+                attempts_task.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let free_port = || {
+            let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let mut listen_port = free_port();
+        while listen_port == fake_port {
+            listen_port = free_port();
+        }
+
+        let created = create_torrent(
+            &seed_root,
+            CreateTorrentOptions {
+                name: Some("OxidBit Retry Test"),
+                trackers: vec![tracker_url.clone()],
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: seed_root.clone(),
+            state_dir: root.path().join("state"),
+            listen_port,
+            download_limit_kib: 0,
+            upload_limit_kib: 0,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        manager.start().await.unwrap();
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut working = false;
+        for _ in 0..400 {
+            let snap = manager.snapshot().await;
+            if snap.torrents.iter().any(|t| {
+                t.id == added.id
+                    && t.state == TorrentState::Seeding
+                    && t.tracker_details
+                        .iter()
+                        .any(|tr| tr.url == tracker_url && tr.state == TrackerStateView::Working)
+            }) {
+                working = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(working, "completed seed did not reach Working tracker state");
+
+        let mut first_attempt = false;
+        for _ in 0..200 {
+            if attempts.load(Ordering::SeqCst) >= 1 {
+                first_attempt = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            first_attempt,
+            "completed seed did not try the tracker-supplied peer"
+        );
+
+        // First retry delay uses the initial 10-second backoff with jitter.
+        // Allow up to 60 seconds so a slower machine does not make it flaky;
+        // a regression waits the full window and then fails on the assertion.
+        let mut retried = false;
+        for _ in 0..1200 {
+            if attempts.load(Ordering::SeqCst) >= 2 {
+                retried = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            retried,
+            "completed seeder did not retry a failed outgoing peer: attempts={} tracker_events={:?}",
+            attempts.load(Ordering::SeqCst),
+            tracker.events_for(listen_port)
+        );
+        let snap = manager.snapshot().await;
+        let row = snap
+            .torrents
+            .iter()
+            .find(|t| t.id == added.id)
+            .expect("seed stays listed");
+        assert_eq!(row.state, TorrentState::Seeding);
+        assert_eq!(
+            tracker.completed_count(listen_port),
+            0,
+            "a torrent already complete at start must not send completed after started"
+        );
+        assert_eq!(
+            tracker.events_for(listen_port).first().map(String::as_str),
+            Some("started")
+        );
+
+        manager.stop().await;
+        fake_task.abort();
+        tracker_task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

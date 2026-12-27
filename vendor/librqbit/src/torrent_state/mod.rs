@@ -191,6 +191,7 @@ pub struct ManagedTorrentShared {
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
+    pub(crate) tracker_monitor: tracker_comms::TrackerCommsMonitor,
 
     // "dn" from magnet link
     pub(crate) magnet_name: Option<String>,
@@ -249,6 +250,21 @@ impl ManagedTorrent {
 
     pub fn info_hash(&self) -> Id20 {
         self.shared.info_hash
+    }
+
+    /// Status of every active tracker announce for this torrent.
+    pub fn tracker_statuses(&self) -> Vec<tracker_comms::TrackerStatusSnapshot> {
+        self.shared.tracker_monitor.snapshot()
+    }
+
+    /// Request an immediate announce for one tracker URL, or for all active
+    /// trackers when `tracker` is `None`. Returns how many active trackers
+    /// matched. A paused torrent has no active announce loops and returns 0.
+    pub fn reannounce_trackers(&self, tracker: Option<&str>) -> usize {
+        if self.is_paused() {
+            return 0;
+        }
+        self.shared.tracker_monitor.reannounce(tracker)
     }
 
     pub fn only_files(&self) -> Option<Vec<usize>> {
@@ -479,6 +495,7 @@ impl ManagedTorrent {
         match &g.state {
             ManagedTorrentState::Live(live) => {
                 let paused = live.pause()?;
+                self.shared.tracker_monitor.stop();
                 g.state = ManagedTorrentState::Paused(paused);
                 g.paused = true;
                 self.state_change_notify.notify_waiters();
@@ -486,6 +503,7 @@ impl ManagedTorrent {
             }
             ManagedTorrentState::Initializing(init) => {
                 let init = init.clone();
+                self.shared.tracker_monitor.stop();
                 g.paused = true;
                 init.request_pause();
                 self.state_change_notify.notify_waiters();

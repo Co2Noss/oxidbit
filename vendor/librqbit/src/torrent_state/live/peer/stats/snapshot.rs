@@ -29,6 +29,10 @@ pub struct PeerStats {
     pub state: &'static str,
     pub conn_kind: Option<ConnectionKind>,
     pub client_name: Option<String>,
+    /// Fraction of the torrent's pieces the peer has (0.0..=1.0), when known.
+    pub progress: Option<f32>,
+    /// True when the peer has every piece (a seeder).
+    pub is_seed: Option<bool>,
 }
 
 impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
@@ -54,9 +58,37 @@ impl From<&super::atomic::PeerCountersAtomic> for PeerCounters {
     }
 }
 
-impl From<&Peer> for PeerStats {
-    fn from(peer: &Peer) -> Self {
+impl PeerStats {
+    /// Build a snapshot using the torrent's real piece count. Peer bitfields
+    /// are byte-aligned (they can have padding bits past the last piece), so
+    /// count only `0..total_pieces`. Without a piece count (the `From` fallback),
+    /// use the bitfield length; callers with a torrent should pass the exact count.
+    pub(crate) fn from_peer(peer: &Peer, total_pieces: usize) -> Self {
         let state = peer.get_state();
+        let (progress, is_seed) = match state {
+            PeerState::Live(l) => {
+                let is_seed = Some(l.seeder);
+                let progress = if l.seeder {
+                    Some(1.0)
+                } else if l.bitfield.is_empty() {
+                    None
+                } else {
+                    let bits = if total_pieces > 0 {
+                        l.bitfield.get(0..total_pieces).map(|b| b.count_ones()).unwrap_or(0)
+                    } else {
+                        l.bitfield.count_ones()
+                    };
+                    let total = if total_pieces > 0 {
+                        total_pieces
+                    } else {
+                        l.bitfield.len()
+                    };
+                    (total > 0).then(|| (bits as f32 / total as f32).clamp(0.0, 1.0))
+                };
+                (progress, is_seed)
+            }
+            _ => (None, None),
+        };
         Self {
             counters: peer.stats.counters.as_ref().into(),
             state: state.name(),
@@ -68,7 +100,15 @@ impl From<&Peer> for PeerStats {
                 PeerState::Live(l) => l.client_name.clone(),
                 _ => None,
             },
+            progress,
+            is_seed,
         }
+    }
+}
+
+impl From<&Peer> for PeerStats {
+    fn from(peer: &Peer) -> Self {
+        Self::from_peer(peer, 0)
     }
 }
 

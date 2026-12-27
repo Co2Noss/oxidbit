@@ -1,5 +1,8 @@
 /target
+/vendor/*/target
+/vendor/*/Cargo.lock
 /tmp
+/dist/
 /.tmp*
 *.log
 *.pdb

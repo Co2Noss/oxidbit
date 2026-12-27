@@ -6,15 +6,31 @@
 //! inside the UI.
 
 mod app;
+mod flags;
 mod peerblock;
 mod settings;
+mod statistics;
 mod theme;
 mod trackers;
 mod transfers;
+mod updates;
 mod vpn;
 
 pub use app::OxidBitApp;
 pub use theme::install_theme;
+
+/// RGBA icon for the native window and taskbar.
+pub fn window_icon() -> egui::IconData {
+    let bytes = include_bytes!("../../../assets/oxidbit-icon.png");
+    let image = image::load_from_memory(bytes)
+        .expect("bundled OxidBit icon must decode")
+        .to_rgba8();
+    egui::IconData {
+        rgba: image.as_raw().clone(),
+        width: image.width(),
+        height: image.height(),
+    }
+}
 
 pub const APP_NAME: &str = "OxidBit";
 
@@ -30,8 +46,94 @@ pub struct UiModel {
     pub peerblock: PeerBlockUi,
     pub settings: SettingsUi,
     pub platform: PlatformUi,
+    pub update: UpdateUi,
     pub notices: Vec<NoticeUi>,
     pub settings_rev: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateStatusUi {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    ReadyToInstall,
+    Installing,
+    Error,
+}
+
+impl UpdateStatusUi {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Not checked yet",
+            Self::Checking => "Checking for updates…",
+            Self::UpToDate => "Up to date",
+            Self::Available => "Update available",
+            Self::Downloading => "Downloading update…",
+            Self::ReadyToInstall => "Ready to install",
+            Self::Installing => "Installing update…",
+            Self::Error => "Update error",
+        }
+    }
+}
+
+/// State of the GitHub Releases updater.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateUi {
+    pub current_version: String,
+    pub status: UpdateStatusUi,
+    pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    /// Release notes from the GitHub release body (trimmed).
+    pub notes: String,
+    pub published_at: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub downloaded_bytes: u64,
+    /// 0.0..=1.0; stays 0 when the download size is unknown.
+    pub progress: f32,
+    pub error: Option<String>,
+    pub last_checked_unix: Option<u64>,
+    /// True after the installer is downloaded and verified on disk.
+    pub installer_ready: bool,
+    /// True after the installer starts. The window should close so the
+    /// installer can replace files and relaunch OxidBit.
+    pub exit_requested: bool,
+}
+
+impl UpdateUi {
+    pub fn can_check(&self) -> bool {
+        !matches!(
+            self.status,
+            UpdateStatusUi::Checking
+                | UpdateStatusUi::Downloading
+                | UpdateStatusUi::ReadyToInstall
+                | UpdateStatusUi::Installing
+        )
+    }
+
+    /// True when the available release can be downloaded or retried.
+    pub fn can_download(&self) -> bool {
+        self.asset_name.is_some()
+            && !self.installer_ready
+            && matches!(self.status, UpdateStatusUi::Available | UpdateStatusUi::Error)
+    }
+
+    /// True when a verified installer is ready, including retry after a
+    /// failed installer launch.
+    pub fn can_install(&self) -> bool {
+        self.installer_ready
+            && matches!(self.status, UpdateStatusUi::ReadyToInstall | UpdateStatusUi::Error)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            UpdateStatusUi::Checking | UpdateStatusUi::Downloading | UpdateStatusUi::Installing
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +282,12 @@ impl TorrentStateUi {
     pub fn is_complete(self) -> bool {
         matches!(self, Self::Seeding | Self::Completed)
     }
+
+    /// True when Resume can make this torrent live again. Completed torrents
+    /// are paused finished torrents, so they can resume to seeding.
+    pub fn can_resume(self) -> bool {
+        matches!(self, Self::Paused | Self::Completed | Self::Error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -224,7 +332,12 @@ pub struct TorrentUi {
     pub total_pieces: u32,
     pub pieces_have: u32,
     pub trackers: Vec<String>,
+    /// Per-tracker announce health and stats for the selected torrent.
+    pub tracker_details: Vec<TrackerUi>,
     pub files: Vec<FileUi>,
+    /// This client's own row in the Peers tab (external address and listen
+    /// port when the engine is running). Shown before the connected peers.
+    pub self_peer: Option<PeerUi>,
     pub peers_detail: Vec<PeerUi>,
     pub pieces: Vec<u8>,
     pub error: Option<String>,
@@ -258,6 +371,8 @@ pub struct PeerUi {
     pub upload_bps: u64,
     pub downloaded: u64,
     pub uploaded: u64,
+    /// Completion of the torrent on this peer (0.0..=1.0), when known.
+    pub progress: Option<f32>,
     pub is_seed: Option<bool>,
 }
 
@@ -267,6 +382,30 @@ pub struct PendingUi {
     pub label: String,
     pub state: String,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackerStatusUi {
+    #[default]
+    Idle,
+    Announcing,
+    Working,
+    Error,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrackerUi {
+    pub url: String,
+    pub status: TrackerStatusUi,
+    pub last_attempt_unix: Option<u64>,
+    pub last_success_unix: Option<u64>,
+    pub next_announce_unix: Option<u64>,
+    pub interval_secs: Option<u64>,
+    pub seeds: Option<u32>,
+    pub peers: Option<u32>,
+    pub downloaded: Option<u64>,
+    pub peers_returned: Option<u32>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -360,9 +499,12 @@ pub enum UiAction {
     PickTorrentFile,
     Pause(usize),
     Resume(usize),
+    PauseMany(Vec<usize>),
+    ResumeMany(Vec<usize>),
     PauseAll,
     ResumeAll,
     Remove { id: usize, delete_files: bool },
+    RemoveMany { ids: Vec<usize>, delete_files: bool },
     SelectTorrent(usize),
     RefreshVpn,
     SetVpnMode(VpnModeUi),
@@ -370,6 +512,7 @@ pub enum UiAction {
     ConnectBuiltIn,
     DisconnectBuiltIn,
     OpenNordVpnApp,
+    ReannounceTrackers { ids: Vec<usize>, tracker: Option<String> },
     RefreshTrackers,
     ToggleTrackerSource { id: String, enabled: bool },
     AddTrackerSource { url: String, name: Option<String> },
@@ -387,5 +530,21 @@ pub enum UiAction {
     OpenUrl(String),
     SetMagnetHandler(bool),
     ClearFinished,
+    CheckForUpdates,
+    DownloadUpdate,
+    InstallUpdate,
     Quit,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn window_icon_png_decodes_to_square_rgba() {
+        let icon = super::window_icon();
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 0));
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
+    }
 }

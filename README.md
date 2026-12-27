@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/oxidbit-logo.svg" width="420" alt="OxidBit logo">
+<img src="assets/oxidbit-logo.png" width="340" alt="OxidBit logo">
 
 <h2>A fast Rust BitTorrent client for Windows, with a VPN gate and peer privacy tools.</h2>
 
@@ -23,6 +23,7 @@ A native Rust BitTorrent client built on `librqbit`. It runs on a direct connect
 - [<code>🧲 Why the Name OxidBit?</code>](#-why-the-name-oxidbit)
 - [<code>🛠️ What OxidBit Does</code>](#-what-oxidbit-does)
 - [<code>📥 Download</code>](#-download)
+- [<code>📦 Installer and Updates</code>](#-installer-and-updates)
 - [<code>🖼️ Screenshots</code>](#-screenshots)
 - [<code>🧰 Features</code>](#-features)
 - [<code>⚙️ Requirements</code>](#-requirements)
@@ -43,7 +44,7 @@ A native Rust BitTorrent client built on `librqbit`. It runs on a direct connect
 
 Rust is what iron becomes when it oxidizes. OxidBit is built from the ground up in Rust, and a torrent client moves bits between peers. The name joins **oxide** and **bit**: a Rust-built client that keeps the bits under control with a VPN gate, peer encryption, country lookup and blocklists.
 
-The orange and teal mark nods to hot metal and cool network lights. OxidBit is one native `.exe` with no installer, no web view and no telemetry.
+The orange and cyan mark nods to hot metal and cool network lights. OxidBit ships as a portable `.exe` and a per-user Windows installer built on GitHub Actions and published on GitHub Releases. It has no web view and no telemetry.
 
 ## 🛠️ What OxidBit Does
 
@@ -54,21 +55,40 @@ The orange and teal mark nods to hot metal and cool network lights. OxidBit is o
 | **VPN gate** | In a VPN mode, checks the adapter, default route, DNS, exit IP sources and NordVPN network before any torrent traffic starts. If the path breaks, the engine stops and a fresh one replaces it. |
 | **Client identity** | Tells trackers and peers it is OxidBit: peer ID `-OX0100-`, extended handshake name `OxidBit/0.1.0`, and HTTP User-Agent `OxidBit/0.1.0`. |
 | **Peer encryption** | MSE/PE protocol encryption with qBittorrent-style **Off / On / Forced** modes. **On** is the default. |
-| **Peer countries** | Every connected peer and seed in the Peers tab shows a two-letter country badge and country name from the bundled DB-IP IP to Country Lite data. Lookup is local and offline. |
+| **Peer countries and progress** | Every connected peer and seed in the Peers tab shows a country flag and country name from the bundled DB-IP IP to Country Lite data. A `% DONE` column shows each peer's completion from its bitfield: `100%` for seeds, one decimal for partial peers (never rounded up to `100%`) and `—` when unknown. The Role column shows `Seed` or `Peer` from real peer data. Your own client is listed first as **You** with your verified external address, listen port, OxidBit version, country flag, torrent progress and transfer totals. Lookup is local and offline. |
+| **Statistics** | Top-bar **Statistics** page: all-time downloaded and uploaded totals, share ratio, current speed, torrent state mix, library progress, connected seeds and peers, engine and network health, recent peak speeds and the top torrents by downloaded bytes with `% done`. |
+| **Torrent controls** | Resume, Pause and Remove act on the selected rows. **Ctrl+click** toggles rows and **Shift+click** selects a range. **Completed** torrents resume to seeding. |
+| **App icon** | The executable, installer, taskbar and window use the OxidBit mark (`assets/oxidbit.ico`). |
+| **Updates** | In-app updater from GitHub Releases: checks the latest stable release, downloads `OxidBit-Setup-<version>.exe` with progress, installs it silently and reopens OxidBit. Settings → Updates and top-bar update pill. |
+| **Windows installer** | Inno Setup installer built on GitHub Actions. Per-user install with no admin rights, Start Menu shortcut, optional Desktop shortcut and Add/Remove Programs entry. |
 | **PeerBlocker** | Merges PeerBlock P2P lists and refuses listed peers in both directions. Includes a generated reserved/bogon list and GitHub mirrors. |
-| **Trackers** | Merges tracker lists from GitHub sources, refreshes them on a timer, and lets you add or remove sources. |
-| **Interface** | Dark `egui`/`eframe` UI: transfers table, speed graph, piece map, peer list, trackers, files, VPN Gate page, PeerBlocker page, Trackers page and Settings. |
-| **Windows integration** | Per-user magnet and `.torrent` handlers (`HKCU`), single-instance handoff, external IP chip, and optional start minimized. |
+| **Trackers** | Merges tracker lists from GitHub sources, refreshes them on a timer, and lets you add or remove sources. Each torrent's **Trackers** tab shows every tracker's Working / Error status, seeds, peers, supplied peer addresses and next announce timer. Trackers reannounce automatically, including a one-time `completed` announce when a download finishes; right-click one tracker or a torrent row, or click **Reannounce All**, to reannounce now. |
+| **Interface** | Dark slate-and-rust `egui`/`eframe` UI with the orange/cyan OxidBit mark and a borderless custom title bar (minimize, maximize/restore, close, drag and resize handles): title row with live telemetry, Transfers action toolbar, command-rail sidebar (search, drop target, throughput sparkline, smart views, workspaces, tracker health, engine/disk card, VPN strip), full-bleed transfers table, tabbed inspector (General, Speed Graph, Pieces, Peers, Trackers, Files), status bar, Statistics page, VPN Gate page, PeerBlocker page, Trackers page and Settings with an Updates card. |
+| **Windows integration** | Per-user magnet and `.torrent` handlers (`HKCU`), single-instance named mutex with second-launch restore and focus, external IP chip, and optional start minimized. |
 
 ## 📥 Download
 
-$${\color{orange}Download \space \color{gray}oxidbit.exe}$$
+New releases on the [Releases page](https://github.com/Co2Noss/oxidbit/releases/latest) contain two files:
+
+- **`OxidBit-Setup-<version>.exe`** (recommended): per-user Windows installer. It needs no administrator rights. It installs to `%LOCALAPPDATA%\Programs\OxidBit`, adds a Start Menu shortcut, an optional Desktop shortcut and an Add/Remove Programs entry.
+- **`oxidbit.exe`**: portable single file. Nothing to install.
+
+You can also download the portable file directly:
 
 ```powershell
 Invoke-WebRequest https://github.com/Co2Noss/oxidbit/releases/latest/download/oxidbit.exe -OutFile oxidbit.exe -UseBasicParsing # saves oxidbit.exe to the current folder
 ```
 
-Or grab the latest `oxidbit.exe` from the [Releases page](https://github.com/Co2Noss/oxidbit/releases/latest). It is one portable file, so there is nothing to install. Every release is built from source by the workflow in `.github/workflows/windows-build.yml`. The executable is not code signed, so Windows SmartScreen may ask for confirmation the first time you run it.
+Releases, including the installer, are built and packaged on GitHub Actions. The existing [v0.1.0](https://github.com/Co2Noss/oxidbit/releases/tag/v0.1.0) release has only the portable `oxidbit.exe`; the installer and in-app updater come with the next release. No release with the installer is published yet. The files are not code signed, so Windows SmartScreen may ask for confirmation.
+
+## 📦 Installer and Updates
+
+- **Installer:** GitHub Actions compiles `installer/oxidbit.iss` with Inno Setup 6.7.4 to `OxidBit-Setup-<version>.exe`. It installs for the current user only into `%LOCALAPPDATA%\Programs\OxidBit` (no admin rights). It uses a stable AppId, the OxidBit icon, a Start Menu shortcut, an optional Desktop shortcut and an Add/Remove Programs entry. The installer closes a running OxidBit through the Windows Restart Manager before it replaces files.
+- **Silent install:** `OxidBit-Setup-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS` installs or updates without prompts and starts the new version again. Add `/launch=0` to suppress the restart (used by the CI smoke test).
+- **In-app updater:** Open **Settings → Updates** and click **Check for updates**. A small update pill in the top bar also opens the card when an update is available, ready or downloading. The updater reads `https://api.github.com/repos/Co2Noss/oxidbit/releases/latest`, ignores drafts and pre-releases, compares versions numerically and needs the exact `OxidBit-Setup-<normalized-version>.exe` asset for the release. It does not fall back to an older installer. It checks about 8 seconds after startup and then every 6 hours. `OXIDBIT_DISABLE_UPDATE_CHECK=1` disables automatic checks; `--smoke` skips them. It never installs an update without a click.
+- **Download and install:** **Download update** saves the installer to `%APPDATA%\OxidBit\updates\` with download progress. It accepts only GitHub release URLs, caps the size at 160 MiB, validates the `MZ` header and removes partial files and old installers. **Install and restart** starts a hidden PowerShell helper. The helper waits for the old OxidBit process to exit (up to 45 seconds), then starts the installer silently with `-PassThru` (no `-Wait` on child processes). It waits up to 5 minutes for the installer process only, checks its exit code, kills a stuck installer and removes the installer after success. OxidBit closes cleanly, and the installer starts the new version. The helper writes a short log to `%APPDATA%\OxidBit\updates\update.log`. If the install fails or times out, the helper logs the error and tries to start the previous executable again.
+- **First update is manual:** The existing `v0.1.0` release has no installer and no updater code. Install the first release that includes this feature by hand from the Releases page. Later releases are offered in the app through Settings → Updates.
+- **Not yet tested live:** The GitHub release fetch, download, silent install and relaunch were not run live during this change; unit tests cover parsing, version comparison, asset selection, the state machine, the helper command and the PowerShell helper syntax. There is no code signing yet, so SmartScreen may warn.
 
 ## 🖼️ Screenshots
 
@@ -82,9 +102,9 @@ These screenshots come from the built-in demo harness (`crates/oxidbit-gui/examp
 </details>
 
 <details>
-<summary><picture><img src="docs/screenshots/peers.png" alt="OxidBit Peers tab with peer countries" width="440"></picture><br>Peers — country lookup and peer details — click to enlarge</summary>
+<summary><picture><img src="docs/screenshots/peers.png" alt="OxidBit Peers tab with country flags, % DONE and your own row" width="440"></picture><br>Peers — country flags, % DONE, your own row and peer details — click to enlarge</summary>
 
-<picture><img src="docs/screenshots/peers.png" alt="OxidBit Peers tab with peer countries" width="100%"></picture>
+<picture><img src="docs/screenshots/peers.png" alt="OxidBit Peers tab with country flags, % DONE and your own row" width="100%"></picture>
 
 </details>
 
@@ -103,7 +123,7 @@ These screenshots come from the built-in demo harness (`crates/oxidbit-gui/examp
 </details>
 
 <details>
-<summary><picture><img src="docs/screenshots/settings.png" alt="OxidBit Settings page" width="440"></picture><br>Settings — downloads, peer encryption, trackers and Windows integration — click to enlarge</summary>
+<summary><picture><img src="docs/screenshots/settings.png" alt="OxidBit Settings page" width="440"></picture><br>Settings — downloads, peer encryption, updates, trackers and Windows integration — click to enlarge</summary>
 
 <picture><img src="docs/screenshots/settings.png" alt="OxidBit Settings page" width="100%"></picture>
 
@@ -113,6 +133,20 @@ These screenshots come from the built-in demo harness (`crates/oxidbit-gui/examp
 <summary><picture><img src="docs/screenshots/trackers.png" alt="OxidBit Trackers page" width="440"></picture><br>Trackers — GitHub sources and refresh controls — click to enlarge</summary>
 
 <picture><img src="docs/screenshots/trackers.png" alt="OxidBit Trackers page" width="100%"></picture>
+
+</details>
+
+<details>
+<summary><picture><img src="docs/screenshots/torrent-trackers.png" alt="OxidBit torrent Trackers tab with tracker health, seeds, peers, supplied addresses and next announce timer" width="440"></picture><br>Torrent Trackers tab — health, seeds, peers, supplied addresses and timer reannounce — click to enlarge</summary>
+
+<picture><img src="docs/screenshots/torrent-trackers.png" alt="OxidBit torrent Trackers tab with tracker health, seeds, peers, supplied addresses and next announce timer" width="100%"></picture>
+
+</details>
+
+<details>
+<summary><picture><img src="docs/screenshots/statistics.png" alt="OxidBit Statistics page" width="440"></picture><br>Statistics — totals, torrent mix, engine health and top torrents — click to enlarge</summary>
+
+<picture><img src="docs/screenshots/statistics.png" alt="OxidBit Statistics page" width="100%"></picture>
 
 </details>
 
@@ -130,7 +164,12 @@ These screenshots come from the built-in demo harness (`crates/oxidbit-gui/examp
 - **Real BitTorrent engine** built on `librqbit`: DHT, local peer discovery, fast resume, session persistence, download and upload limits, IPv4-only mode for VPN safety.
 - **OxidBit identity on the network**: peer ID `-OX0100-`, extended handshake name `OxidBit/0.1.0` and HTTP User-Agent `OxidBit/0.1.0`. See [Client identity on the network](#client-identity-on-the-network).
 - **Peer encryption (MSE/PE)** with **Off**, **On** (default) and **Forced** modes. See [Peer encryption (MSE/PE)](#peer-encryption-msepe).
-- **Peer countries** in the **Peers** tab, with local offline lookup from bundled DB-IP data. See [Peer countries](#peer-countries).
+- **Peer countries, `% DONE` and your own row** in the **Peers** tab, with country flags, local offline lookup from bundled DB-IP data, per-peer completion percentages and real `Seed` / `Peer` roles. See [Peer countries](#peer-countries).
+- **Multi-select rows**: **Ctrl+click** toggles a row and **Shift+click** selects a range in the current filtered and sorted order. Toolbar and context-menu Resume, Pause and Remove act on every selected row. **Completed** torrents resume to seeding.
+- **App icon**: `oxidbit.exe` and the installer embed `assets/oxidbit.ico`; the borderless window sets the same mark as its taskbar icon. Brand assets: `assets/oxidbit-logo.png` (transparent lockup for README/docs), `assets/oxidbit-icon.png` (256×256 transparent square mark for the window icon, top bar and Settings About card) and `assets/oxidbit.ico` (9 PNG sizes, 16-256).
+- **GitHub Releases updater**: **Settings → Updates** checks the latest stable release, downloads the setup and installs it silently, then reopens OxidBit. See [Installer and Updates](#-installer-and-updates).
+- **Custom borderless window**: the native title bar is removed. The top bar has custom minimize, maximize/restore and close buttons. Drag the empty top bar to move the window; double-click it to maximize or restore. Thin edge and corner handles resize the window because Windows removes native borders from undecorated windows.
+- **Statistics page**: the top-bar **Statistics** tab shows all-time transfer totals, share ratio, current speed, torrent state mix, library progress, connected seeds and peers, network and engine health, recent peak speeds and the top torrents with `% done`.
 - **Optional VPN gate that fails closed** (NordVPN app and Built-in WireGuard modes):
   1. A NordVPN adapter (NordLynx, OpenVPN DCO, TAP) or the OxidBit WireGuard adapter is up with an IPv4 address.
   2. The winning IPv4 default route uses that adapter.
@@ -148,11 +187,12 @@ These screenshots come from the built-in demo harness (`crates/oxidbit-gui/examp
   - **Built-in WireGuard**: import an official NordVPN WireGuard `.conf` file. OxidBit runs a real userspace WireGuard tunnel with BoringTun and Wintun.
   - Saved settings from older versions keep their saved VPN mode. Select **Direct connection** on the VPN Gate page to switch.
 - **GitHub tracker lists**: seven verified raw GitHub lists (ngosang and XIU2). The best lists are enabled by default. Refresh runs on a timer (6 hours by default) and on demand. Extra lists accept GitHub blob, raw and gist URLs. Cached lists are kept when the network fails.
+- **Per-torrent tracker health, stats and reannounce**: the **Trackers** tab for a torrent shows each tracker's Working, Error, Checking… or Waiting status, seeds, peers, supplied peer addresses and next announce countdown. Trackers reannounce automatically on their timer. Right-click a tracker to reannounce just it, right-click selected torrent rows to reannounce all their trackers, or use **Reannounce All** in the tab. See [Tracker Lists](#-tracker-lists).
 - **PeerBlocker with PeerBlock P2P lists**: one master switch blocks listed IP ranges for incoming and outgoing peer connections inside the torrent engine. Three sources are on by default: a generated reserved/bogon list bundled in the binary plus two daily community mirrors. Two more lists are optional and off by default. Lists refresh every 24 hours and on demand, accept PeerBlock P2P, CIDR and single-IP formats (plain or gzip), can be added by URL or imported from a local file, and can be tested against any IP in the UI. When the merged list changes, the engine restarts through the VPN gate.
 - **Magnet, `.torrent` URL and local `.torrent` support**, including drag and drop. **Per-user (`HKCU`) file handlers:** one switch in **Settings → Windows integration** registers OxidBit for `magnet:` links and `.torrent` files, and adds OxidBit to the `.torrent` "Open with" list (`OxidBit.torrent` under `.torrent\OpenWithProgids`). The card shows a separate status pill for magnet links and for `.torrent` files. Registration is never automatic; it only happens when you turn it on in Settings or run `scripts\register-magnet.ps1` (registers both by default; `-SkipTorrent` registers magnet links only).
 - **External IP in the status bar** (on by default): shows the verified VPN exit IP when the gate is open in a VPN mode, or the direct-connection IP when a VPN mode is closed and no VPN adapter is usable. In Direct connection mode the chip shows `External IP —`. See [Status bar external IP](#-status-bar-external-ip).
-- **Single instance**: a second launch forwards magnet links and existing `.torrent` paths to the running window.
-- **Polished dark UI** that follows the mockup: transfers table, speed graph, pieces, peers, trackers, files, VPN gate page, PeerBlocker page, trackers page, settings, sidebar counts and engine metrics.
+- **Single instance**: only one GUI copy can run. OxidBit takes a Windows named mutex (`Global\OxidBit.SingleInstance`) and falls back to a session-local mutex (`Local\OxidBit.SingleInstance`) if Windows denies access to the global name. A second launch forwards magnet links and existing `.torrent` paths to the primary window, asks it to restore and come to the front, then exits. The forward listener on `127.0.0.1:47823` uses a small `OXIDBIT-FORWARD/1` / `OXIDBIT-READY/1` handshake. If an unrelated process holds that port, OxidBit still starts as the primary but has no forward listener. If an older OxidBit build holds the port, the new launch detects its window and exits instead of opening a second window. `--help`, `--version`, `--check-vpn` and `--smoke` do not take the GUI mutex.
+- **Polished dark UI** that follows the mockup: custom borderless title bar and window controls, transfers table, speed graph, pieces, peers with `% DONE`, tracker health list with reannounce, files, Statistics page, VPN gate page, PeerBlocker page, trackers page, settings with an Updates card, sidebar counts and engine metrics.
 
 ### Client identity on the network
 
@@ -191,12 +231,16 @@ Covered by two-engine loopback tests: forced peers transfer, an On leecher falls
 
 ### Peer countries
 
-Every connected peer and seed in the **Peers** tab shows a two-letter country code badge and a country name. Lookup is local and offline with the bundled **DB-IP IP to Country Lite** database (December 2026, CC BY 4.0) embedded in the executable. No peer IP goes to a web service.
+Every connected peer and seed in the **Peers** tab shows a country flag and a country name. Your own client is listed first, highlighted and marked **You**, with your verified external IP and listen port, `OxidBit <version>` as the client, your country flag and the torrent's transfer totals. Lookup is local and offline with the bundled **DB-IP IP to Country Lite** database (December 2026, CC BY 4.0) embedded in the executable. No peer IP goes to a web service.
+
+The **`% DONE`** column sits between CLIENT and DOWN. It shows how much of the torrent each peer has. The engine reads the peer's bitfield and counts the pieces it has over the torrent's real piece count. Seeds or exact full peers show `100%`; partial peers show one decimal (for example `74.0%`) and never round up to `100%`; a peer that has not sent a bitfield or have message yet shows `—`. Your own row shows the current torrent's progress. The Role column uses the same real peer data: remote seeds show `Seed`, other peers show `Peer`.
 
 - The database is compressed and embedded in the binary (`crates/oxidbit-torrent/assets/dbip-country-lite-2026-12.mmdb.gz`). The engine prewarms it off the snapshot path at start.
+- Flags are embedded PNGs in `crates/oxidbit-gui/assets/flags/` (250 ISO 3166-1 alpha-2 country and territory codes from Flagpedia.net, public domain). They load from the executable, so the app does not download flag images at runtime. See the folder `README.md` for the source URL, archive SHA-256 and license.
+- Your own row is added while the engine runs. It uses the verified external IP in VPN modes, or your public IP looked up in Direct mode, plus the live listen port. If no public IP is known, it shows `127.0.0.1:<listen port>` and `—` in the country column.
 - Private, reserved, loopback or unlisted addresses show `—`.
 - DB-IP Lite has reduced coverage and accuracy compared with paid databases. A VPN, relay or mobile network can make an IP show a country that differs from the user's location. Use the country as a hint, not proof.
-- Attribution: [IP Geolocation by DB-IP](https://db-ip.com), CC BY 4.0. The Peers panel shows “IP Geolocation by DB-IP (db-ip.com) · CC BY 4.0”, and hover shows the source and license links. The asset folder has a `README.md` with the source URL, SHA-256 and license.
+- Attribution: [IP Geolocation by DB-IP](https://db-ip.com), CC BY 4.0, and [Flagpedia.net](https://flagpedia.net) for the flag images. The Peers panel shows “IP Geolocation by DB-IP (db-ip.com) · CC BY 4.0”, and hover shows the source and license links. Both asset folders have a `README.md` with source URLs, SHA-256 values and licenses.
 - To update the monthly database, replace the `.mmdb.gz` file in `crates/oxidbit-torrent/assets/`, update the `include_bytes!` path in `geoip.rs` and the details in the asset `README.md`, then run the tests.
 - The demo screenshots use sample peer addresses and countries. They do not come from a live third-party peer session.
 
@@ -204,6 +248,7 @@ Every connected peer and seed in the **Peers** tab shows a two-letter country co
 
 - Windows 10 or 11 (x64).
 - [Rust](https://rustup.rs) 1.90 or newer to build from source.
+- The MSVC Rust toolchain and Windows SDK (`rc.exe`) to embed the executable icon. The standard Visual Studio Build Tools for Rust include both.
 - **Direct connection mode**: no VPN app, WireGuard config or administrator rights are needed.
 - To use the **NordVPN app mode**: the official NordVPN app, connected with **NordLynx** (recommended) or **OpenVPN (DCO/TAP)**. OxidBit does not need administrator rights in this mode.
 - To use the **built-in WireGuard mode**: administrator rights (Wintun adapter creation and routes) and an official NordVPN WireGuard configuration file. You can get one from your Nord Account dashboard: **NordVPN → Set up NordVPN manually → WireGuard configuration**. Choose a server location and download the `.conf` file.
@@ -215,7 +260,7 @@ New installs start in **Direct connection** mode (no VPN). Saved settings from o
 
 ### Direct connection (no VPN)
 
-1. Start OxidBit: run the downloaded `oxidbit.exe` (`.\oxidbit.exe`). From source, use `cargo run -p oxidbit-app --release` or run `.\scripts\build-release.ps1` and start `target\release\oxidbit.exe`.
+1. Start OxidBit: run the installed shortcut, the downloaded installer, or the portable `oxidbit.exe` (`.\oxidbit.exe`). Building from source is optional and only for development: use `cargo run -p oxidbit-app --release` or `.\scripts\build-release.ps1` and start `target\release\oxidbit.exe`.
 2. Open the **VPN Gate** page. If the mode is not **Direct connection**, click **Direct connection**. The gate opens and the engine starts at once.
 3. Add a magnet link, a `.torrent` URL or a `.torrent` file.
 
@@ -265,7 +310,7 @@ The status bar shows an IP chip at the bottom right, between the speed readouts 
 
 | Gate state | Chip | Meaning |
 | --- | --- | --- |
-| Open in a VPN mode | `External IP 186.247.175.112` (teal) | The verified VPN exit IP from the full gate check. |
+| Open in a VPN mode | `External IP 186.247.175.112` (blue) | The verified VPN exit IP from the full gate check. |
 | Open in Direct connection mode | `External IP —` (grey) | Direct mode does not verify or show an exit IP. |
 | Closed, local check confirmed no usable VPN adapter | `External IP 73.187.11.109 · direct` (yellow) | The direct-connection baseline IP. The VPN is off. |
 | Closed before the first local check, VPN adapter present, or no baseline yet | `External IP —` (grey) | No safe IP to show. An old direct IP is never shown while a VPN adapter may carry traffic. |
@@ -281,6 +326,29 @@ The status bar shows an IP chip at the bottom right, between the speed readouts 
 ## 📋 Tracker Lists
 
 The Trackers page lists the built-in GitHub sources, their tracker counts, last refresh time and any error. You can enable, disable, add or remove lists and refresh on demand. Trackers are merged into new torrents when they are added. Changing sources is blocked during a refresh. A refresh that fails keeps the last good cached lists.
+
+### Per-torrent tracker health and reannounce
+
+Open a torrent and select the **Trackers** tab in the detail panel. Each row shows:
+
+- **Status**: `Working` (green), `Error` (red), `Checking…` (an announce is in flight) or `Waiting` (not running yet).
+- **Seeds** and **Peers**: the seeders and leechers the tracker reported in its last successful announce.
+- **Supplied**: the number of peer addresses the tracker returned in that reply.
+- **Next**: the countdown to the next automatic announce or error retry (`now`, `in 12s`, `in 4m`, and so on).
+
+A failed tracker shows its error line under the URL. Hover a row for the full URL, the completed/downloaded count when the tracker reports it, the timer interval, the last success time and the last error. `—` means the tracker has not supplied a value. An HTTP reply without a seed or peer count shows `—`, not `0`. Paused or held torrents show `Waiting` with no stale counts.
+
+Trackers reannounce automatically on their timer. HTTP trackers use the `min interval` or `interval` in the tracker reply (1800 seconds when zero). UDP trackers use the returned interval with a 5-second minimum. Failed HTTP announces retry with backoff from 10 seconds up to 10 minutes. Failed UDP announces retry from 30 seconds up to 10 minutes. A manual reannounce wakes the tracker at once and then resumes the normal timer.
+
+On completion, OxidBit sends `event=completed` once, right away, and keeps the normal periodic announces running with no event. A torrent that is already complete when it starts (a resumed seed) sends `started` with `left=0` and does not send `completed`. UDP trackers follow the same rule, so `started` and `completed` are not repeated on every announce.
+
+Seeding after completion: a finished torrent stays live. It still queues new peers from tracker replies, and failed outgoing connections keep retrying with the normal backoff, so it can reach tracker-supplied leechers after completion. If the **Trackers** tab shows `Working` and **Next** counts down but uploads stay at 0, check that your listen port is reachable through Windows Firewall, NAT/router port forwarding and any VPN. Trackers return the port OxidBit announces; an unreachable port still allows outbound connections, but incoming peers cannot connect.
+
+- **Right-click a tracker row** → **Reannounce This Tracker**, **Reannounce All Trackers** or **Copy Tracker URL**.
+- **Right-click selected torrent rows** in the Transfers table → **Reannounce Trackers** reannounces all trackers for every selected torrent.
+- **Reannounce All** in the Trackers tab header reannounces all trackers for the selected torrent.
+
+A manual reannounce shows a notice with how many trackers were asked. It is refused with a notice while the engine is stopped or the torrent is paused.
 
 ## 🚧 PeerBlocker
 
@@ -337,9 +405,13 @@ Examples:
 .\target\release\oxidbit.exe "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
 ```
 
+`--help`, `--version`, `--check-vpn` and `--smoke` do not take the GUI single-instance mutex. A normal GUI launch takes the mutex; later launches forward magnet and `.torrent` inputs to the primary window and exit. `--smoke` skips updater checks.
+
 ## 🔨 Build and Run
 
-### Build from source
+Normal installs and updates come from GitHub Releases. You do not need to build on your PC. Local builds are optional and only for development.
+
+### Build from source (optional, development only)
 
 Install Rust 1.90 or newer with the MSVC toolchain (Visual Studio Build Tools with **Desktop development with C++**). Then run from the repository root in PowerShell:
 
@@ -350,31 +422,45 @@ cargo build --release --locked -p oxidbit-app
 .\target\release\oxidbit.exe
 ```
 
-Use `cargo run -p oxidbit-app` for a debug build. The release profile uses `opt-level = 3`, thin LTO, 16 codegen units, stripped symbols and unwinding panics. The build produces one executable: `target\release\oxidbit.exe`.
+Use `cargo run -p oxidbit-app` for a debug build. The release profile uses `opt-level = 3`, thin LTO, 16 codegen units, stripped symbols and unwinding panics. A local build produces one executable: `target\release\oxidbit.exe`. To get a normal install or an update, use the GitHub Release installer or the in-app updater instead.
 
-### GitHub Actions build and releases
+### GitHub Actions build, releases and installer
 
-`.github/workflows/windows-build.yml` builds and publishes OxidBit:
+All normal builds, the Windows installer and releases run on GitHub Actions in `.github/workflows/windows-build.yml`.
 
 1. **Build job** (`windows-latest`, on every `push` and on manual `workflow_dispatch`):
-   - checks out the repository and installs the stable Rust toolchain with the `x86_64-pc-windows-msvc` target;
+   - checks out the repository and installs stable Rust with the `x86_64-pc-windows-msvc` target;
+   - reads the workspace version from the root `Cargo.toml` and checks that it is numeric `major.minor.patch`;
    - runs `cargo test --workspace --locked`;
    - runs `cargo build --release --locked -p oxidbit-app`;
    - runs `.\target\release\oxidbit.exe --smoke --smoke-seconds=10` to check the Direct connection gate, engine start and clean shutdown;
-   - uploads `target/release/oxidbit.exe` as the workflow artifact `oxidbit-windows-x64`.
-2. **Release job** (only on `refs/heads/main`, after the build job passes):
-   - downloads `oxidbit.exe` from the artifact;
-   - reads the version from the first `version = "..."` line in the root `Cargo.toml` and sets the tag to `v<version>`;
-   - creates a GitHub Release `OxidBit v<version>` with `oxidbit.exe` attached and generated release notes;
-   - if that release already exists without `oxidbit.exe`, it uploads the asset; if the asset is already there, it skips the upload.
+   - downloads pinned Inno Setup 6.7.4, checks its SHA-256, and compiles `installer\oxidbit.iss` to `dist\OxidBit-Setup-<version>.exe`;
+   - smoke-tests the installer: silent per-user install to a temporary folder with `/launch=0`, checks the installed `oxidbit.exe --version`, confirms the installer did not start `oxidbit.exe`, then silently uninstalls;
+   - stages `oxidbit.exe` and `OxidBit-Setup-<version>.exe` and uploads them as artifact `oxidbit-windows-x64`.
 
-To publish a new release, bump `version` once in the root `Cargo.toml` under `[workspace.package]`, push to `main`, and wait for the workflow. Every crate inherits the version with `version.workspace = true`, so the binary version, the peer ID digits, the client name and the release tag stay in step. Version `0.1.0` is published as [v0.1.0](https://github.com/Co2Noss/oxidbit/releases/tag/v0.1.0). The release download URL is:
+Ordinary pushes do **not** publish a release. They only run the build job and upload the artifact.
+
+2. **Release job** (after the build job passes) publishes a GitHub Release only when:
+   - a tag `v<Cargo.toml version>` is pushed (for example `v0.2.0`), or
+   - the workflow is run manually on `main` with `release=true`. Optional inputs: `tag` (must be `v<version>`) and `prerelease` (`true` marks the release as a pre-release).
+
+   The release job downloads the artifact, checks that the tag matches the workspace version and that both assets exist, then creates a new GitHub Release `OxidBit <tag>` with generated notes and both assets. It rejects a release that already exists for the tag (bump `[workspace.package] version` before another release) and rejects a tag that already points at a different commit. It never overwrites existing release assets. `prerelease=true` marks a new release as a pre-release. It uses pinned action commits and the automatic `GITHUB_TOKEN`: `contents: read` for the build job, and `contents: write` plus `actions: read` only for the release job. No extra secret is needed.
+
+**Publishing a release happens only when the user says so.** Do not bump the version or publish a release automatically. To release when asked:
+
+1. Set a new numeric version in `[workspace.package] version` in the root `Cargo.toml`. Use a higher version than any existing release; an existing release or tag is rejected. All crates inherit it with `version.workspace = true`, so the binary version, the peer ID digits, the client name, the installer name and the release tag stay in step. Update `Cargo.lock` if Cargo needs it.
+2. Commit and push to `main`.
+3. Publish the release in one of two ways:
+   - push a matching tag: `git tag v<version>` and `git push origin v<version>`; or
+   - run the workflow manually on `main`: `gh workflow run windows-build.yml -f release=true` (optional: `-f tag=v<version> -f prerelease=true`).
+
+The release tag must be `v<version>`. Version `0.1.0` is the existing [v0.1.0](https://github.com/Co2Noss/oxidbit/releases/tag/v0.1.0) release; it has only the portable `oxidbit.exe` and predates the installer and updater. No new release was published for these uncommitted changes. The portable download URL is:
 
 ```text
 https://github.com/Co2Noss/oxidbit/releases/latest/download/oxidbit.exe
 ```
 
-The workflow uses pinned action commits, `contents: read` for the build job and `contents: write` plus `actions: read` only for the release job. It uses the automatic `GITHUB_TOKEN`; no extra secret is needed.
+For these changes, the workflow YAML parses locally and the pinned Inno Setup URL and SHA-256 were checked. The workflow has not yet run on GitHub with the installer and updater. Inno Setup compile and installer smoke will run on GitHub Actions when the changes are pushed. The in-app updater's live release fetch, download, silent update and relaunch are not covered by CI and still need a live release test.
 
 ### Testing
 
@@ -382,15 +468,15 @@ The workflow uses pinned action commits, `contents: read` for the build job and 
 cargo test --workspace --locked
 ```
 
-The workspace has **160 unit tests and 1 doc test**; 4 live tests are ignored by design. Loopback tests start local engines, trackers and MSE peers on `127.0.0.1`; they do not change VPN settings, routes or registry keys.
+The workspace has **240 unit tests and 1 doc test**; 4 live tests are ignored by design. Loopback tests start local engines, trackers and MSE peers on `127.0.0.1`; they do not change VPN settings, routes or registry keys. `cargo check --workspace` and `cargo check -p oxidbit-gui --examples` also pass, with only existing workspace manifest warnings. The demo example adds 1 test: `cargo test -p oxidbit-gui --example demo`.
 
 | Crate | Unit tests | Ignored live tests |
 | --- | ---: | ---: |
-| `oxidbit-app` | 18 | 0 |
+| `oxidbit-app` | 45 | 0 |
 | `oxidbit-blocklist` | 10 | 0 |
-| `oxidbit-gui` | 5 | 0 |
-| `oxidbit-platform` | 18 | 0 |
-| `oxidbit-torrent` | 20 | 0 |
+| `oxidbit-gui` | 40 | 0 |
+| `oxidbit-platform` | 26 | 0 |
+| `oxidbit-torrent` | 27 | 0 |
 | `oxidbit-trackers` | 23 | 1 |
 | `oxidbit-vpn` | 39 | 1 |
 | `oxidbit-wireguard` | 27 | 2 |
@@ -402,6 +488,14 @@ cargo test --manifest-path vendor/librqbit/Cargo.toml --lib mse
 ```
 
 This command passes **20 tests**. Cargo creates `vendor/librqbit/target` and `vendor/librqbit/Cargo.lock`; delete them afterwards if you do not want local build files there.
+
+The patched vendored tracker client has its own tests:
+
+```powershell
+cargo test --manifest-path vendor/librqbit-tracker-comms/Cargo.toml --lib
+```
+
+This command passes **10 tests** with 1 ignored: the 4 tracker-status tests (reannounce with no receivers returns 0, snapshots are sorted and target matching works, only active loops are counted and stale guards are ignored, and status transitions record counts and errors, with completion wake-up asserted in the same test), 2 announce-event state tests (`started` and `completed` are sent once; an already-complete torrent never sends `completed`), plus 4 HTTP/UDP parser and response tests (missing `complete`/`incomplete` counts stay `None`). Cargo may create `vendor/librqbit-tracker-comms/target` and `vendor/librqbit-tracker-comms/Cargo.lock`; delete them afterwards if you do not want local build files there.
 
 To run the release smoke test after a build:
 
@@ -422,7 +516,7 @@ Run these from the repository root in PowerShell:
 
 | Script | Purpose |
 | --- | --- |
-| `.\scripts\build-release.ps1` | Build the release `oxidbit.exe` and print its path. |
+| `.\scripts\build-release.ps1` | Optional development helper: build the release `oxidbit.exe` locally and print its path. Normal builds and installers come from GitHub Actions. |
 | `.\scripts\run-dev.ps1 [args]` | Run the debug build and pass arguments to it. |
 | `.\scripts\register-magnet.ps1 [-SkipTorrent] [-IncludeTorrent] [-ExePath <path>]` | Register `magnet:` links and `.torrent` files under `HKCU` (both by default). `-SkipTorrent` registers magnet links only; `-IncludeTorrent` is kept for compatibility. |
 | `.\scripts\unregister-magnet.ps1` | Remove only the handlers and `OpenWithProgids` value OxidBit owns. |
@@ -432,35 +526,44 @@ Run these from the repository root in PowerShell:
 
 | Crate | What it contains |
 | --- | --- |
-| `crates/oxidbit-app` | Binary `oxidbit`: backend coordinator, VPN gate state machine, pending queue, settings, PeerBlocker wiring, CLI, eframe wrapper. |
-| `crates/oxidbit-gui` | egui/eframe user interface. Backend-agnostic: the app sends `UiModel` snapshots and receives `UiAction` values. |
+| `crates/oxidbit-app` | Binary `oxidbit`: backend coordinator, VPN gate state machine, pending queue, settings, PeerBlocker wiring, GitHub Releases updater (`updater.rs`), CLI, single-instance startup, custom borderless viewport, icon build script (`build.rs`), eframe wrapper. |
+| `crates/oxidbit-gui` | egui/eframe user interface with borderless custom title bar and window controls, Statistics page (`statistics.rs`), Peers `% DONE` column, Settings Updates card, flag cache. Backend-agnostic: the app sends `UiModel` snapshots and receives `UiAction` values. |
 | `crates/oxidbit-blocklist` | PeerBlock P2P parser and merger, built-in source catalog, the bundled generated reserved list, remote refresh with cache, local import, IP test. |
-| `crates/oxidbit-torrent` | `librqbit` wrapper: engine lifecycle, persistence, fast resume, limits, blocklist file loading, peer encryption mode, offline peer country lookup (bundled DB-IP Lite data in `crates/oxidbit-torrent/assets`), snapshots, pause, resume, remove. |
-| `vendor/librqbit` | Vendored `librqbit` 9.1.0 (Apache-2.0) with MSE/PE peer encryption. The encryption code is ported from upstream rqbit PR #633 by lingdiansr. See `vendor/librqbit/OXIDBIT.md`. |
+| `crates/oxidbit-torrent` | `librqbit` wrapper: engine lifecycle, persistence, fast resume, limits, blocklist file loading, peer encryption mode, per-peer progress and seed state, per-tracker health and reannounce, offline peer country lookup (bundled DB-IP Lite data in `crates/oxidbit-torrent/assets`), snapshots, pause, resume, remove. |
+| `vendor/librqbit` | Vendored `librqbit` 9.1.0 (Apache-2.0) with MSE/PE peer encryption, peer snapshot progress/seed fields (`PeerStats::from_peer` counts the peer bitfield over the torrent piece count), tracker status/reannounce hooks (`ManagedTorrent::tracker_statuses`, `reannounce_trackers`), completion wake-up for the tracker client, and bounded retry for failed outgoing peers while seeding. The encryption code is ported from upstream rqbit PR #633 by lingdiansr. See `vendor/librqbit/OXIDBIT.md`. |
+| `vendor/librqbit-tracker-comms` | Vendored `librqbit-tracker-comms` 9.1.0 (Apache-2.0), used as a path dependency by vendored `librqbit`: per-torrent `TrackerCommsMonitor`, per-tracker announce status, seed/peer/supplied counts, one-time `started`/`completed` announce events, completion wake-up, automatic timer and manual reannounce. |
 | `crates/oxidbit-vpn` | Network inspection, gate checks, exit-IP consensus, NordVPN network classifier, built-in WireGuard controller. |
 | `crates/oxidbit-wireguard` | BoringTun and Wintun userspace WireGuard client, `.conf` parsing and validation, route/DNS setup and cleanup. The `wintun.dll` (amd64, Wintun 0.14.1) is embedded in the binary; its license and provenance are in `crates/oxidbit-wireguard/assets/`. |
 | `crates/oxidbit-trackers` | GitHub tracker source parsing, refresh, cache and export. |
-| `crates/oxidbit-platform` | Windows paths, elevation, registry handlers, file dialogs, NordVPN detection, single-instance forwarding. |
+| `crates/oxidbit-platform` | Windows paths, elevation, registry handlers, file dialogs, NordVPN detection, single-instance named mutex, forwarding and window restore. |
 
-`docs/CONTRACTS.md` records the interfaces between the crates.
+`installer/oxidbit.iss` defines the Windows installer. `.github/workflows/windows-build.yml` builds the executable and installer on GitHub Actions and publishes releases only when requested. `docs/CONTRACTS.md` records the interfaces between the crates.
 
 ## ✅ Verification Status
 
-Checks that ran locally on the build machine (Windows, x64) and in GitHub Actions:
+Checks that ran locally on the build machine (Windows, x64), plus earlier GitHub Actions results for `v0.1.0`:
 
-- **OxidBit client identity and current build:**
-  - `cargo test --workspace --locked`: **160 unit tests and 1 doc test pass**; 4 live tests are ignored by design. Per crate: app 18, blocklist 10, gui 5, platform 18, torrent 20, trackers 23 (1 ignored), vpn 39 (1 ignored), wireguard 27 (2 ignored).
+- **OxidBit client identity and current working tree:**
+  - `cargo test --workspace --locked`: **243 unit tests and 1 doc test pass**; 4 live tests are ignored by design. Per crate: app 45, blocklist 10, gui 43, platform 26, torrent 30, trackers 23 (1 ignored), vpn 39 (1 ignored), wireguard 27 (2 ignored). `cargo test -p oxidbit-gui --example demo` adds 1 test. The GUI tests now include synthetic pointer-click tests for the redesigned Transfers toolbar (Add, Resume, Pause, Remove, Settings) and sidebar (drop/Add, smart view, category, tracker health row, gear, VPN strip), plus a Completed/Paused count check. `cargo check --workspace` and `cargo check -p oxidbit-gui --examples` pass, with only existing workspace manifest warnings.
   - Client identity tests (`oxidbit-torrent`): `oxidbit_peer_id_uses_oxidbit_client_code_and_version` checks the `-OX0100-` prefix for version 0.1.0 and checks that the 12-byte tail is random. `engine_handshake_advertises_oxidbit_peer_id` starts a real engine, opens a raw TCP peer connection with BEP 10 enabled, and asserts `-OX0100-` in the 68-byte BitTorrent handshake and `OxidBit/0.1.0` in the extended handshake `v` field. These are loopback tests, not a live transfer with a third-party client.
   - Vendored MSE tests (`cargo test --manifest-path vendor/librqbit/Cargo.toml --lib mse`): **20 passed**, covering DH-768 external bigint vectors, SHA-1/RC4 key derivation with independent constants, duplex MSE handshake, fragmented plaintext prefix replay, responder after sniff, pad/VC abort, plaintext stall timeout, RC4 writer short-write state, outgoing Disabled / Enabled / Forced paths, incoming Forced rejection of a plaintext peer, and incoming On acceptance of a plaintext peer with payload preserved.
-  - Engine tests (two real engines over loopback, 96,000-byte file): `mse_forced_peers_transfer_between_two_engines` passes with both sides **Forced** (encrypted outgoing and incoming handshakes plus RC4 payload); `mse_on_leecher_falls_back_to_plain_off_seeder` passes with **On** leecher against **Off** seeder; `mse_on_seeder_accepts_plain_off_leecher` passes with **On** seeder against **Off** leecher.
+  - Engine tests (real engines over loopback, 96,000-byte file): `mse_forced_peers_transfer_between_two_engines` passes with both sides **Forced** (encrypted outgoing and incoming handshakes plus RC4 payload); `mse_on_leecher_falls_back_to_plain_off_seeder` passes with **On** leecher against **Off** seeder; `mse_on_seeder_accepts_plain_off_leecher` passes with **On** seeder against **Off** leecher. All three MSE tests assert that a live engine snapshot reports the remote seeder with `progress == Some(1.0)` and `is_seed == Some(true)`. `partial_peer_progress_is_reported_from_live_bitfield` connects an observer engine to a leecher that holds only some pieces; the observer snapshot reports the live leecher with `is_seed == Some(false)` and `0 < progress < 1`. The partial test passed 4 of 4 repeated runs.
   - Settings tests cover **Off / On / Forced** mapping to the engine, old settings files defaulting to **On**, JSON round-trip (`off`, `on`, `forced`), and engine restart when the choice changes. Direct mode tests cover the open gate without a VPN and the new defaults.
-  - Peer country lookup tests (`oxidbit-torrent`): the 4 `geoip::tests` tests check that the bundled `DBIP-Country-Lite` database opens, IPv4 (`8.8.8.8` → US, `1.1.1.1` → AU) and IPv6 (`2001:4860:4860::8888` → CA) addresses resolve, `IP:port` peer forms parse, and private/reserved addresses return no country. `peer_view_resolves_country_from_address` checks the `PeerView` mapping for public IPv4/IPv6 and private/documentation addresses. The three two-engine transfer tests now also poll live engine snapshots while data moves and assert that the connected loopback peer row appears with an `IP:port` address and no country.
-  - README screenshots are fresh 1440×900 renders from the demo harness in `docs/screenshots/` (demo data, not live transfers). `docs/screenshots/peers.png` shows country code badges with names (GB, AU, CA, CY, SE, US), `—` for an unlisted address, and the "IP Geolocation by DB-IP (db-ip.com) · CC BY 4.0" credit. These are demo data, not a live third-party peer; the three engine tests above cover the live snapshot row path.
-  - Release build (local machine): `target\release\oxidbit.exe`, **35,375,616 bytes** (about 33.7 MiB). The GitHub Actions release asset is **34,769,920 bytes** (about 33.2 MiB). The increase over the earlier 31 MB build is the compressed DB-IP Lite database embedded in the executable.
-  - Release smoke (`oxidbit --smoke --smoke-seconds=6`, fresh isolated config folder): exit code 0, Direct gate OPEN, engine running on port 51413, 124 trackers, 348,641 merged blocklist ranges, clean shutdown.
-  - Versioning: the root `Cargo.toml` `[workspace.package] version` is the single owner. All eight crates use `version.workspace = true`; `oxidbit --version` prints `oxidbit 0.1.0`. The identity tests derive the expected `-OX...-` prefix and `OxidBit/<version>` name from `CARGO_PKG_VERSION`, so a version bump does not break them.
+  - Peer country and own-row tests (`oxidbit-torrent`, `oxidbit-app`, `oxidbit-gui`): the 4 `geoip::tests` tests check the bundled DB-IP database and address parsing. `own_peer_row_uses_verified_address_listen_port_and_country` checks the own row's IPv4/IPv6 address, listen port, country lookup, OxidBit client name, transfer totals, torrent progress and loopback fallback. `own_row_ip_prefers_verified_vpn_exit_and_falls_back_in_direct_mode` and `own_ip_probe_updates_direct_mode_row_only_for_current_epoch` check the Direct-mode public-IP fallback and stale-result rejection. `flags::tests::bundled_flags_decode_and_cover_common_countries` decodes bundled flag PNGs. `window_icon_png_decodes_to_square_rgba` checks the embedded window icon data. The existing two-engine MSE tests still poll live snapshots for connected peer rows with `IP:port` addresses and no country on loopback. The own row is added by `build_model`; the backend helpers are unit-tested, but no live GUI session was run against a real torrent with a verified VPN exit IP or Direct-mode probe for this update.
+  - Peer `% DONE` and Statistics tests (`oxidbit-gui`, `oxidbit-app`, `oxidbit-torrent`, vendored `librqbit`): `format_peer_done` and column-layout tests cover `100%` seeds, one-decimal partial peers, a non-seed near the end showing `99.9%` (never rounded up to `100%`), `—` for missing or non-finite values, clamping and the nine-column layout at 1180 px. Backend `peer_completion_and_role_map_through_to_ui` and the extended own-peer test cover `progress` and `is_seed` mapping and own-row torrent progress. `PeerStats::from_peer` counts the peer bitfield bits over the torrent's real piece count (byte padding excluded), returns `100%` and seed for full seeds, and returns `None` for an empty bitfield or non-live peer. Live engine tests cover a seeder at 100% and an observed partial peer (see the engine tests above). Statistics tests cover `StatsSummary::from_model` from existing `UiModel` data only (empty model, mixed states and bytes, sidebar-aligned states with queued/prep counted as Downloading and finished paused torrents counted as Completed, zero-download ratio, top-five ordering and percent formatting) plus the `View::Statistics` nav entry and `set_view_by_name` aliases. Demo screenshots `peers.png` (now with `% DONE`: own row 76.8%, UK 74.0%, Australia 52.0%, Canada 100% Seed, Cyprus 88.0%, rqbit 9.1.0 31.0%) and `statistics.png` (KPI cards, Transfers, Network & engine, Top torrents) were viewed at 1440×900; Statistics also rendered at 1180×720 without clipping (Top torrents scrolls below the fold). These are demo data, not live transfers. No live GUI session was run for the Statistics page or real peer bitfield percentages.
+  - Per-torrent tracker health, stats and reannounce tests (`vendor/librqbit-tracker-comms`, `oxidbit-torrent`, `oxidbit-app`, `oxidbit-gui`): the standalone patched tracker client passes **10 tests** with 1 ignored, including the 4 tracker-status tests (now also checking completion wake-up) and 2 announce-event tests (`cargo test --manifest-path vendor/librqbit-tracker-comms/Cargo.toml --lib`). Live loopback HTTP tracker engine tests in `oxidbit-torrent` cover: Working state with tracker-reported seeds, peers, optional downloaded count, supplied peer addresses, interval and next announce; targeted reannounce of one URL versus reannounce-all; automatic timer reannounce; unknown tracker URL returning 0; and paused torrents showing Idle trackers with no stale counts and reannounce returning 0. Three further loopback tests cover an HTTP 503 error (Error state, error text and retry time) with manual recovery, two trackers where targeted reannounce reaches only the chosen tracker, and an HTTP reply that omits the seed and peer counts so they stay `None` instead of `0`. Three new loopback seeding tests cover completion and seeding after completion: `completed_torrent_reannounces_and_seeds_new_leecher` checks one `started`, one prompt `completed` with `left=0`, continued timer reannounces with no repeated event, and a fresh leecher that learns the completed target from the tracker and downloads the full payload from it; `completed_seeder_retries_failed_outgoing_peer` checks a finished seed retries a tracker-supplied peer after a failed handshake and that a torrent already complete at start never sends `completed`; `udp_tracker_sends_completed_once_and_keeps_announcing` checks the same one-time event, prompt completion and continuing timer announces through a loopback UDP tracker whose peer list the target uses to find the source. Backend tests map tracker details into the GUI model, reset held torrents to Idle, and check the stopped-engine and no-active-tracker warning notices. GUI unit tests cover status labels and colors, count formatting, next-announce countdown text and the narrow tracker column layout; three egui pointer-click tests drive the **Reannounce All** button, the tracker row menu (**Reannounce This Tracker** and **Reannounce All Trackers**) and the torrent-row **Reannounce Trackers** item with a multi-selection into `UiAction::ReannounceTrackers`. Demo screenshot `docs/screenshots/torrent-trackers.png` shows the Ubuntu Trackers (5) tab: 3 Working rows (seeds 128/64/37, peers 42/18/11, supplied 50/40/30), 1 Error row (`HTTP 503 Service Unavailable`, retry in about 45s) and 1 Checking… row. It was viewed at 1440×900 and rendered at 1180×720 (four rows visible; the fifth/error row scrolls below the fold; no horizontal clipping). These are demo data and loopback tracker tests only; the real app with live public trackers and a live GUI session was not viewed.
+  - Completed-resume and multi-select tests: `completed_torrent_can_resume_to_seeding` uses a real finished torrent, pauses it (engine snapshot maps to `Completed`), resumes it with both `resume_all()` and `resume(id)`, and checks it returns to `Seeding`. GUI tests check `Completed.can_resume()`, Ctrl+click toggle, Shift+click ranges, context-menu group retention, multi-row remove labels, selection pruning and removal. Backend test `pause_resume_and_remove_many_apply_to_each_selected_torrent` runs `PauseMany`, `ResumeMany` and `RemoveMany` on two real local torrents. Synthetic pointer clicks with Ctrl/Shift were not driven through a live window; the click helper and UI wiring are tested separately.
+  - Updater tests (`oxidbit-app`, `oxidbit-gui`): version parsing and numeric comparison, GitHub release JSON parsing, draft/prerelease rejection, exact installer asset matching (`OxidBit-Setup-<normalized-version>.exe`; no fallback to an older installer), trusted GitHub release URL check, size cap, HTTP/rate-limit error handling, update state machine (check, download progress, ready, install, error and retry), installer `MZ` validation, old installer cleanup, version-bump-safe next-version tests, and the relaunch helper command contract. The helper script writes `update.log`, checks the installer exit code, removes the installer on success and relaunches the previous executable on failure; a test parses the PowerShell script with Windows PowerShell 5.1. GUI tests cover update status styles, top-bar update pill text, download progress text, error actions, release-notes scrolling, badge drag exclusion, badge click opening Settings and close-on-`exit_requested`. No live GitHub release fetch, installer download, installer launch or relaunch was run in this session.
+  - Custom title bar tests (`oxidbit-gui`): window-control layout and click commands (minimize, maximize/restore, close), maximized icon state, drag start, double-click maximize, edge/corner resize handle coverage and non-overlap, caption buttons not covered by resize handles, and top-bar widgets kept clear at 1180 px and 1600 px widths. The release notes box shows complete lines with a visible scrollbar when notes overflow. The demo harness rendered the borderless top bar at 1440×900 and 1180×720; the real window was not viewed live.
+  - Single-instance tests (`oxidbit-platform`): named mutex exclusivity and release on drop, stale last-error handling (`SetLastError(0)` before `CreateMutexW`), second launch forwarding and exiting while the primary holds the mutex, and session-local mutex fallback when the global mutex is denied. Live foreground restore and focus of the primary window were not observed in a live session.
+  - README screenshots are fresh renders from the demo harness in `docs/screenshots/` after the UI redesign (new orange/cyan mark, slate palette, command-rail sidebar, full-bleed transfers table, tabbed inspector, status bar) at 1440×900 with demo data. `transfers.png`, `settings.png`, `statistics.png`, `trackers.png`, `peerblocker.png` and `add-modal.png` were viewed during the redesign; `transfers.png` was also rendered at 1180×720 (the table and inspector fit and the sidebar scrolls to the remaining tracker rows). `peers.png` and `torrent-trackers.png` were regenerated from the new UI. The real window and live public trackers were not viewed in a live GUI session for the redesign.
+  - App icon: `build.rs` embeds `assets/oxidbit.ico` with `winresource`, and `run_gui` passes `oxidbit_gui::window_icon()` to `ViewportBuilder::with_icon`. `System.Drawing.Icon::ExtractAssociatedIcon` returned the previous orange and teal icon (32×32 in the extraction check) for both local release builds; that check predates the new logo mark, and no release build with the new icon was run. Version info shows `ProductName=OxidBit`, `OriginalFilename=oxidbit.exe`, `FileDescription=OxidBit - Rust BitTorrent client for Windows` and `LegalCopyright=Copyright (c) 2026 Co2Noss`. The native window and taskbar icon were not viewed in a live window.
+  - Release build: no local release build was run for these uncommitted changes. The last local release build remains **35,581,440 bytes** (about 33.9 MiB) in a temporary target folder because `target\release\oxidbit.exe` was running and locked; that build predates the installer, updater, custom title bar and single-instance changes. The on-disk `target\release\oxidbit.exe` is **35,569,664 bytes** from an earlier build (before the Direct-mode own-IP probe). The existing GitHub `v0.1.0` release asset is **34,769,920 bytes** and predates all uncommitted changes. No new tag or release was published.
+  - Earlier release smoke (`oxidbit --smoke --smoke-seconds=6`, fresh isolated config folder, temporary-target build before these uncommitted changes): exit code 0, Direct gate OPEN, engine running on port 51413, 124 trackers, 348,641 merged blocklist ranges, clean shutdown. `oxidbit --version` printed `oxidbit 0.1.0`. No release smoke was run for the installer, updater, custom title bar or single-instance changes in this session.
+  - Versioning: the root `Cargo.toml` `[workspace.package] version` is the single owner. All eight crates use `version.workspace = true`; `oxidbit --version` prints `oxidbit 0.1.0`. The identity tests derive the expected `-OX...-` prefix and `OxidBit/<version>` name from `CARGO_PKG_VERSION`, so a version bump does not break them. No version bump was made for these uncommitted changes.
   - Known identity limit: DHT still uses `librqbit-dht`'s node ID (its `-rQ...` default on a fresh DHT store, or the ID saved in `dht.json`). The DHT crate is not patched. Tracker announces and peer handshakes use the OxidBit peer ID and name.
-  - GitHub Actions release run: [Windows build run 52032318836](https://github.com/Co2Noss/oxidbit/actions/runs/52032318836) passed on the first push to `main` (commit `9e5d317`). The build job passed the tests, release build, smoke test and artifact upload. The release job created [OxidBit v0.1.0](https://github.com/Co2Noss/oxidbit/releases/tag/v0.1.0) with `oxidbit.exe` attached. The download URL returned HTTP 200, and the downloaded file prints `oxidbit 0.1.0` (SHA-256 `4da7201dc2bb04237a5ec705b0a786820d8a23e8ec8f866241af873b72fc97e6`).
+  - Installer and workflow checks: the updated workflow YAML parses locally, and the release validation bash steps pass `bash -n`; the release job rejects an existing release for the tag and a tag at a different commit. The pinned Inno Setup 6.7.4 URL and SHA-256 were verified (download SHA-256 `a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c`); the relaunch helper PowerShell script parses in Windows PowerShell 5.1. The Inno Setup compile and installer smoke test have not run yet; they run on GitHub Actions when these changes are pushed. The in-app updater's live release fetch, download, silent update and relaunch are not covered by CI and were not run in this session. No local release build was run in this session.
+  - GitHub Actions release run: [Windows build run 52032318836](https://github.com/Co2Noss/oxidbit/actions/runs/52032318836) passed on the first push to `main` (commit `9e5d317`). The build job passed the tests, release build, smoke test and artifact upload. The release job created [OxidBit v0.1.0](https://github.com/Co2Noss/oxidbit/releases/tag/v0.1.0) with only `oxidbit.exe` attached; that run predates the installer and updater. The download URL returned HTTP 200, and the downloaded file prints `oxidbit 0.1.0` (SHA-256 `4da7201dc2bb04237a5ec705b0a786820d8a23e8ec8f866241af873b72fc97e6`).
   - Not yet checked against a live qBittorrent, libtorrent or Transmission peer, or a public swarm. A remote client did not yet observe the peer ID or extended handshake name. The implementation follows the standard MSE/PE handshake (DH-768 key exchange, RC4 with 1024-byte drop, SHA-1 key derivation, spec prime) and passes the protocol tests above.
 - Earlier baseline (before Direct mode and peer encryption): `cargo test --workspace`: 146 unit tests and 1 doc test pass; 4 live tests are ignored by design. Engine tests create a real local torrent, stop, restart and check port release; magnet tests cover conflicting hashes, malformed non-ASCII `xt` values, hash normalization, real-handle metadata checks and rollback guards; pending-add tests cover row removal, selection and task cancellation. Gate and tracker tests use local fixtures and fake observations. Blocklist tests run offline (one unreachable loopback URL for failures) and cover P2P, CIDR, gzip, merge, enable/disable, local import, custom URL validation and cache retention.
 - Gate latency (`cargo run -q -p oxidbit-vpn --example gate_latency`, debug build): first local check 4,116 ms (hidden PowerShell helper start); next checks 265, 254, 235 and 257 ms. The gate loop sleeps 250 ms after each local check.
@@ -479,7 +582,7 @@ Checks that ran locally on the build machine (Windows, x64) and in GitHub Action
   - With the release handlers active, opening a `magnet:` URI and a `.torrent` file with `Start-Process` (Windows shell association) each started a short-lived second `oxidbit.exe` that forwarded the argument to the running release window. Both rows appeared in Transfers with **Waiting for VPN** and both were saved in `pending_inputs`. The second processes exited on their own; the primary window closed with exit code 0 and no leftover process.
   - The Settings handler switch was not clicked off in the live window; the unregister script and the ON path through the UI were exercised.
 - Live GUI session (debug build, isolated config folder pre-filled by the smoke refresh), NordVPN disconnected:
-  - the top bar shows the fifth tab **PeerBlocker** at 1600×900;
+  - the top bar shows the **PeerBlocker** tab at 1600×900;
   - the PeerBlocker page showed 348,641 active ranges, 1,207,222 entries, 3 / 5 sources enabled, merged size 12.1 MB, source rows with live URLs and counts, “Enabled · starts with engine”, and “engine not running” for blocked peers (gate closed, truthful);
   - testing `10.1.2.3` showed **BLOCKED** and matched in “OxidBit Reserved & Bogon (generated)” and “BT_BlockLists community merge”;
   - disabling the I-Blocklist source saved `enabled: false`, dropped the page to 2 / 5 sources and 396,879 merged intervals, and rewrote `merged.p2p`; re-enabling it restored 3 / 5, 348,641 intervals and rewrote `merged.p2p` back to 12,656,169 bytes;
@@ -491,7 +594,7 @@ Checks that ran locally on the build machine (Windows, x64) and in GitHub Action
   - Before the fix: `oxidbit --check-vpn` exited 1 with “No DNS server is set on VPN adapter 'NordLynx'”. PowerShell showed NordLynx DNS `100.127.215.139` and Ethernet DNS `1.0.0.1, 1.1.1.1` at the same time.
   - After the fix: `oxidbit --check-vpn` exited 0 with `open: true`, DNS `100.127.215.139`, exit IP `186.247.171.254` agreed by 6 independent sources, AS147049 PacketHub S.A. recognized by 3 of 3 ownership sources, and the baseline check as Warn (“No direct-connection baseline saved yet”).
   - Headless debug smoke with the VPN connected: the gate became OPEN at about t+6 s, the engine started on port 51413, and the notices said “VPN gate open. Starting the torrent engine on the verified VPN path.” and “VPN verified. Torrent engine started on port 51413.” (`--smoke` exits 2 when the gate is open by design; shutdown was complete.)
-  - Live release window: VPN Gate showed **OPEN**, 5 passed and 0 failed, DNS pass with `100.127.215.139`, exit IP `186.247.171.254` (United States), network `AS147049 PacketHub S.A.`, engine **Listening** on port 51413, **VPN Verified**, **Leak guard: armed**, and the bottom-right chip showed `External IP 186.247.171.254` in teal. The window closed with exit code 0 and no leftover process.
+  - Live release window: VPN Gate showed **OPEN**, 5 passed and 0 failed, DNS pass with `100.127.215.139`, exit IP `186.247.171.254` (United States), network `AS147049 PacketHub S.A.`, engine **Listening** on port 51413, **VPN Verified**, **Leak guard: armed**, and the bottom-right chip showed `External IP 186.247.171.254` in blue. The window closed with exit code 0 and no leftover process.
 - **Add dialog growth fix** (`crates/oxidbit-gui/src/app.rs`, tests and release rebuild):
   - Cause: the Add dialog header and the button row used `ui.with_layout(Layout::right_to_left(Align::Center), ...)` inside the self-sizing `egui::Modal`. That layout takes all available height, so the dialog grew every frame while it was open (about 3 px per frame in the debug log) and quickly filled the window and clipped. Clicking the text box made the growth easy to trigger.
   - Fix: the Add dialog header, the Add dialog button row and the Remove dialog button row now use fixed-height rows. The magnet input sits in a vertical scroll area capped at 132 px, so long magnets wrap and scroll inside the input instead of growing the dialog.
@@ -512,20 +615,26 @@ Checks that ran locally on the build machine (Windows, x64) and in GitHub Action
 
 Not verified live on the build machine:
 
+- **Windows installer and GitHub updater**: the updated GitHub Actions workflow and `installer/oxidbit.iss` have not run yet. Inno Setup compilation, silent install, uninstall, the updater's GitHub release fetch, download, silent update and relaunch were not tested live. Unit tests cover release parsing, version comparison, asset selection, the update state machine and the relaunch helper command. The existing `v0.1.0` release has no installer or updater, so the first install of a build with the updater is manual. No code signing is configured, so SmartScreen may warn.
+- **Custom borderless window**: the borderless window, custom minimize/maximize/close buttons, drag-to-move, double-click maximize and edge/corner resize handles were tested with egui tests and the demo harness only. A real borderless window session, Windows snap layouts, window shadow behavior and taskbar interactions were not viewed live.
+- **Single-instance foreground restore**: mutex exclusivity, second-launch forwarding and the session-local fallback are covered by unit tests. A live second launch bringing the borderless primary window to the front was not observed.
 - **Peer encryption with other clients**: no live qBittorrent, libtorrent, Transmission or public-swarm transfer was run (no compatible client was installed on the build machine). MSE/PE is covered by the 20 protocol tests and the three two-engine tests: Forced to Forced, On leecher falling back to an Off seeder, and On seeder accepting an Off leecher. Incoming Forced rejection was tested at the acceptor boundary with a plaintext handshake.
 - **Peer encryption in the live GUI**: the Settings Off / On / Forced buttons compile and are covered by settings model tests, but were not clicked through in a live window.
-- **Live torrent transfer through NordVPN**: the verified gate-open path is now observed live (engine start, listening port and the teal verified exit IP chip). A real torrent download or upload through the NordVPN path was not run in this session. The engine restart on a blocklist change while the gate is open and the live **Blocked peers** counters with real peers were not observed. These paths are covered by unit tests, the engine blocklist test and logic review only.
+- **Live torrent transfer through NordVPN**: the verified gate-open path is now observed live (engine start, listening port and the blue verified exit IP chip). A real torrent download or upload through the NordVPN path was not run in this session. The engine restart on a blocklist change while the gate is open and the live **Blocked peers** counters with real peers were not observed. These paths are covered by unit tests, the engine blocklist test and logic review only.
 - **Outgoing blocklist refusal**: the engine test observes an inbound listed peer refused and counted. Outgoing refusal uses the same `librqbit` blocklist check in the connect path but was not observed end to end.
 - **PeerBlocker add-URL and import-file flows in the live GUI**: the add form, file picker and import task were not clicked through in the live window. Source validation, local import, persistence and merge are covered by `oxidbit-blocklist` unit tests. The optional `colindean` and `f1lby-unassigned` lists were not downloaded live (off by default).
 - **Built-in WireGuard tunnel**: no NordVPN `.conf` was available and the session was not elevated. The BoringTun/Wintun code compiles and its non-admin error path returns cleanly. Real Wintun adapter creation, routes, DNS, handshake and cleanup were not run on this machine. The live tunnel tests in `oxidbit-wireguard` are marked ignored; run them as Administrator with a real config to verify.
 - **Windows default-app picker and handler switch-off in Settings**: the handlers were verified in `HKCU` and by launching a magnet URI and a `.torrent` file from the shell. The Windows "Open with" menu, the default-app picker and `UserChoice` entries were not inspected. The Settings handler switch-off path was not clicked live; the unregister script was run instead.
-- **Live transfers in the GUI**: no torrent was downloaded through the real UI in these sessions. The README images in `docs/screenshots/` (`transfers.png`, `peers.png`, `vpn-gate.png`, `peerblocker.png`, `settings.png`, `trackers.png`, `add-modal.png`) were rendered from demo data in `crates/oxidbit-gui/examples/demo.rs` at 1440×900. Earlier demo renders remain in `crates/oxidbit-gui/screenshots/`. All of them show demo data, not live transfers. The live GUI sessions covered the closed-gate state, pending queue, VPN Gate page (closed and open), PeerBlocker page actions, status bar IP states, Add dialog layout, file-handler registration, shell association launch, single-instance forwarding and clean close only.
+- **Live transfers in the GUI**: no torrent was downloaded through the real UI in these sessions. The README images in `docs/screenshots/` (`transfers.png`, `peers.png`, `vpn-gate.png`, `peerblocker.png`, `settings.png`, `trackers.png`, `torrent-trackers.png`, `statistics.png`, `add-modal.png`) were rendered from demo data in `crates/oxidbit-gui/examples/demo.rs` at 1440×900. `torrent-trackers.png` is new for this update; it was rendered with `OXIDBIT_DEMO_VIEW=transfers OXIDBIT_DEMO_TAB=trackers` and also rendered at 1180×720 (the fifth/error tracker row scrolls below the fold, no horizontal clipping). `peers.png` and `statistics.png` are from the previous update; the Statistics page was also rendered at 1180×720 without clipping. Earlier demo renders remain in `crates/oxidbit-gui/screenshots/`. All of them show demo data, not live transfers. The real Statistics page, the real trackers tab with live public trackers and live peer bitfield percentages were not viewed in a live GUI session. The live GUI sessions covered the closed-gate state, pending queue, VPN Gate page (closed and open), PeerBlocker page actions, status bar IP states, Add dialog layout, file-handler registration, shell association launch, single-instance forwarding and clean close only.
 
 ## 📝 Notes and Limits
 
 - The gate checks DNS on the selected VPN adapter. DNS servers set only on Ethernet or Wi-Fi do not count. NordVPN normally sets DNS on NordLynx (for example `100.127.215.139`).
-- The top bar shows **I/O MB/s**, not disk MB/s. Windows process I/O counters include network I/O, so the label says I/O to stay accurate.
+- The top bar and sidebar label the throughput readout `Disk:` (as in the mockup). Its value comes from `session.disk_mb_s`, which the backend fills from Windows process I/O counters. Those counters include network I/O, so the value is I/O throughput and can be higher than pure disk throughput.
 - The top bar also shows **Tokio** and a worker count. Tokio is the background task runner (async runtime) for network, VPN checks and torrent work. The count is its worker thread pool: 2 to 16 threads, based on the CPU count. It is only a status readout.
+- **Window frame**: OxidBit uses a borderless window with custom minimize, maximize/restore and close buttons. Drag the empty top bar to move the window; double-click it to maximize or restore. Thin edge and corner handles resize the window. Native Windows snap layouts and shadow behavior on undecorated windows were not verified live.
+- **Single instance**: only one GUI copy runs at a time. OxidBit takes the Windows named mutex `Global\OxidBit.SingleInstance`; if Windows denies access to the global name, it falls back to `Local\OxidBit.SingleInstance` for the current session. A second launch forwards magnet and `.torrent` inputs to the primary window, asks it to restore and come to the front, then exits. If exclusivity cannot be established, the GUI prints an error and exits with code 1 instead of opening a second window. `--help`, `--version`, `--check-vpn` and `--smoke` do not take the GUI mutex.
+- **Updates**: the updater reads the latest non-draft, non-prerelease GitHub Release and needs the exact `OxidBit-Setup-<normalized-version>.exe` asset; it does not fall back to an older installer. It checks about 8 seconds after startup and every 6 hours; `OXIDBIT_DISABLE_UPDATE_CHECK` disables automatic checks, and `--smoke` skips them. Unauthenticated GitHub API rate limits or network failures show an update error; the app keeps working. Downloaded installers stay in `%APPDATA%\OxidBit\updates\`; old installers are cleaned up on the next download, and the helper removes the installer after a successful install. The helper writes `update.log` in that folder. On failure it logs the error and tries to start the previous executable again. The updater never installs without a click. The existing `v0.1.0` release has no installer asset, so the first install of a build with the updater is manual.
 - For fast local VPN checks, OxidBit keeps one hidden PowerShell helper process alive and queries it over a pipe. The helper is restarted on error and ends with the app. If PowerShell is blocked by policy, the local checks fail closed and the gate stays closed.
 - The bundled blocklist is embedded at compile time. The remote lists are third-party data fetched from GitHub; OxidBit does not control their content.
 - Magnet metadata resolution uses the torrent engine, so it only starts after the gate is open. OxidBit rejects a magnet with conflicting v1 hashes, then checks resolved metadata against the requested hash and removes the torrent if it differs.
@@ -534,9 +643,13 @@ Not verified live on the build machine:
 - **Peer encryption (MSE/PE)** hides the BitTorrent handshake and peer stream. It is obfuscation, not strong transport security: the estimated strength is about 60–80 bits, and other peers can always decrypt the data they receive. It does not hide your IP address. Use a VPN mode or your own VPN for IP privacy.
   - **Off** sends plaintext peer traffic. **On** tries MSE/PE first and falls back to plain when a peer does not support it. **Forced** keeps only encrypted peer connections. The mode applies to TCP peer connections, including incoming and outgoing connections.
   - Tracker announces, DHT, web seeds and blocklist or tracker-list downloads do not use MSE/PE. In a VPN mode the VPN tunnel encrypts all traffic between your PC and the VPN server. In Direct connection mode, traffic is not tunnelled.
-- OxidBit sends no telemetry. Network traffic goes to: GitHub (tracker lists and blocklist mirrors), public-IP and IP-info services (gate checks in VPN modes and the direct baseline when a VPN mode is closed), NordVPN (WireGuard endpoint in Built-in mode), and torrent peers and trackers only after the gate opens. Blocklist downloads happen while the gate is closed too, because they carry no torrent traffic.
+- OxidBit sends no telemetry. Network traffic goes to: GitHub (tracker lists, blocklist mirrors, update checks and installer downloads), public-IP and IP-info services (gate checks in VPN modes, the direct baseline when a VPN mode is closed, and the own-row public IP lookup in Direct mode), NordVPN (WireGuard endpoint in Built-in mode), and torrent peers and trackers only after the gate opens. Blocklist downloads happen while the gate is closed too, because they carry no torrent traffic. Update checks and downloads also contact GitHub API and release asset hosts; they do not carry torrent data.
 - **Client identity**: OxidBit sends peer ID `-OX0100-` (version 0.1.0, plus 12 random bytes for each engine start), extended handshake name `OxidBit/0.1.0` and HTTP User-Agent `OxidBit/0.1.0`. Tracker or peer UIs with a fixed client-code list may show `OX`, `OX0100` or an unknown client. DHT is separate: its node ID still comes from `librqbit-dht` (the `-rQ...` default for a fresh DHT store, or the saved `dht.json` ID), and DHT messages do not carry the extended handshake name. The peer ID version digits and the name string follow the workspace version (`0.1.0`).
 - **Peer countries** come from the bundled DB-IP IP to Country Lite database (December 2026), licensed under CC BY 4.0. The lookup runs locally; peer IPs are not sent to DB-IP or any other service. Lite data is smaller and less accurate than DB-IP's paid database, and VPNs, relays or mobile networks can make an IP show a country that differs from the user's location. Private, reserved and unlisted addresses show `—`. The dataset lives in `crates/oxidbit-torrent/assets/`; see its `README.md` for the source URL, SHA-256 and license. Replace that file and the `include_bytes!` path in `geoip.rs` to update it each month.
+- **Country flags** are 40-pixel-wide PNGs from Flagpedia.net's FlagCDN set (public domain), embedded from `crates/oxidbit-gui/assets/flags/`. They do not need attribution, but the app credits Flagpedia.net in this README and in the asset folder. The own row shows `127.0.0.1:<listen port>` when no verified public IP is available (for example in Direct mode); its country cell is then `—`.
+- **Peer `% DONE`** comes from the pieces a peer advertises in its bitfield and have messages, counted over the torrent's real piece count. It shows `—` until the peer sends a bitfield or have message. A seed shows `100%`; a partial peer shows one decimal. The own row shows the local torrent's progress. Role `Seed` / `Peer` comes from the same peer seed state. `% DONE` is the peer's share of this torrent, not its speed or trust level.
+- **Statistics** is calculated from the current app snapshot only; OxidBit keeps no separate statistics database. All-time downloaded and uploaded totals include saved totals from earlier sessions plus the running session. Recent peak speeds come from the rolling speed history buffer. Library totals, state counts and top torrents come from the current torrent list, so they change as torrents are added or removed.
+- **Demo harness views**: `OXIDBIT_DEMO_VIEW` accepts `transfers`, `vpn`, `peerblock`, `trackers`, `statistics`, `settings` and `add`; the Statistics aliases `stats` and `stats_overview` also open the Statistics view. `OXIDBIT_DEMO_TAB=trackers` opens the per-torrent Trackers detail tab (used for `docs/screenshots/torrent-trackers.png` with `OXIDBIT_DEMO_VIEW=transfers`). The demo Ubuntu torrent has five sample tracker rows: three Working, one Error (`HTTP 503 Service Unavailable`) and one Checking…; other active torrents get Working rows with an Error row on even IDs, and Paused/Completed torrents get Waiting rows. `--screenshot-all` writes `statistics.png` with the other demo screens.
 
 ## 📄 License
 
@@ -545,7 +658,9 @@ OxidBit is released under the [MIT License](LICENSE). Copyright (c) 2026 Co2Noss
 Third-party components keep their own licenses:
 
 - **librqbit 9.1.0** (vendored in `vendor/librqbit`, with MSE/PE changes): Apache-2.0. See `vendor/librqbit/LICENSE` and `vendor/librqbit/OXIDBIT.md` for the OxidBit changes and upstream PR credit.
+- **librqbit-tracker-comms 9.1.0** (vendored in `vendor/librqbit-tracker-comms`, with tracker status and reannounce changes): Apache-2.0. See `vendor/librqbit-tracker-comms/LICENSE` and `vendor/librqbit-tracker-comms/OXIDBIT.md` for the OxidBit changes.
 - **DB-IP IP to Country Lite** (December 2026): CC BY 4.0. Attribution: [IP Geolocation by DB-IP](https://db-ip.com). See `crates/oxidbit-torrent/assets/README.md` for the source URL, SHA-256 and license.
 - **Wintun 0.14.1** (`wintun.dll`, embedded from `crates/oxidbit-wireguard/assets/`): WireGuard LLC, Prebuilt Binaries License. The DLL matches the upstream 0.14.1 AMD64 file byte for byte. See `crates/oxidbit-wireguard/assets/wintun-LICENSE.txt` and `crates/oxidbit-wireguard/assets/README.md` for the license text, source URL and SHA-256 values, and [wintun.net](https://www.wintun.net/) for the project page.
+- **Country flag images** (`crates/oxidbit-gui/assets/flags/`): Flagpedia.net / FlagCDN, public domain. See `crates/oxidbit-gui/assets/flags/README.md` for the source URL, archive SHA-256 and license note.
 - **Rust dependencies**: listed in `Cargo.lock`; each crate keeps its own license. Run `cargo metadata` or `cargo deny` if you need a full dependency license report.
 

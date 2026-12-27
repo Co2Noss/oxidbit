@@ -12,58 +12,64 @@ use std::sync::Arc;
 // Palette
 // ---------------------------------------------------------------------------
 
-pub const BG: Color32 = Color32::from_rgb(9, 14, 19);
-pub const BG_MAIN: Color32 = Color32::from_rgb(10, 16, 22);
-pub const TOP: Color32 = Color32::from_rgb(11, 17, 23);
-pub const SIDE: Color32 = Color32::from_rgb(11, 18, 24);
-pub const PANEL: Color32 = Color32::from_rgb(14, 21, 29);
-pub const PANEL2: Color32 = Color32::from_rgb(17, 25, 35);
-pub const PANEL3: Color32 = Color32::from_rgb(12, 19, 26);
-pub const INPUT: Color32 = Color32::from_rgb(9, 16, 22);
-pub const HOVER: Color32 = Color32::from_rgb(20, 33, 44);
-pub const ROW_HOVER: Color32 = Color32::from_rgb(17, 27, 36);
-pub const ROW_SELECTED: Color32 = Color32::from_rgb(15, 43, 52);
-pub const ROW_SELECTED_EDGE: Color32 = Color32::from_rgb(42, 212, 196);
-pub const BORDER: Color32 = Color32::from_rgb(26, 39, 51);
-pub const BORDER_SOFT: Color32 = Color32::from_rgb(19, 29, 39);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(42, 60, 77);
+// Slate workspace palette from the OxidBit UI mockup: #0f1117 base, #161b22
+// panels, #1c222b hover, #262c36 borders, rust #f74c00, dodger #1e90ff,
+// emerald #22c55e and amber #f59e0b.
+pub const BG: Color32 = Color32::from_rgb(15, 17, 23);
+pub const BG_MAIN: Color32 = Color32::from_rgb(15, 17, 23);
+pub const TOP: Color32 = Color32::from_rgb(22, 27, 34);
+pub const SIDE: Color32 = Color32::from_rgb(22, 27, 34);
+pub const PANEL: Color32 = Color32::from_rgb(22, 27, 34);
+pub const PANEL2: Color32 = Color32::from_rgb(28, 34, 43);
+pub const PANEL3: Color32 = Color32::from_rgb(18, 22, 29);
+pub const INPUT: Color32 = Color32::from_rgb(15, 17, 23);
+pub const HOVER: Color32 = Color32::from_rgb(28, 34, 43);
+pub const ROW_HOVER: Color32 = Color32::from_rgb(23, 28, 36);
+pub const ROW_SELECTED: Color32 = Color32::from_rgb(17, 32, 51);
+pub const ROW_SELECTED_HOVER: Color32 = Color32::from_rgb(17, 37, 60);
+pub const ROW_SELECTED_EDGE: Color32 = Color32::from_rgb(30, 144, 255);
+pub const BORDER: Color32 = Color32::from_rgb(38, 44, 54);
+pub const BORDER_SOFT: Color32 = Color32::from_rgb(29, 35, 44);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(54, 64, 78);
+pub const MISSING: Color32 = Color32::from_rgb(33, 38, 45);
 
-pub const TEXT: Color32 = Color32::from_rgb(231, 238, 245);
-pub const TEXT_SOFT: Color32 = Color32::from_rgb(195, 207, 219);
-pub const MUTED: Color32 = Color32::from_rgb(132, 150, 168);
-pub const FAINT: Color32 = Color32::from_rgb(94, 112, 130);
+pub const TEXT: Color32 = Color32::from_rgb(230, 237, 243);
+pub const TEXT_SOFT: Color32 = Color32::from_rgb(201, 209, 217);
+pub const MUTED: Color32 = Color32::from_rgb(139, 148, 158);
+pub const FAINT: Color32 = Color32::from_rgb(100, 116, 139);
 
-pub const ACCENT: Color32 = Color32::from_rgb(255, 122, 26);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 143, 64);
-pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(226, 101, 17);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(45, 27, 14);
-pub const ACCENT_BORDER: Color32 = Color32::from_rgb(98, 58, 27);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(255, 248, 241);
+pub const ACCENT: Color32 = Color32::from_rgb(247, 76, 0);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(224, 68, 0);
+pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(196, 59, 0);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(54, 33, 24);
+pub const ACCENT_BORDER: Color32 = Color32::from_rgb(90, 42, 24);
+pub const ON_ACCENT: Color32 = Color32::WHITE;
 
-pub const TEAL: Color32 = Color32::from_rgb(42, 212, 196);
-pub const TEAL_DIM: Color32 = Color32::from_rgb(23, 107, 103);
-pub const TEAL_SOFT: Color32 = Color32::from_rgb(15, 44, 48);
+pub const TEAL: Color32 = Color32::from_rgb(30, 144, 255);
+pub const TEAL_DIM: Color32 = Color32::from_rgb(31, 95, 168);
+pub const TEAL_SOFT: Color32 = Color32::from_rgb(18, 37, 59);
 
-pub const GREEN: Color32 = Color32::from_rgb(53, 208, 127);
-pub const GREEN_SOFT: Color32 = Color32::from_rgb(16, 42, 31);
-pub const GREEN_BORDER: Color32 = Color32::from_rgb(31, 88, 65);
+pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+pub const GREEN_SOFT: Color32 = Color32::from_rgb(21, 46, 36);
+pub const GREEN_BORDER: Color32 = Color32::from_rgb(27, 95, 58);
 
-pub const YELLOW: Color32 = Color32::from_rgb(242, 184, 75);
-pub const YELLOW_SOFT: Color32 = Color32::from_rgb(44, 36, 19);
-pub const YELLOW_BORDER: Color32 = Color32::from_rgb(92, 72, 32);
+pub const YELLOW: Color32 = Color32::from_rgb(245, 158, 11);
+pub const YELLOW_SOFT: Color32 = Color32::from_rgb(56, 43, 24);
+pub const YELLOW_BORDER: Color32 = Color32::from_rgb(117, 80, 26);
 
-pub const RED: Color32 = Color32::from_rgb(255, 98, 98);
-pub const RED_SOFT: Color32 = Color32::from_rgb(44, 22, 24);
-pub const RED_BORDER: Color32 = Color32::from_rgb(92, 42, 46);
+pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
+pub const RED_SOFT: Color32 = Color32::from_rgb(57, 27, 37);
+pub const RED_BORDER: Color32 = Color32::from_rgb(120, 45, 63);
 
-pub const BLUE: Color32 = Color32::from_rgb(109, 179, 255);
-pub const BLUE_SOFT: Color32 = Color32::from_rgb(19, 37, 58);
+pub const BLUE: Color32 = Color32::from_rgb(96, 165, 250);
+pub const BLUE_SOFT: Color32 = Color32::from_rgb(24, 42, 68);
 pub const PURPLE: Color32 = Color32::from_rgb(180, 156, 255);
 pub const WHITE: Color32 = Color32::WHITE;
 
-pub const TOP_H: f32 = 44.0;
+pub const TOP_H: f32 = 32.0;
+pub const TOOLBAR_H: f32 = 44.0;
 pub const STATUS_H: f32 = 28.0;
-pub const SIDEBAR_W: f32 = 228.0;
+pub const SIDEBAR_W: f32 = 248.0;
 
 pub fn fade(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
@@ -224,6 +230,11 @@ pub fn install_theme(ctx: &egui::Context) {
     visuals.window_stroke = Stroke::new(1.0, BORDER);
     visuals.selection.bg_fill = TEAL_DIM;
     visuals.selection.stroke = Stroke::new(1.0, TEAL);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.inactive.bg_fill = PANEL2;
+    visuals.widgets.hovered.bg_fill = HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.widgets.active.bg_fill = BG_MAIN;
     visuals.hyperlink_color = TEAL;
     style.visuals = visuals;
     ctx.set_style_of(egui::Theme::Dark, style);
@@ -498,12 +509,51 @@ pub fn inner_card_frame() -> egui::Frame {
 
 pub fn progress_bar(painter: &Painter, rect: Rect, frac: f32, color: Color32) {
     let radius = CornerRadius::same((rect.height() * 0.5).round().clamp(0.0, 255.0) as u8);
-    painter.rect_filled(rect, radius, Color32::from_rgb(24, 37, 49));
+    painter.rect_filled(rect, radius, MISSING);
     let frac = frac.clamp(0.0, 1.0);
     if frac > 0.001 {
         let w = (rect.width() * frac).max(3.0).min(rect.width());
         let fill = Rect::from_min_size(rect.min, Vec2::new(w, rect.height()));
         painter.rect_filled(fill, radius, color);
+    }
+}
+
+/// Square brick progress bar used by the transfers table rows.
+pub fn table_progress_bar(painter: &Painter, rect: Rect, frac: f32, color: Color32) {
+    let radius = CornerRadius::same(2);
+    painter.rect_filled(rect, radius, PANEL);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, fade(BORDER, 190)),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(1.0);
+    let frac = frac.clamp(0.0, 1.0);
+    if frac > 0.001 && inner.width() > 0.0 {
+        let w = (inner.width() * frac).max(2.0).min(inner.width());
+        let fill = Rect::from_min_size(inner.min, Vec2::new(w, inner.height()));
+        painter.rect_filled(fill, CornerRadius::same(1), color);
+    }
+}
+
+/// Thin dashed border for the sidebar drop target.
+pub fn dashed_rect(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    let (dash, gap) = (4.0_f32, 3.0_f32);
+    let mut x = rect.left() + 2.0;
+    while x < rect.right() - 2.0 {
+        let x2 = (x + dash).min(rect.right() - 2.0);
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x2, rect.top())], stroke);
+        painter.line_segment([Pos2::new(x, rect.bottom()), Pos2::new(x2, rect.bottom())], stroke);
+        x += dash + gap;
+    }
+    let mut y = rect.top() + 2.0;
+    while y < rect.bottom() - 2.0 {
+        let y2 = (y + dash).min(rect.bottom() - 2.0);
+        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.left(), y2)], stroke);
+        painter.line_segment([Pos2::new(rect.right(), y), Pos2::new(rect.right(), y2)], stroke);
+        y += dash + gap;
     }
 }
 
@@ -873,20 +923,33 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
+/// Cached texture id for the bundled OxidBit mark (loaded once per egui context).
+pub fn logo_texture(ctx: &egui::Context) -> egui::TextureId {
+    let slot = egui::Id::unique("ox_logo_texture_handle");
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(slot)) {
+        return handle.id();
+    }
+    let bytes = include_bytes!("../../../assets/oxidbit-icon.png");
+    let image = image::load_from_memory(bytes)
+        .expect("bundled OxidBit logo must decode")
+        .to_rgba8();
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let color = egui::ColorImage::from_rgba_unmultiplied([w, h], image.as_raw());
+    let handle = ctx.load_texture("oxidbit_logo", color, egui::TextureOptions::LINEAR);
+    let id = handle.id();
+    ctx.data_mut(|d| d.insert_temp(slot, handle));
+    id
+}
+
+/// Paint the bundled OxidBit logo into `rect` (transparent background).
 pub fn paint_logo(painter: &Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(7), ACCENT);
-    let c = rect.center();
-    let s = rect.width() * 0.5;
-    let tri = vec![
-        Pos2::new(c.x - 0.26 * s, c.y - 0.42 * s),
-        Pos2::new(c.x + 0.46 * s, c.y),
-        Pos2::new(c.x - 0.26 * s, c.y + 0.42 * s),
-    ];
-    painter.add(Shape::convex_polygon(
-        tri,
-        Color32::from_rgb(255, 248, 240),
-        Stroke::NONE,
-    ));
+    let id = logo_texture(painter.ctx());
+    painter.image(
+        id,
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -921,9 +984,9 @@ fn button_palette(
         }
         ButtonKind::Secondary => {
             let bg = if pressed {
-                Color32::from_rgb(11, 19, 27)
+                BG_MAIN
             } else if hovered {
-                Color32::from_rgb(24, 37, 49)
+                HOVER
             } else {
                 PANEL2
             };
@@ -932,18 +995,18 @@ fn button_palette(
         }
         ButtonKind::Ghost => {
             if hovered || pressed {
-                (if pressed { PANEL3 } else { PANEL2 }, TEXT, Some(BORDER))
+                (if pressed { BG_MAIN } else { PANEL2 }, TEXT, Some(BORDER))
             } else {
                 (Color32::TRANSPARENT, MUTED, None)
             }
         }
         ButtonKind::Danger => {
             let bg = if pressed {
-                Color32::from_rgb(150, 44, 44)
+                Color32::from_rgb(178, 48, 70)
             } else if hovered {
-                Color32::from_rgb(205, 68, 68)
+                Color32::from_rgb(214, 62, 86)
             } else {
-                Color32::from_rgb(180, 56, 56)
+                Color32::from_rgb(196, 54, 78)
             };
             (bg, WHITE, None)
         }
@@ -1127,14 +1190,14 @@ pub fn toggle(ui: &mut Ui, value: &mut bool, enabled: bool) -> Response {
     let painter = ui.painter();
     let track = if on {
         if hovered {
-            Color32::from_rgb(33, 134, 128)
+            Color32::from_rgb(255, 106, 38)
         } else {
-            TEAL_DIM
+            ACCENT
         }
     } else if hovered {
-        Color32::from_rgb(32, 47, 62)
+        PANEL2
     } else {
-        Color32::from_rgb(25, 38, 51)
+        PANEL
     };
     painter.rect_filled(rect, CornerRadius::same(10), track);
     if !on {
@@ -1152,7 +1215,7 @@ pub fn toggle(ui: &mut Ui, value: &mut bool, enabled: bool) -> Response {
     };
     let knob_color = if enabled {
         if on {
-            Color32::from_rgb(235, 255, 252)
+            WHITE
         } else {
             TEXT_SOFT
         }
@@ -1177,7 +1240,7 @@ pub fn text_input(
 ) -> Response {
     let id = ui.make_persistent_id(id_salt);
     let focused = ui.memory(|m| m.has_focus(id));
-    let stroke = if focused { TEAL_DIM } else { BORDER };
+    let stroke = if focused { TEAL } else { BORDER };
     let frame = egui::Frame::NONE
         .fill(INPUT)
         .stroke(Stroke::new(1.0, stroke))
@@ -1204,7 +1267,7 @@ pub fn text_area(
 ) -> Response {
     let id = ui.make_persistent_id(id_salt);
     let focused = ui.memory(|m| m.has_focus(id));
-    let stroke = if focused { TEAL_DIM } else { BORDER };
+    let stroke = if focused { TEAL } else { BORDER };
     let frame = egui::Frame::NONE
         .fill(INPUT)
         .stroke(Stroke::new(1.0, stroke))

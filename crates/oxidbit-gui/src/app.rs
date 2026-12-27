@@ -5,15 +5,17 @@ use crate::settings::{SettingsState, settings_view};
 use crate::theme::*;
 use crate::trackers::{TrackersState, trackers_view};
 use crate::transfers::{
-    CategoryFilter, StatusFilter, TransfersState, category_count, matches_category, matches_status,
-    status_count, transfers_view,
+    CategoryFilter, DetailTab, StatusFilter, TransfersState, clear_torrent_selection,
+    select_single_torrent, status_count, toolbar, tracker_status_color, transfers_view,
 };
+use crate::updates::{badge_colors, top_bar_badge_text, top_bar_badge_tooltip};
 use crate::vpn::vpn_view;
 use crate::*;
 use eframe::egui::{
     self, Align, Align2, CentralPanel, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Panel,
-    Pos2, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub(crate) enum View {
     Vpn,
     PeerBlock,
     Trackers,
+    Statistics,
     Settings,
 }
 
@@ -32,16 +35,349 @@ impl View {
             Self::Vpn => "VPN Gate",
             Self::PeerBlock => "PeerBlocker",
             Self::Trackers => "Trackers",
+            Self::Statistics => "Statistics",
             Self::Settings => "Settings",
         }
     }
 }
 
+const TOP_NAV_ITEMS: [View; 6] = [
+    View::Transfers,
+    View::Vpn,
+    View::PeerBlock,
+    View::Trackers,
+    View::Statistics,
+    View::Settings,
+];
+
 #[derive(Clone, Debug)]
 struct RemoveTarget {
-    id: usize,
-    name: String,
+    ids: Vec<usize>,
+    label: String,
     delete_files: bool,
+}
+
+const WINDOW_CONTROL_WIDTH: f32 = 46.0;
+const WINDOW_RESIZE_EDGE: f32 = 5.0;
+const WINDOW_RESIZE_CORNER: f32 = 10.0;
+const WINDOW_CLOSE_HOVER: Color32 = Color32::from_rgb(196, 43, 28);
+const WINDOW_CLOSE_PRESSED: Color32 = Color32::from_rgb(150, 30, 20);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowControl {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl WindowControl {
+    fn tooltip(self, maximized: bool) -> &'static str {
+        match self {
+            Self::Minimize => "Minimize",
+            Self::Maximize if maximized => "Restore",
+            Self::Maximize => "Maximize",
+            Self::Close => "Close",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowControlLayout {
+    minimize: Rect,
+    maximize: Rect,
+    close: Rect,
+}
+
+impl WindowControlLayout {
+    fn new(bar: Rect) -> Self {
+        let right = bar.right();
+        let rect = |index: f32| {
+            Rect::from_min_max(
+                Pos2::new(right - WINDOW_CONTROL_WIDTH * index, bar.top()),
+                Pos2::new(
+                    right - WINDOW_CONTROL_WIDTH * (index - 1.0),
+                    bar.bottom(),
+                ),
+            )
+        };
+        Self {
+            minimize: rect(3.0),
+            maximize: rect(2.0),
+            close: rect(1.0),
+        }
+    }
+
+    fn left(&self) -> f32 {
+        self.minimize.left()
+    }
+
+    fn items(&self) -> [(WindowControl, Rect); 3] {
+        [
+            (WindowControl::Minimize, self.minimize),
+            (WindowControl::Maximize, self.maximize),
+            (WindowControl::Close, self.close),
+        ]
+    }
+}
+
+fn window_control_command(
+    control: WindowControl,
+    maximized: bool,
+) -> egui::ViewportCommand {
+    match control {
+        WindowControl::Minimize => egui::ViewportCommand::Minimized(true),
+        WindowControl::Maximize => egui::ViewportCommand::Maximized(!maximized),
+        WindowControl::Close => egui::ViewportCommand::Close,
+    }
+}
+
+/// Edge and corner strips that resize the borderless window with the OS.
+/// Caption buttons own the top-right corner, so the north edge stops at their
+/// left edge, the east edge starts below the top bar, and there is no
+/// north-east corner handle.
+fn window_resize_regions(
+    screen: Rect,
+    controls: WindowControlLayout,
+) -> Vec<(Rect, egui::viewport::ResizeDirection, CursorIcon)> {
+    use egui::viewport::ResizeDirection as Dir;
+    let edge = WINDOW_RESIZE_EDGE
+        .min(screen.width() * 0.25)
+        .min(screen.height() * 0.25);
+    let corner = WINDOW_RESIZE_CORNER
+        .min(screen.width() * 0.25)
+        .min(screen.height() * 0.25);
+    let (l, r, t, b) = (screen.left(), screen.right(), screen.top(), screen.bottom());
+    let north_end = controls.left().clamp(l + corner, r - corner);
+    let east_start = controls.close.bottom().clamp(t + corner, b - corner);
+    let mut regions: Vec<(Rect, egui::viewport::ResizeDirection, CursorIcon)> =
+        Vec::with_capacity(7);
+    let mut push = |rect: Rect, direction: egui::viewport::ResizeDirection, cursor: CursorIcon| {
+        if rect.width() > 0.0 && rect.height() > 0.0 {
+            regions.push((rect, direction, cursor));
+        }
+    };
+    push(
+        Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + corner, t + corner)),
+        Dir::NorthWest,
+        CursorIcon::ResizeNwSe,
+    );
+    push(
+        Rect::from_min_max(Pos2::new(l, b - corner), Pos2::new(l + corner, b)),
+        Dir::SouthWest,
+        CursorIcon::ResizeNeSw,
+    );
+    push(
+        Rect::from_min_max(Pos2::new(r - corner, b - corner), Pos2::new(r, b)),
+        Dir::SouthEast,
+        CursorIcon::ResizeNwSe,
+    );
+    push(
+        Rect::from_min_max(
+            Pos2::new(l + corner, t),
+            Pos2::new(north_end, t + edge),
+        ),
+        Dir::North,
+        CursorIcon::ResizeVertical,
+    );
+    push(
+        Rect::from_min_max(
+            Pos2::new(l + corner, b - edge),
+            Pos2::new(r - corner, b),
+        ),
+        Dir::South,
+        CursorIcon::ResizeVertical,
+    );
+    push(
+        Rect::from_min_max(
+            Pos2::new(l, t + corner),
+            Pos2::new(l + edge, b - corner),
+        ),
+        Dir::West,
+        CursorIcon::ResizeHorizontal,
+    );
+    push(
+        Rect::from_min_max(
+            Pos2::new(r - edge, east_start),
+            Pos2::new(r, b - corner),
+        ),
+        Dir::East,
+        CursorIcon::ResizeHorizontal,
+    );
+    regions
+}
+
+fn window_resize_handles(ui: &Ui, screen: Rect, controls: WindowControlLayout) {
+    if screen.width() < 120.0 || screen.height() < 120.0 {
+        return;
+    }
+    for (i, (rect, direction, cursor)) in
+        window_resize_regions(screen, controls).into_iter().enumerate()
+    {
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("ox_window_resize", i)),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        if resp.drag_started() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
+fn top_bar_drag(ui: &Ui, rect: Rect, id: Id, maximized: bool) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    if resp.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+}
+
+/// Title-bar regions that move the window. The brand area is split around the
+/// optional update pill so clicks on the pill never start a window drag.
+fn top_bar_drag_rects(
+    bar: Rect,
+    nav_start: f32,
+    nav_end: f32,
+    controls_left: f32,
+    badge_hit: Option<Rect>,
+) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    let mut push = |min_x: f32, max_x: f32| {
+        let min_x = min_x.clamp(bar.left(), bar.right());
+        let max_x = max_x.clamp(bar.left(), bar.right());
+        if max_x - min_x >= 4.0 {
+            rects.push(Rect::from_min_max(
+                Pos2::new(min_x, bar.top()),
+                Pos2::new(max_x, bar.bottom()),
+            ));
+        }
+    };
+    let left_limit = (nav_start - 4.0).clamp(bar.left(), bar.right());
+    if let Some(badge) = badge_hit {
+        let gap = 4.0;
+        push(bar.left(), (badge.left() - gap).min(left_limit));
+        push((badge.right() + gap).max(bar.left()), left_limit);
+    } else {
+        push(bar.left(), left_limit);
+    }
+    push(nav_end + 4.0, (controls_left - 2.0).min(bar.right()));
+    rects
+}
+
+fn paint_window_control_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    control: WindowControl,
+    maximized: bool,
+    color: Color32,
+    background: Color32,
+) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.25, color);
+    match control {
+        WindowControl::Minimize => {
+            painter.line_segment(
+                [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
+                stroke,
+            );
+        }
+        WindowControl::Close => {
+            let r = 4.5;
+            painter.line_segment(
+                [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+                stroke,
+            );
+        }
+        WindowControl::Maximize if maximized => {
+            let back = Rect::from_min_max(
+                Pos2::new(c.x - 2.0, c.y - 5.0),
+                Pos2::new(c.x + 5.0, c.y + 2.0),
+            );
+            let front = Rect::from_min_max(
+                Pos2::new(c.x - 5.0, c.y - 2.0),
+                Pos2::new(c.x + 2.0, c.y + 5.0),
+            );
+            let thin = Stroke::new(1.1, color);
+            painter.rect_stroke(back, CornerRadius::ZERO, thin, StrokeKind::Inside);
+            painter.rect_filled(front, CornerRadius::ZERO, background);
+            painter.rect_stroke(front, CornerRadius::ZERO, thin, StrokeKind::Inside);
+        }
+        WindowControl::Maximize => {
+            let box_rect = Rect::from_center_size(c, Vec2::new(9.0, 9.0));
+            painter.rect_stroke(
+                box_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.2, color),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn paint_window_controls(ui: &Ui, layout: &WindowControlLayout, maximized: bool) {
+    let painter = ui.painter();
+    for (i, (control, rect)) in layout.items().into_iter().enumerate() {
+        let resp = ui.interact(
+            rect,
+            ui.scope_id().with(("ox_window_control", i)),
+            Sense::click(),
+        );
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let is_close = control == WindowControl::Close;
+        let background = if is_close {
+            if pressed {
+                WINDOW_CLOSE_PRESSED
+            } else if hovered {
+                WINDOW_CLOSE_HOVER
+            } else {
+                TOP
+            }
+        } else if pressed {
+            ROW_SELECTED
+        } else if hovered {
+            HOVER
+        } else {
+            TOP
+        };
+        if background != TOP {
+            painter.rect_filled(rect, CornerRadius::ZERO, background);
+        }
+        let color = if is_close && (hovered || pressed) {
+            WHITE
+        } else if hovered || pressed {
+            TEXT
+        } else {
+            TEXT_SOFT
+        };
+        paint_window_control_icon(
+            painter,
+            rect,
+            control,
+            maximized,
+            color,
+            background,
+        );
+        if resp.clicked() {
+            ui.ctx()
+                .send_viewport_cmd(window_control_command(control, maximized));
+        }
+        let _ = resp.on_hover_text(control.tooltip(maximized));
+    }
 }
 
 pub struct OxidBitApp {
@@ -97,7 +433,7 @@ impl OxidBitApp {
     }
 
     pub fn is_close_requested(&self) -> bool {
-        self.close_requested
+        self.close_requested || self.model.update.exit_requested
     }
 
     /// Select a top-level view by name (used by the demo screenshot harness).
@@ -110,6 +446,7 @@ impl OxidBitApp {
                 self.view = View::PeerBlock
             }
             "trackers" | "tracker" => self.view = View::Trackers,
+            "statistics" | "stats" | "stats_overview" => self.view = View::Statistics,
             "settings" | "setting" => self.view = View::Settings,
             "add" => {
                 self.view = View::Transfers;
@@ -121,7 +458,7 @@ impl OxidBitApp {
 
     /// Select a torrent row (used by the demo harness; the real app selects rows interactively).
     pub fn select_torrent(&mut self, id: usize) {
-        self.transfers.selected_id = Some(id);
+        select_single_torrent(&mut self.transfers, id);
         self.transfers.last_requested_id = Some(id);
     }
 
@@ -143,8 +480,8 @@ impl OxidBitApp {
     pub fn open_remove_modal_for(&mut self, id: usize) {
         if let Some(t) = self.model.torrents.iter().find(|t| t.id == id) {
             self.remove_target = Some(RemoveTarget {
-                id: t.id,
-                name: t.name.clone(),
+                ids: vec![t.id],
+                label: t.name.clone(),
                 delete_files: false,
             });
         }
@@ -164,30 +501,57 @@ impl OxidBitApp {
         self.transfers.selected_pending_id = pending_still_there;
         if self.transfers.selected_pending_id.is_some() {
             // A pending add is selected: the Remove button acts on it, not on a torrent.
-            self.transfers.selected_id = None;
+            clear_torrent_selection(&mut self.transfers);
             self.transfers.last_requested_id = None;
             return;
         }
-        let still_there = self
-            .transfers
-            .selected_id
-            .filter(|id| self.model.torrents.iter().any(|t| t.id == *id));
-        let selected = still_there.or_else(|| {
-            self.model
+        let model_ids: BTreeSet<usize> = self.model.torrents.iter().map(|t| t.id).collect();
+        self.transfers.selected_ids.retain(|id| model_ids.contains(id));
+        if let Some(focus) = self.transfers.selected_id {
+            if model_ids.contains(&focus) {
+                self.transfers.selected_ids.insert(focus);
+            } else {
+                self.transfers.selected_id = None;
+            }
+        }
+        if self.transfers.selected_id.is_none() {
+            let surviving = self
+                .model
                 .torrents
                 .iter()
-                .find(|t| {
-                    matches!(
-                        t.state,
-                        TorrentStateUi::Downloading
-                            | TorrentStateUi::Metadata
-                            | TorrentStateUi::Initializing
-                    )
-                })
-                .or_else(|| self.model.torrents.first())
-                .map(|t| t.id)
-        });
-        self.transfers.selected_id = selected;
+                .find(|t| self.transfers.selected_ids.contains(&t.id))
+                .map(|t| t.id);
+            let selected = surviving.or_else(|| {
+                self.model
+                    .torrents
+                    .iter()
+                    .find(|t| {
+                        matches!(
+                            t.state,
+                            TorrentStateUi::Downloading
+                                | TorrentStateUi::Metadata
+                                | TorrentStateUi::Initializing
+                        )
+                    })
+                    .or_else(|| self.model.torrents.first())
+                    .map(|t| t.id)
+            });
+            if let Some(id) = selected {
+                self.transfers.selected_ids.insert(id);
+            }
+            self.transfers.selected_id = selected;
+        }
+        let selected = self.transfers.selected_id;
+        if self.transfers.selected_ids.is_empty() {
+            if let Some(id) = selected {
+                self.transfers.selected_ids.insert(id);
+            }
+        }
+        self.transfers.selection_anchor_id = self
+            .transfers
+            .selection_anchor_id
+            .filter(|id| self.transfers.selected_ids.contains(id))
+            .or(selected);
         if selected != self.transfers.last_requested_id {
             self.transfers.last_requested_id = selected;
             if let Some(id) = selected {
@@ -217,19 +581,22 @@ impl OxidBitApp {
         let rect = ui.max_rect();
         let painter = ui.painter().clone();
         let cy = rect.center().y;
+        let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
+        let controls = WindowControlLayout::new(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, TOP);
         painter.line_segment(
             [
                 Pos2::new(rect.left(), rect.bottom() - 0.5),
                 Pos2::new(rect.right(), rect.bottom() - 0.5),
             ],
-            Stroke::new(1.0, BORDER_SOFT),
+            Stroke::new(1.0, BORDER),
         );
 
         // Brand block.
-        let logo = Rect::from_min_size(Pos2::new(rect.left() + 14.0, cy - 12.0), Vec2::splat(24.0));
+        let logo = Rect::from_min_size(Pos2::new(rect.left() + 10.0, cy - 10.0), Vec2::splat(20.0));
         paint_logo(&painter, logo);
-        let mut x = logo.right() + 9.0;
-        let name_font = f_bold(16.0);
+        let mut x = logo.right() + 7.0;
+        let name_font = f_bold(14.5);
         let name = "OxidBit";
         painter.text(
             Pos2::new(x, cy),
@@ -238,7 +605,7 @@ impl OxidBitApp {
             name_font.clone(),
             TEXT,
         );
-        x += measure(&painter, name, &name_font) + 8.0;
+        x += measure(&painter, name, &name_font) + 6.0;
 
         let version = if self.model.version.trim().is_empty() {
             env!("CARGO_PKG_VERSION")
@@ -251,116 +618,140 @@ impl OxidBitApp {
             Pos2::new(x, cy),
             Align2::LEFT_CENTER,
             &ver_txt,
-            f_semi(10.0),
-            Color32::from_rgb(255, 190, 140),
+            f_mono(9.5),
+            ACCENT,
             ACCENT_SOFT,
             Some(ACCENT_BORDER),
         );
-        x = ver_rect.right() + 10.0;
+        x = ver_rect.right() + 8.0;
+
+        // Update hint pill: shown only when there is a download/install action.
+        let update = &self.model.update;
+        let badge_text = top_bar_badge_text(update);
+        let badge_tooltip = top_bar_badge_tooltip(update);
+        let (badge_fg, badge_bg, badge_border) = badge_colors(update.status);
+        let mut badge_rect: Option<Rect> = None;
+        if let Some(text) = badge_text.as_deref() {
+            let rect = paint_pill_at(
+                &painter,
+                Pos2::new(x, cy),
+                Align2::LEFT_CENTER,
+                text,
+                f_semi(10.0),
+                badge_fg,
+                badge_bg,
+                Some(badge_border),
+            );
+            x = rect.right() + 8.0;
+            badge_rect = Some(rect);
+        }
         let left_end = x;
 
-        // Metric chips, right aligned.
-        let session = &self.model.session;
-        let chips: [(&str, String); 4] = [
-            ("CPU", format!("{:.1}%", session.cpu_percent.max(0.0))),
-            ("RAM", format!("{:.1} MB", session.ram_mb.max(0.0))),
-            ("I/O", format!("{:.1} MB/s", session.disk_mb_s.max(0.0))),
-            ("Tokio", format!("{} workers", session.workers)),
-        ];
-        let chip_font_l = f_reg(10.0);
-        let chip_font_v = f_semi(11.0);
-        let mut chip_rects: Vec<(Rect, &str, String)> = Vec::with_capacity(4);
-        let mut cx = rect.right() - 12.0;
-        for (label, value) in chips.iter().rev() {
-            let w = measure(&painter, label, &chip_font_l)
-                + measure(&painter, value, &chip_font_v)
-                + 26.0;
-            let chip = Rect::from_min_size(Pos2::new(cx - w, cy - 12.0), Vec2::new(w, 24.0));
-            chip_rects.push((chip, label, value.clone()));
-            cx = chip.left() - 6.0;
-        }
-        let right_start = cx + 6.0;
-        for (chip, label, value) in chip_rects {
-            painter.rect_filled(chip, CornerRadius::same(6), PANEL3);
-            painter.rect_stroke(
-                chip,
-                CornerRadius::same(6),
-                Stroke::new(1.0, BORDER_SOFT),
-                StrokeKind::Inside,
-            );
-            let lw = measure(&painter, label, &chip_font_l);
-            let tw = lw + measure(&painter, &value, &chip_font_v) + 6.0;
-            let tx = chip.center().x - tw * 0.5;
-            painter.text(
-                Pos2::new(tx, cy),
-                Align2::LEFT_CENTER,
-                label,
-                chip_font_l.clone(),
-                FAINT,
-            );
-            painter.text(
-                Pos2::new(tx + lw + 6.0, cy),
-                Align2::LEFT_CENTER,
-                &value,
-                chip_font_v.clone(),
-                TEXT_SOFT,
-            );
-        }
-
-        // Center navigation.
-        let items = [
-            View::Transfers,
-            View::Vpn,
-            View::PeerBlock,
-            View::Trackers,
-            View::Settings,
-        ];
-        let nav_font = f_semi(12.0);
+        // Navigation sizes first, so the telemetry pill can reserve room for the
+        // navigation even at the minimum window width.
+        let items = TOP_NAV_ITEMS;
+        let nav_font = f_semi(11.5);
         let nav_widths: Vec<f32> = items
             .iter()
-            .map(|v| measure(&painter, v.label(), &nav_font) + 24.0)
+            .map(|v| measure(&painter, v.label(), &nav_font) + 18.0)
             .collect();
-        let nav_gap = 4.0;
+        let nav_gap = 2.0;
         let nav_total: f32 = nav_widths.iter().sum::<f32>() + nav_gap * (items.len() - 1) as f32;
+
+        // Center navigation when it fits next to the brand; otherwise place it after the brand.
+        let controls_left = controls.left();
         let centered = rect.center().x - nav_total * 0.5;
-        let mut nx = if centered >= left_end + 28.0 && centered + nav_total <= right_start - 16.0 {
+        let mut nx = if centered >= left_end + 14.0
+            && centered + nav_total <= controls_left - 12.0 - 120.0
+        {
             centered
         } else {
-            left_end + 18.0
+            left_end + 12.0
         };
-        let show_tagline = nx - left_end > 190.0;
-        if show_tagline {
-            let tag_font = f_reg(11.0);
-            let tag = "Rust engine · IOCP · Zero-copy";
-            painter.text(
-                Pos2::new(left_end + 2.0, cy - 1.0),
-                Align2::LEFT_CENTER,
-                tag,
-                tag_font.clone(),
-                FAINT,
+        let nav_start = nx;
+        let nav_end = nav_start + nav_total;
+        if nav_start - left_end > 185.0 {
+            let tag_font = f_mono(9.5);
+            let tag = "Rust engine · Tokio · VPN gate";
+            let tag_rect = Rect::from_min_max(
+                Pos2::new(left_end + 2.0, rect.top()),
+                Pos2::new(nav_start - 8.0, rect.bottom()),
             );
+            draw_fit(&painter, tag_rect, Align2::LEFT_CENTER, tag, tag_font, FAINT);
         }
+
+        // Live engine telemetry pill, right aligned and kept clear of the window controls.
+        let session = &self.model.session;
+        let tele_font = f_mono(9.5);
+        let tele_bold = f_semi(9.5);
+        let tele_dot = 6.0_f32;
+        let cpu_value = format!("{:.1}%", session.cpu_percent.max(0.0));
+        let ram_value = format!("{:.1} MB", session.ram_mb.max(0.0));
+        let disk_value = format!("{:.0} MB/s", session.disk_mb_s.max(0.0));
+        let workers_value = session.workers.to_string();
+        let seg_cpu_w = tele_dot
+            + 4.0
+            + measure(&painter, "CPU:", &tele_font)
+            + 4.0
+            + measure(&painter, &cpu_value, &tele_bold);
+        let seg_ram_w = measure(&painter, "RAM:", &tele_font)
+            + 4.0
+            + measure(&painter, &ram_value, &tele_font);
+        let seg_disk_w = measure(&painter, "Disk:", &tele_font)
+            + 4.0
+            + measure(&painter, &disk_value, &tele_font);
+        let seg_workers_w = measure(&painter, &workers_value, &tele_bold)
+            + 4.0
+            + measure(&painter, "Tokio workers", &tele_font);
+        let seg_widths = [seg_cpu_w, seg_ram_w, seg_disk_w, seg_workers_w];
+        let sep_w = 10.0_f32;
+        let pill_pad = 8.0_f32;
+        let avail = (controls_left - 8.0 - (nav_end + 10.0)).max(0.0);
+        let mut shown = 0usize;
+        let mut used = pill_pad * 2.0;
+        for w in &seg_widths {
+            if shown == 0 {
+                if pill_pad * 2.0 + *w > avail {
+                    break;
+                }
+                used += *w;
+                shown = 1;
+            } else if used + sep_w + *w <= avail {
+                used += sep_w + *w;
+                shown += 1;
+            } else {
+                break;
+            }
+        }
+        let pill_rect = if shown > 0 {
+            Some(Rect::from_min_size(
+                Pos2::new(controls_left - 8.0 - used, cy - 11.0),
+                Vec2::new(used, 22.0),
+            ))
+        } else {
+            None
+        };
 
         for (i, view) in items.iter().enumerate() {
             let w = nav_widths[i];
-            let nr = Rect::from_min_size(Pos2::new(nx, cy - 13.0), Vec2::new(w, 26.0));
+            let nr = Rect::from_min_size(Pos2::new(nx, cy - 11.0), Vec2::new(w, 22.0));
             let id = ui.scope_id().with(("top_nav", i));
             let resp = ui.interact(nr, id, Sense::click());
             let active = self.view == *view;
             let hovered = resp.hovered();
             if active {
-                painter.rect_filled(nr, CornerRadius::same(6), ACCENT_SOFT);
+                painter.rect_filled(nr, CornerRadius::same(5), ACCENT_SOFT);
                 painter.rect_stroke(
                     nr,
-                    CornerRadius::same(6),
+                    CornerRadius::same(5),
                     Stroke::new(1.0, ACCENT_BORDER),
                     StrokeKind::Inside,
                 );
             } else if hovered {
-                painter.rect_filled(nr, CornerRadius::same(6), ROW_HOVER);
+                painter.rect_filled(nr, CornerRadius::same(5), PANEL2);
             }
             let color = if active {
-                Color32::from_rgb(255, 196, 146)
+                TEXT
             } else if hovered {
                 TEXT
             } else {
@@ -376,7 +767,7 @@ impl OxidBitApp {
             if active {
                 let indicator = Rect::from_center_size(
                     Pos2::new(nr.center().x, nr.bottom() - 1.0),
-                    Vec2::new(18.0, 2.0),
+                    Vec2::new(16.0, 2.0),
                 );
                 painter.rect_filled(indicator, CornerRadius::same(1), ACCENT);
             }
@@ -388,6 +779,88 @@ impl OxidBitApp {
             }
             nx += w + nav_gap;
         }
+
+        if let Some(pill) = pill_rect {
+            painter.rect_filled(pill, CornerRadius::same(11), BG_MAIN);
+            painter.rect_stroke(
+                pill,
+                CornerRadius::same(11),
+                Stroke::new(1.0, BORDER),
+                StrokeKind::Inside,
+            );
+            let mut tx = pill.left() + pill_pad;
+            let draw_sep = |painter: &egui::Painter, x: f32| {
+                painter.line_segment(
+                    [Pos2::new(x, cy - 5.0), Pos2::new(x, cy + 5.0)],
+                    Stroke::new(1.0, BORDER),
+                );
+            };
+            if shown >= 1 {
+                painter.circle_filled(Pos2::new(tx + 3.0, cy), 3.0, GREEN);
+                tx += tele_dot + 4.0;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, "CPU:", tele_font.clone(), MUTED);
+                tx += measure(&painter, "CPU:", &tele_font) + 4.0;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, &cpu_value, tele_bold.clone(), WHITE);
+                tx += measure(&painter, &cpu_value, &tele_bold);
+            }
+            if shown >= 2 {
+                draw_sep(&painter, tx + sep_w * 0.5);
+                tx += sep_w;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, "RAM:", tele_font.clone(), MUTED);
+                tx += measure(&painter, "RAM:", &tele_font) + 4.0;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, &ram_value, tele_font.clone(), TEXT_SOFT);
+                tx += measure(&painter, &ram_value, &tele_font);
+            }
+            if shown >= 3 {
+                draw_sep(&painter, tx + sep_w * 0.5);
+                tx += sep_w;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, "Disk:", tele_font.clone(), MUTED);
+                tx += measure(&painter, "Disk:", &tele_font) + 4.0;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, &disk_value, tele_font.clone(), ACCENT);
+                tx += measure(&painter, &disk_value, &tele_font);
+            }
+            if shown >= 4 {
+                draw_sep(&painter, tx + sep_w * 0.5);
+                tx += sep_w;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, &workers_value, tele_bold.clone(), TEXT_SOFT);
+                tx += measure(&painter, &workers_value, &tele_bold) + 4.0;
+                painter.text(Pos2::new(tx, cy), Align2::LEFT_CENTER, "Tokio workers", tele_font.clone(), MUTED);
+            }
+        }
+
+        // Update pill interaction sits outside the drag regions below.
+        let mut badge_hit: Option<Rect> = None;
+        if let Some(rect) = badge_rect {
+            let hit = rect.expand2(Vec2::new(2.0, 3.0));
+            let resp = ui.interact(
+                hit,
+                ui.scope_id().with("ox_top_update_badge"),
+                Sense::click(),
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.view = View::Settings;
+            }
+            let _ = resp.on_hover_text(badge_tooltip.as_str());
+            badge_hit = Some(hit);
+        }
+
+        // Drag only from the title bar areas that do not contain controls.
+        for (i, drag_rect) in
+            top_bar_drag_rects(rect, nav_start, nav_end, controls.left(), badge_hit)
+                .into_iter()
+                .enumerate()
+        {
+            top_bar_drag(
+                ui,
+                drag_rect,
+                ui.scope_id().with(("ox_top_drag", i)),
+                maximized,
+            );
+        }
+        paint_window_controls(ui, &controls, maximized);
     }
 
     // -----------------------------------------------------------------------
@@ -397,63 +870,133 @@ impl OxidBitApp {
     fn sidebar(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
         let painter = ui.painter().clone();
+        painter.rect_filled(rect, CornerRadius::ZERO, SIDE);
         painter.line_segment(
             [
                 Pos2::new(rect.right() - 0.5, rect.top()),
                 Pos2::new(rect.right() - 0.5, rect.bottom()),
             ],
-            Stroke::new(1.0, BORDER_SOFT),
+            Stroke::new(1.0, BORDER),
         );
 
-        let pad_x = 10.0;
-        let bottom_h = 210.0;
-        let top_rect =
-            Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - bottom_h));
-        let section_rect = top_rect.shrink2(Vec2::new(pad_x, 8.0));
-        let inner_w = (section_rect.width() - 6.0).max(60.0);
+        let pad_x = 8.0;
+        let header_h = 72.0_f32;
+        let bottom_h = 155.0_f32;
+        let inner_w = (rect.width() - pad_x * 2.0).max(80.0);
 
+        // Quick actions: sidebar search and the dashed Add / drop target.
+        let mut open_add = false;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    Pos2::new(rect.left() + pad_x, rect.top()),
+                    Pos2::new(rect.right() - pad_x, rect.top() + header_h),
+                ))
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(inner_w);
+                ui.add_space(6.0);
+                sidebar_search_field(ui, &mut self.transfers.sidebar_search, inner_w);
+                ui.add_space(5.0);
+                if sidebar_drop_button(ui, inner_w).clicked() {
+                    open_add = true;
+                }
+            },
+        );
+        if open_add {
+            self.transfers.open_add_modal = true;
+        }
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), rect.top() + header_h - 0.5),
+                Pos2::new(rect.right(), rect.top() + header_h - 0.5),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+
+        // Scrollable command rail: throughput, smart views, workspaces, tracker health.
+        let scroll_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_x, rect.top() + header_h),
+            Pos2::new(rect.right() - pad_x, rect.bottom() - bottom_h),
+        );
         let view = &mut self.view;
         let transfers = &mut self.transfers;
         let model = &self.model;
         ui.scope_builder(
             UiBuilder::new()
-                .max_rect(section_rect)
+                .max_rect(scroll_rect)
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("ox_sidebar_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        section_label(ui, "STATUS");
+                        let row_w = (scroll_rect.width() - 6.0).max(80.0);
+                        ui.set_width(row_w);
+                        // Rows carry their own padding; keep the rail compact.
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let query = transfers.sidebar_search.trim().to_lowercase();
+                        ui.add_space(4.0);
+                        sidebar_throughput(ui, row_w, model);
+                        ui.add_space(6.0);
+
+                        sidebar_section_header(ui, row_w, "SMART VIEWS", Some("LIVE"));
+                        ui.add_space(2.0);
+                        let mut smart_rows = 0usize;
                         for filter in StatusFilter::ALL {
+                            let label = filter.label();
+                            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                                continue;
+                            }
                             let count = status_count(&model.torrents, filter);
                             let selected =
                                 *view == View::Transfers && transfers.status_filter == filter;
-                            let resp = sidebar_row(
+                            let (dot, badge, badge_color, mini, warn) =
+                                smart_view_badge(model, filter, count);
+                            smart_rows += 1;
+                            let resp = smart_view_row(
                                 ui,
-                                inner_w,
-                                filter.label(),
-                                Some(count),
+                                row_w,
+                                label,
+                                dot,
+                                count,
+                                badge.as_deref(),
+                                badge_color,
+                                mini,
                                 selected,
-                                Some(filter.color()),
-                                0.0,
+                                warn,
                             );
                             if resp.clicked() {
                                 *view = View::Transfers;
                                 transfers.status_filter = filter;
                             }
                         }
-                        ui.add_space(8.0);
-                        section_label(ui, "CATEGORIES");
+                        if smart_rows == 0 {
+                            sidebar_empty_row(ui, row_w, "No matching views");
+                        }
+
+                        ui.add_space(6.0);
+                        sidebar_section_header(ui, row_w, "WORKSPACES & DISK", None);
+                        ui.add_space(2.0);
+                        let mut category_rows = 0usize;
                         let all_selected = *view == View::Transfers
                             && transfers.category_filter == CategoryFilter::All;
-                        let total = model.torrents.len();
-                        if sidebar_row(ui, inner_w, "All", Some(total), all_selected, None, 0.0)
+                        if query.is_empty() || "all".contains(&query) {
+                            let bytes: u64 = model.torrents.iter().map(|t| t.total_bytes).sum();
+                            category_rows += 1;
+                            if category_row(
+                                ui,
+                                row_w,
+                                "All",
+                                &format_bytes(bytes),
+                                model.torrents.len(),
+                                all_selected,
+                            )
                             .clicked()
-                        {
-                            *view = View::Transfers;
-                            transfers.category_filter = CategoryFilter::All;
+                            {
+                                *view = View::Transfers;
+                                transfers.category_filter = CategoryFilter::All;
+                            }
                         }
                         for cat in [
                             CategoryUi::Software,
@@ -461,50 +1004,100 @@ impl OxidBitApp {
                             CategoryUi::Games,
                             CategoryUi::Uncategorized,
                         ] {
-                            let count = category_count(&model.torrents, cat);
+                            let label = cat.label();
+                            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                                continue;
+                            }
+                            let matched: Vec<&TorrentUi> = model
+                                .torrents
+                                .iter()
+                                .filter(|t| t.category == cat)
+                                .collect();
+                            let bytes: u64 = matched.iter().map(|t| t.total_bytes).sum();
                             let selected = *view == View::Transfers
                                 && transfers.category_filter == CategoryFilter::Category(cat);
-                            let resp = sidebar_row(
+                            category_rows += 1;
+                            let resp = category_row(
                                 ui,
-                                inner_w,
-                                cat.label(),
-                                Some(count),
+                                row_w,
+                                label,
+                                &format_bytes(bytes),
+                                matched.len(),
                                 selected,
-                                None,
-                                0.0,
                             );
                             if resp.clicked() {
                                 *view = View::Transfers;
                                 transfers.category_filter = CategoryFilter::Category(cat);
                             }
                         }
-                        ui.add_space(8.0);
-                        section_label(ui, "TRACKERS");
-                        if model.trackers.host_counts.is_empty() {
-                            let (r, _) =
-                                ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::hover());
-                            ui.painter().text(
-                                Pos2::new(r.left() + 10.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                "No tracker lists yet",
-                                f_reg(11.0),
-                                FAINT,
-                            );
-                        } else {
-                            let hosts: Vec<HostCountUi> =
-                                model.trackers.host_counts.iter().take(6).cloned().collect();
-                            for host in hosts {
-                                let resp = sidebar_row(
-                                    ui,
-                                    inner_w,
-                                    &host.host,
-                                    Some(host.count),
-                                    false,
-                                    None,
-                                    2.0,
-                                );
+                        if category_rows == 0 {
+                            sidebar_empty_row(ui, row_w, "No matching categories");
+                        }
+
+                        ui.add_space(6.0);
+                        sidebar_section_header(ui, row_w, "TRACKER HEALTH", None);
+                        ui.add_space(2.0);
+                        let selected_details: Vec<&TrackerUi> = transfers
+                            .selected_id
+                            .and_then(|id| model.torrents.iter().find(|t| t.id == id))
+                            .map(|t| t.tracker_details.iter().collect())
+                            .unwrap_or_default();
+                        if !selected_details.is_empty() {
+                            let mut tracker_rows = 0usize;
+                            for tr in selected_details.into_iter().take(6) {
+                                let host = host_of(&tr.url).unwrap_or_else(|| tr.url.clone());
+                                if !query.is_empty() && !host.to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                let dot = tracker_status_color(tr.status);
+                                let right = tr
+                                    .peers
+                                    .map(|p| format!("{p}p"))
+                                    .unwrap_or_else(|| "—".to_owned());
+                                tracker_rows += 1;
+                                let resp = tracker_health_row(ui, row_w, &host, dot, &right);
                                 if resp.clicked() {
-                                    *view = View::Trackers;
+                                    *view = View::Transfers;
+                                    transfers.detail_tab = DetailTab::Trackers;
+                                }
+                            }
+                            if tracker_rows == 0 {
+                                sidebar_empty_row(ui, row_w, "No matching trackers");
+                            }
+                        } else {
+                            let hosts: Vec<&HostCountUi> = model
+                                .trackers
+                                .host_counts
+                                .iter()
+                                .filter(|h| {
+                                    query.is_empty() || h.host.to_lowercase().contains(&query)
+                                })
+                                .take(6)
+                                .collect();
+                            if hosts.is_empty() {
+                                let (r, _) = ui.allocate_exact_size(
+                                    Vec2::new(row_w, 24.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    Pos2::new(r.left() + 6.0, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    if model.trackers.host_counts.is_empty() {
+                                        "No trackers yet"
+                                    } else {
+                                        "No matches"
+                                    },
+                                    f_reg(10.5),
+                                    FAINT,
+                                );
+                            } else {
+                                for host in hosts {
+                                    let right = format!("{} trk", host.count);
+                                    let resp =
+                                        tracker_health_row(ui, row_w, &host.host, FAINT, &right);
+                                    if resp.clicked() {
+                                        *view = View::Trackers;
+                                    }
                                 }
                             }
                         }
@@ -513,28 +1106,35 @@ impl OxidBitApp {
             },
         );
 
-        // Bottom: engine metrics + VPN strip, pinned above the status bar.
-        let bot_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + pad_x, rect.bottom() - bottom_h + 2.0),
-            Pos2::new(rect.right() - pad_x, rect.bottom() - 8.0),
+        // Bottom pinned card: real engine and disk metrics, then the VPN strip.
+        let bot_top = rect.bottom() - bottom_h;
+        let bot_rect = Rect::from_min_max(Pos2::new(rect.left(), bot_top), rect.max);
+        painter.rect_filled(bot_rect, CornerRadius::ZERO, BG_MAIN);
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), bot_top + 0.5),
+                Pos2::new(rect.right(), bot_top + 0.5),
+            ],
+            Stroke::new(1.0, BORDER),
+        );
+        let content = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_x, bot_top + 4.0),
+            Pos2::new(rect.right() - pad_x, rect.bottom() - 4.0),
         );
         let view = &mut self.view;
         let model = &self.model;
         ui.scope_builder(
             UiBuilder::new()
-                .max_rect(bot_rect)
+                .max_rect(content)
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
-                ui.set_width(bot_rect.width());
+                ui.set_width(content.width());
                 ui.spacing_mut().item_spacing.y = 0.0;
-                engine_metrics(ui, model, bot_rect.width());
-                ui.add_space(8.0);
-                vpn_strip(ui, model, bot_rect.width(), view);
+                engine_disk_card(ui, model, view, content.width());
+                ui.add_space(4.0);
+                vpn_strip(ui, model, content.width(), view);
             },
         );
-
-        // Activity filter counts are shown directly on rows.
-        let _ = (matches_status, matches_category);
     }
 
     // -----------------------------------------------------------------------
@@ -763,6 +1363,12 @@ impl OxidBitApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(430.0);
+                let many = target.ids.len() > 1;
+                let title = if many {
+                    format!("Remove {} torrents?", target.ids.len())
+                } else {
+                    "Remove torrent?".to_owned()
+                };
                 ui.horizontal(|ui| {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                     ui.painter().rect_filled(ir, CornerRadius::same(8), RED_SOFT);
@@ -776,8 +1382,8 @@ impl OxidBitApp {
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.add_space(-3.0);
-                        ui.label(RichText::new("Remove torrent?").font(f_bold(17.0)).color(TEXT));
-                        let shown = fit_text(ui.painter(), &target.name, &f_reg(12.0), 360.0);
+                        ui.label(RichText::new(&title).font(f_bold(17.0)).color(TEXT));
+                        let shown = fit_text(ui.painter(), &target.label, &f_reg(12.0), 360.0);
                         ui.label(RichText::new(shown).font(f_reg(12.0)).color(MUTED));
                     });
                 });
@@ -822,7 +1428,11 @@ impl OxidBitApp {
                         RED_SOFT,
                         RED_BORDER,
                         "Files will be deleted permanently.",
-                        "The downloaded data for this torrent will be removed from disk. This cannot be undone.",
+                        if many {
+                            "The downloaded data for these torrents will be removed from disk. This cannot be undone."
+                        } else {
+                            "The downloaded data for this torrent will be removed from disk. This cannot be undone."
+                        },
                     );
                 } else {
                     ui.label(
@@ -849,10 +1459,17 @@ impl OxidBitApp {
             });
 
         if removed {
-            self.actions.push(UiAction::Remove {
-                id: target.id,
-                delete_files,
-            });
+            if target.ids.len() == 1 {
+                self.actions.push(UiAction::Remove {
+                    id: target.ids[0],
+                    delete_files,
+                });
+            } else {
+                self.actions.push(UiAction::RemoveMany {
+                    ids: target.ids.clone(),
+                    delete_files,
+                });
+            }
             self.remove_target = None;
         } else if close || modal.should_close() {
             self.remove_target = None;
@@ -878,6 +1495,18 @@ impl eframe::App for OxidBitApp {
             .frame(Frame::NONE.fill(TOP))
             .show(ui, |ui| self.top_bar(ui));
 
+        if self.view == View::Transfers {
+            let model = &self.model;
+            let transfers = &mut self.transfers;
+            let actions = &mut self.actions;
+            Panel::top("ox_toolbar")
+                .exact_size(TOOLBAR_H)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::NONE.fill(TOP))
+                .show(ui, |ui| toolbar(ui, model, transfers, actions));
+        }
+
         Panel::bottom("ox_status")
             .exact_size(STATUS_H)
             .resizable(false)
@@ -892,12 +1521,17 @@ impl eframe::App for OxidBitApp {
             .frame(Frame::NONE.fill(SIDE))
             .show(ui, |ui| self.sidebar(ui));
 
+        let central_frame = if self.view == View::Transfers {
+            Frame::NONE
+                .fill(BG_MAIN)
+                .inner_margin(margin(0, 0, 0, 0))
+        } else {
+            Frame::NONE
+                .fill(BG_MAIN)
+                .inner_margin(margin(12, 12, 10, 10))
+        };
         CentralPanel::default()
-            .frame(
-                Frame::NONE
-                    .fill(BG_MAIN)
-                    .inner_margin(margin(12, 12, 10, 10)),
-            )
+            .frame(central_frame)
             .show(ui, |ui| match self.view {
                 View::Transfers => {
                     transfers_view(ui, &self.model, &mut self.transfers, &mut self.actions)
@@ -909,19 +1543,33 @@ impl eframe::App for OxidBitApp {
                 View::Trackers => {
                     trackers_view(ui, &self.model, &mut self.trackers, &mut self.actions)
                 }
+                View::Statistics => crate::statistics::statistics_view(ui, &self.model),
                 View::Settings => {
                     settings_view(ui, &self.model, &mut self.settings, &mut self.actions)
                 }
             });
 
+        let (maximized, fullscreen, viewport_rect) = ctx.input(|i| {
+            (
+                i.viewport().maximized.unwrap_or(false),
+                i.viewport().fullscreen.unwrap_or(false),
+                i.viewport_rect(),
+            )
+        });
+        if !maximized && !fullscreen {
+            let controls_bar =
+                Rect::from_min_size(viewport_rect.min, Vec2::new(viewport_rect.width(), TOP_H));
+            window_resize_handles(ui, viewport_rect, WindowControlLayout::new(controls_bar));
+        }
+
         if std::mem::take(&mut self.transfers.open_add_modal) {
             self.add_modal_open = true;
             self.add_error = None;
         }
-        if let Some((id, name)) = self.transfers.remove_request.take() {
+        if let Some((ids, label)) = self.transfers.remove_request.take() {
             self.remove_target = Some(RemoveTarget {
-                id,
-                name,
+                ids,
+                label,
                 delete_files: false,
             });
         }
@@ -945,59 +1593,93 @@ impl eframe::App for OxidBitApp {
 // Sidebar pieces
 // ---------------------------------------------------------------------------
 
-fn sidebar_row(
-    ui: &mut Ui,
-    width: f32,
-    label: &str,
-    count: Option<usize>,
-    selected: bool,
-    dot: Option<Color32>,
-    indent: f32,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 27.0), Sense::click());
-    let hovered = resp.hovered();
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, CornerRadius::same(5), ROW_SELECTED);
-        let edge = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + 6.0),
-            Vec2::new(2.0, rect.height() - 12.0),
-        );
-        painter.rect_filled(edge, CornerRadius::same(1), TEAL);
-    } else if hovered {
-        painter.rect_filled(rect, CornerRadius::same(5), ROW_HOVER);
-    }
-    let mut tx = rect.left() + 10.0 + indent;
-    if let Some(color) = dot {
-        painter.circle_filled(Pos2::new(tx + 3.0, rect.center().y), 3.2, color);
-        tx += 13.0;
-    }
-    let count_w = if let Some(c) = count {
-        let s = c.to_string();
-        let w = measure(painter, &s, &f_reg(11.0));
-        painter.text(
-            Pos2::new(rect.right() - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            s,
-            f_reg(11.0),
-            if selected { TEXT_SOFT } else { FAINT },
-        );
-        w + 8.0
-    } else {
-        0.0
-    };
-    let label_rect = Rect::from_min_max(
-        Pos2::new(tx, rect.top()),
-        Pos2::new(rect.right() - 10.0 - count_w, rect.bottom()),
-    );
-    let font = if selected { f_semi(12.0) } else { f_reg(12.0) };
-    draw_fit(
-        painter,
-        label_rect,
+fn sidebar_section_header(ui: &mut Ui, width: f32, title: &str, right: Option<&str>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
+    let p = ui.painter();
+    p.text(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
         Align2::LEFT_CENTER,
-        label,
+        title,
+        f_semi(9.5),
+        FAINT,
+    );
+    if let Some(right) = right {
+        p.text(
+            Pos2::new(rect.right() - 4.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            right,
+            f_mono(9.0),
+            fade(FAINT, 190),
+        );
+    }
+}
+
+fn sidebar_empty_row(ui: &mut Ui, width: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    ui.painter().text(
+        Pos2::new(rect.left() + 9.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        f_reg(10.5),
+        FAINT,
+    );
+}
+
+fn sidebar_search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
+    let id = ui.make_persistent_id("ox_sidebar_search_edit");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let frame = Frame::NONE
+        .fill(BG_MAIN)
+        .stroke(Stroke::new(1.0, if focused { TEAL } else { BORDER }))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(margin(8, 7, 4, 4));
+    frame
+        .show(ui, |ui| {
+            ui.set_width((width - 15.0).max(40.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                paint_icon(ui.painter(), ir, Icon::Search, FAINT);
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .id(id)
+                        .frame(Frame::NONE)
+                        .desired_width(ui.available_width())
+                        .text_color(TEXT)
+                        .font(f_reg(11.0))
+                        .hint_text(RichText::new("Jump to view, category...").color(FAINT)),
+                );
+            });
+        })
+        .response
+}
+
+fn sidebar_drop_button(ui: &mut Ui, width: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(5),
+        if hovered {
+            fade(TEAL, 30)
+        } else {
+            fade(TEAL, 13)
+        },
+    );
+    dashed_rect(p, rect.shrink(0.5), if hovered { TEAL } else { fade(TEAL, 125) });
+    let font = f_semi(10.5);
+    let text = "Drop Magnet / .torrent";
+    let total = 12.0 + 5.0 + measure(p, text, &font);
+    let tx = rect.center().x - total * 0.5;
+    let ir = Rect::from_center_size(Pos2::new(tx + 6.0, rect.center().y), Vec2::splat(12.0));
+    paint_icon(p, ir, Icon::Plus, TEAL);
+    p.text(
+        Pos2::new(tx + 17.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
         font,
-        if selected { TEXT } else { TEXT_SOFT },
+        TEAL,
     );
     if hovered {
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -1006,71 +1688,458 @@ fn sidebar_row(
     }
 }
 
-fn engine_metrics(ui: &mut Ui, model: &UiModel, width: f32) {
+fn smart_view_badge(
+    model: &UiModel,
+    filter: StatusFilter,
+    count: usize,
+) -> (Color32, Option<String>, Color32, Option<f32>, bool) {
+    let slate = Color32::from_rgb(148, 163, 184);
+    match filter {
+        StatusFilter::All => (slate, None, MUTED, None, false),
+        StatusFilter::Active => {
+            let sum: u64 = model
+                .torrents
+                .iter()
+                .filter(|t| crate::transfers::matches_status(t, filter))
+                .map(|t| t.download_bps.saturating_add(t.upload_bps))
+                .sum();
+            let badge = compact_rate(sum);
+            (TEAL, badge, TEAL, None, false)
+        }
+        StatusFilter::Downloading => {
+            let matched: Vec<&TorrentUi> = model
+                .torrents
+                .iter()
+                .filter(|t| crate::transfers::matches_status(t, filter))
+                .collect();
+            let avg = if matched.is_empty() {
+                0.0
+            } else {
+                matched
+                    .iter()
+                    .map(|t| t.progress.clamp(0.0, 1.0))
+                    .sum::<f32>()
+                    / matched.len() as f32
+            };
+            let badge = if count > 0 {
+                Some(format!("{:.0}%", avg * 100.0))
+            } else {
+                None
+            };
+            (TEAL, badge, TEAL, Some(avg), false)
+        }
+        StatusFilter::Seeding => {
+            let sum: u64 = model
+                .torrents
+                .iter()
+                .filter(|t| crate::transfers::matches_status(t, filter))
+                .map(|t| t.upload_bps)
+                .sum();
+            let badge = if sum > 0 {
+                let mib = sum as f64 / 1_048_576.0;
+                Some(if mib >= 1.0 {
+                    format!("↑{mib:.0}M")
+                } else {
+                    format!("↑{:.0}K", sum as f64 / 1024.0)
+                })
+            } else {
+                None
+            };
+            (GREEN, badge, GREEN, None, false)
+        }
+        StatusFilter::Error => {
+            let warn = count > 0;
+            (if warn { YELLOW } else { FAINT }, None, YELLOW, None, warn)
+        }
+        StatusFilter::Completed => (Color32::from_rgb(100, 116, 139), None, MUTED, None, false),
+        StatusFilter::Paused => (YELLOW, None, YELLOW, None, false),
+    }
+}
+
+fn compact_rate(bps: u64) -> Option<String> {
+    if bps == 0 {
+        None
+    } else if bps >= 1_048_576 {
+        Some(format!("{:.0} MB/s", bps as f64 / 1_048_576.0))
+    } else if bps >= 1024 {
+        Some(format!("{:.0} KB/s", bps as f64 / 1024.0))
+    } else {
+        Some(format!("{bps} B/s"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn smart_view_row(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    dot: Color32,
+    count: usize,
+    badge: Option<&str>,
+    badge_color: Color32,
+    mini: Option<f32>,
+    selected: bool,
+    warn: bool,
+) -> Response {
+    let show_mini = mini.is_some() && count > 0;
+    let h = if show_mini { 28.0 } else { 23.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let radius = CornerRadius::same(5);
+    if selected {
+        p.rect_filled(rect, radius, ROW_SELECTED);
+        p.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, fade(ROW_SELECTED_EDGE, 110)),
+            StrokeKind::Inside,
+        );
+    } else if warn {
+        p.rect_filled(rect, radius, YELLOW_SOFT);
+        p.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, fade(YELLOW, 90)),
+            StrokeKind::Inside,
+        );
+    } else if hovered {
+        p.rect_filled(rect, radius, PANEL2);
+    }
+    let row_h = if show_mini { 21.0 } else { h };
+    let cy = rect.top() + row_h * 0.5;
+    p.circle_filled(Pos2::new(rect.left() + 9.0, cy), 3.0, dot);
+    let count_text = count.to_string();
+    let cf = f_mono(9.5);
+    let cw = measure(p, &count_text, &cf) + 8.0;
+    let count_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 7.0 - cw, cy - 8.0),
+        Vec2::new(cw, 16.0),
+    );
+    p.rect_filled(count_rect, CornerRadius::same(3), BG_MAIN);
+    p.text(
+        count_rect.center(),
+        Align2::CENTER_CENTER,
+        &count_text,
+        cf,
+        if selected { TEXT_SOFT } else { MUTED },
+    );
+    let mut label_right = count_rect.left() - 4.0;
+    if let Some(b) = badge {
+        let bf = f_mono(9.5);
+        let bw = measure(p, b, &bf);
+        p.text(
+            Pos2::new(label_right, cy),
+            Align2::RIGHT_CENTER,
+            b,
+            bf,
+            badge_color,
+        );
+        label_right -= bw + 6.0;
+    }
+    let label_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 17.0, rect.top()),
+        Pos2::new(label_right, rect.top() + row_h),
+    );
+    let fg = if selected {
+        TEXT
+    } else if warn {
+        YELLOW
+    } else {
+        TEXT_SOFT
+    };
+    draw_fit(
+        p,
+        label_rect,
+        Align2::LEFT_CENTER,
+        label,
+        if selected { f_semi(11.0) } else { f_reg(11.0) },
+        fg,
+    );
+    if show_mini {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 8.0, rect.bottom() - 7.0),
+            Vec2::new(rect.width() - 16.0, 3.0),
+        );
+        p.rect_filled(bar, CornerRadius::same(2), BG_MAIN);
+        let frac = mini.unwrap_or(0.0).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            p.rect_filled(
+                Rect::from_min_size(
+                    bar.min,
+                    Vec2::new((bar.width() * frac).max(2.0), bar.height()),
+                ),
+                CornerRadius::same(2),
+                TEAL,
+            );
+        }
+    }
+    if hovered {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn category_row(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    size: &str,
+    count: usize,
+    selected: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, CornerRadius::same(5), PANEL2);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, BORDER),
+            StrokeKind::Inside,
+        );
+    } else if hovered {
+        p.rect_filled(rect, CornerRadius::same(5), fade(PANEL2, 180));
+    }
+    let cy = rect.center().y;
+    let right_text = format!("{size}  •  {count}");
+    let rf = f_mono(9.5);
+    let rw = measure(p, &right_text, &rf);
+    let rx = rect.right() - 7.0;
+    p.text(
+        Pos2::new(rx, cy),
+        Align2::RIGHT_CENTER,
+        &right_text,
+        rf,
+        if selected { TEXT_SOFT } else { FAINT },
+    );
+    let lr = Rect::from_min_max(
+        Pos2::new(rect.left() + 8.0, rect.top()),
+        Pos2::new(rx - rw - 6.0, rect.bottom()),
+    );
+    draw_fit(
+        p,
+        lr,
+        Align2::LEFT_CENTER,
+        label,
+        if selected { f_semi(11.0) } else { f_reg(11.0) },
+        if selected {
+            TEXT
+        } else if hovered {
+            TEXT_SOFT
+        } else {
+            MUTED
+        },
+    );
+    if hovered {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn tracker_health_row(ui: &mut Ui, width: f32, host: &str, dot: Color32, right: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 21.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if hovered {
+        p.rect_filled(rect, CornerRadius::same(5), PANEL2);
+    }
+    let cy = rect.center().y;
+    p.circle_filled(Pos2::new(rect.left() + 9.0, cy), 2.8, dot);
+    let rf = f_mono(9.5);
+    let rw = measure(p, right, &rf);
+    let rx = rect.right() - 7.0;
+    p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, right, rf, FAINT);
+    let lr = Rect::from_min_max(
+        Pos2::new(rect.left() + 17.0, rect.top()),
+        Pos2::new(rx - rw - 6.0, rect.bottom()),
+    );
+    draw_fit(
+        p,
+        lr,
+        Align2::LEFT_CENTER,
+        host,
+        f_reg(10.5),
+        if hovered { TEXT_SOFT } else { MUTED },
+    );
+    if hovered {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn sidebar_throughput(ui: &mut Ui, width: f32, model: &UiModel) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 68.0), Sense::hover());
+    let p = ui.painter();
+    panel_bg(p, rect, BG_MAIN, BORDER, 6);
+    let inner = rect.shrink2(Vec2::new(8.0, 5.0));
+    let top_y = inner.top() + 6.0;
+    let down = format_speed(model.session.download_bps);
+    let up = format_speed(model.session.upload_bps);
+    let f = f_mono(10.0);
+    p.circle_filled(Pos2::new(inner.left() + 3.0, top_y), 3.0, TEAL);
+    p.text(
+        Pos2::new(inner.left() + 10.0, top_y),
+        Align2::LEFT_CENTER,
+        format!("↓ {down}"),
+        f.clone(),
+        TEAL,
+    );
+    let up_text = format!("↑ {up}");
+    p.circle_filled(Pos2::new(inner.right() - 3.0, top_y), 3.0, GREEN);
+    p.text(
+        Pos2::new(inner.right() - 10.0, top_y),
+        Align2::RIGHT_CENTER,
+        &up_text,
+        f,
+        GREEN,
+    );
+
+    let spark = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.top() + 16.0),
+        Pos2::new(inner.right(), inner.top() + 44.0),
+    );
+    p.rect_filled(spark, CornerRadius::same(4), PANEL3);
+    p.rect_stroke(
+        spark,
+        CornerRadius::same(4),
+        Stroke::new(1.0, BORDER_SOFT),
+        StrokeKind::Inside,
+    );
+    let points: Vec<SpeedPoint> = {
+        let start = model.speed_history.len().saturating_sub(28);
+        model.speed_history[start..].to_vec()
+    };
+    if points.len() >= 2 {
+        let chart = spark.shrink2(Vec2::new(3.0, 3.0));
+        let max_val = points
+            .iter()
+            .map(|s| s.down_bps.max(s.up_bps))
+            .max()
+            .unwrap_or(0)
+            .max(1) as f32
+            * 1.12;
+        let n = points.len();
+        let x_at = |i: usize| chart.left() + chart.width() * i as f32 / (n - 1) as f32;
+        let y_at = |v: u64| chart.bottom() - (v as f32 / max_val).clamp(0.0, 1.0) * chart.height();
+        let draw = |get: &dyn Fn(&SpeedPoint) -> u64, color: Color32, fill_alpha: u8| {
+            let pts: Vec<Pos2> = points
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Pos2::new(x_at(i), y_at(get(s))))
+                .collect();
+            for i in 0..pts.len() - 1 {
+                let a = pts[i];
+                let b = pts[i + 1];
+                if a.y >= chart.bottom() - 0.5 && b.y >= chart.bottom() - 0.5 {
+                    continue;
+                }
+                let quad = vec![
+                    Pos2::new(a.x, chart.bottom()),
+                    a,
+                    b,
+                    Pos2::new(b.x, chart.bottom()),
+                ];
+                p.add(Shape::convex_polygon(
+                    quad,
+                    fade(color, fill_alpha),
+                    Stroke::NONE,
+                ));
+            }
+            p.add(Shape::line(pts, Stroke::new(1.3, color)));
+        };
+        draw(&|s| s.down_bps, TEAL, 42);
+        draw(&|s| s.up_bps, GREEN, 28);
+    } else {
+        p.text(
+            spark.center(),
+            Align2::CENTER_CENTER,
+            "Collecting speed…",
+            f_mono(9.0),
+            FAINT,
+        );
+    }
+
+    let dl = model.settings.download_limit_kib;
+    let ul = model.settings.upload_limit_kib;
+    let limits = if dl == 0 && ul == 0 {
+        "Speed limits: unlimited".to_owned()
+    } else {
+        let fmt = |kib: u32| {
+            if kib == 0 {
+                "∞".to_owned()
+            } else {
+                format!("{kib} KiB/s")
+            }
+        };
+        format!("Limits  ↓ {}  ↑ {}", fmt(dl), fmt(ul))
+    };
+    let lim_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), spark.bottom() + 2.0),
+        Pos2::new(inner.right(), inner.bottom()),
+    );
+    draw_fit(p, lim_rect, Align2::LEFT_CENTER, &limits, f_mono(9.0), FAINT);
+}
+
+fn engine_disk_card(ui: &mut Ui, model: &UiModel, view: &mut View, width: f32) {
     let frame = Frame::NONE
-        .fill(PANEL3)
-        .stroke(Stroke::new(1.0, BORDER_SOFT))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(margin(10, 10, 8, 8));
+        .fill(BG_MAIN)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(margin(8, 8, 5, 5));
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        let inner = (width - 20.0).max(80.0);
+        let inner = (width - 16.0).max(80.0);
         ui.set_width(inner);
         ui.set_min_width(inner);
         ui.set_max_width(inner);
 
-        // Header
-        let (hrect, _) = ui.allocate_exact_size(Vec2::new(inner, 17.0), Sense::hover());
-        let p = ui.painter();
-        paint_dot(
-            p,
-            Pos2::new(hrect.left() + 4.0, hrect.center().y),
+        let (hrect, _) = ui.allocate_exact_size(Vec2::new(inner, 16.0), Sense::hover());
+        let p = ui.painter().clone();
+        p.circle_filled(
+            Pos2::new(hrect.left() + 3.5, hrect.center().y),
             3.0,
-            ACCENT,
+            if model.session.engine_running { GREEN } else { YELLOW },
         );
         p.text(
-            Pos2::new(hrect.left() + 13.0, hrect.center().y),
+            Pos2::new(hrect.left() + 11.0, hrect.center().y),
             Align2::LEFT_CENTER,
-            "OXIDBIT ENGINE",
-            f_semi(9.5),
-            Color32::from_rgb(232, 158, 104),
-        );
-        paint_pill_at(
-            p,
-            Pos2::new(hrect.right(), hrect.center().y),
-            Align2::RIGHT_CENTER,
-            "RUST",
+            "ENGINE & DISK",
             f_semi(9.0),
             TEAL,
-            TEAL_SOFT,
-            Some(TEAL_DIM),
         );
+        let gear = Rect::from_center_size(
+            Pos2::new(hrect.right() - 8.0, hrect.center().y),
+            Vec2::splat(16.0),
+        );
+        let resp = ui.interact(
+            gear,
+            ui.scope_id().with("ox_sidebar_settings_btn"),
+            Sense::click(),
+        );
+        let hovered = resp.hovered();
+        let p = ui.painter().clone();
+        if hovered {
+            p.rect_filled(gear, CornerRadius::same(4), PANEL2);
+        }
+        paint_icon(&p, gear.shrink(2.5), Icon::Gear, if hovered { TEXT } else { MUTED });
+        if resp.clicked() {
+            *view = View::Settings;
+        }
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let _ = resp.on_hover_text("Open Settings");
 
-        let active = model
-            .torrents
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    TorrentStateUi::Downloading
-                        | TorrentStateUi::Seeding
-                        | TorrentStateUi::Metadata
-                        | TorrentStateUi::Initializing
-                )
-            })
-            .count();
+        ui.add_space(3.0);
+        let active = model.torrents.iter().filter(|t| t.state.is_active()).count();
         let total = model.torrents.len();
-        let (guard_label, guard_color, guard_frac) = leak_guard_display(&model.vpn);
-        let dht = model.session.dht_nodes;
-        let workers = model.session.workers;
-        metric_row(
-            ui,
-            inner,
-            "DHT Nodes",
-            &dht.to_string(),
-            (dht as f32 / 600.0).clamp(0.03, 1.0),
-            TEAL,
-        );
+        let disk = format!("{:.1} MB/s", model.session.disk_mb_s.max(0.0));
+        let dht = format!("{} nodes", model.session.dht_nodes);
         metric_row(
             ui,
             inner,
@@ -1081,35 +2150,23 @@ fn engine_metrics(ui: &mut Ui, model: &UiModel, width: f32) {
             } else {
                 0.0
             },
+            TEAL,
+        );
+        metric_row(
+            ui,
+            inner,
+            "Disk I/O",
+            &disk,
+            (model.session.disk_mb_s.max(0.0) / 200.0).clamp(0.0, 1.0),
             ACCENT,
         );
         metric_row(
             ui,
             inner,
-            "Listen Port",
-            &model.session.listen_port.to_string(),
-            if model.session.engine_running {
-                1.0
-            } else {
-                0.0
-            },
+            "DHT Nodes",
+            &dht,
+            (model.session.dht_nodes as f32 / 600.0).clamp(0.0, 1.0),
             GREEN,
-        );
-        metric_row(
-            ui,
-            inner,
-            "Leak Guard",
-            guard_label,
-            guard_frac,
-            guard_color,
-        );
-        metric_row(
-            ui,
-            inner,
-            "Tokio Workers",
-            &workers.to_string(),
-            (workers as f32 / 32.0).clamp(0.0, 1.0),
-            Color32::from_rgb(120, 140, 220),
         );
     });
 }
@@ -1157,11 +2214,7 @@ fn metric_row(ui: &mut Ui, width: f32, label: &str, value: &str, frac: f32, colo
         Pos2::new(rect.left() + 1.0, rect.bottom() - 4.0),
         Vec2::new(width - 2.0, 2.0),
     );
-    p.rect_filled(
-        bar_rect,
-        CornerRadius::same(1),
-        Color32::from_rgb(22, 33, 44),
-    );
+    p.rect_filled(bar_rect, CornerRadius::same(1), PANEL2);
     let fw = (bar_rect.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 4.0 } else { 0.0 });
     if fw > 0.0 {
         p.rect_filled(
@@ -1285,15 +2338,16 @@ fn status_bar(ui: &mut Ui, model: &UiModel) {
     let rect = ui.max_rect();
     let p = ui.painter().clone();
     let cy = rect.center().y;
+    p.rect_filled(rect, CornerRadius::ZERO, TOP);
     p.line_segment(
         [
             Pos2::new(rect.left(), rect.top() + 0.5),
             Pos2::new(rect.right(), rect.top() + 0.5),
         ],
-        Stroke::new(1.0, BORDER_SOFT),
+        Stroke::new(1.0, BORDER),
     );
 
-    // Right side: VPN pill + speeds.
+    // Right side: VPN pill, optional external IP, then live speeds with totals.
     let vpn = &model.vpn;
     let (vlabel, vcolor, vbg, vborder) = if vpn.mode == VpnModeUi::Direct {
         ("No VPN", YELLOW, YELLOW_SOFT, YELLOW_BORDER)
@@ -1304,11 +2358,11 @@ fn status_bar(ui: &mut Ui, model: &UiModel) {
     } else {
         ("VPN Closed", RED, RED_SOFT, RED_BORDER)
     };
-    let vfont = f_semi(10.5);
-    let vw = measure(&p, vlabel, &vfont) + 28.0;
+    let vfont = f_semi(10.0);
+    let vw = measure(&p, vlabel, &vfont) + 26.0;
     let vpn_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 12.0 - vw, cy - 10.0),
-        Vec2::new(vw, 20.0),
+        Pos2::new(rect.right() - 10.0 - vw, cy - 9.5),
+        Vec2::new(vw, 19.0),
     );
     p.rect_filled(vpn_rect, CornerRadius::same(10), vbg);
     p.rect_stroke(
@@ -1317,26 +2371,18 @@ fn status_bar(ui: &mut Ui, model: &UiModel) {
         Stroke::new(1.0, vborder),
         StrokeKind::Inside,
     );
-    p.circle_filled(Pos2::new(vpn_rect.left() + 10.0, cy), 3.0, vcolor);
+    p.circle_filled(Pos2::new(vpn_rect.left() + 9.5, cy), 3.0, vcolor);
     p.text(
-        Pos2::new(vpn_rect.left() + 18.0, cy),
+        Pos2::new(vpn_rect.left() + 17.0, cy),
         Align2::LEFT_CENTER,
         vlabel,
         vfont,
         vcolor,
     );
 
-    let font = f_reg(11.0);
-    let font_semi = f_semi(11.0);
-    let total_dl = format_bytes(model.session.total_downloaded);
-    let total_ul = format_bytes(model.session.total_uploaded);
-    let dl_speed = format_speed(model.session.download_bps);
-    let ul_speed = format_speed(model.session.upload_bps);
-    let up_str = format!("↑ {ul_speed} · {total_ul}");
-    let down_str = format!("↓ {dl_speed} · {total_dl}");
-    let up_w = measure(&p, &up_str, &font_semi);
-    let down_w = measure(&p, &down_str, &font_semi);
-    let mut rx = vpn_rect.left() - 16.0;
+    let speed_font = f_mono(10.5);
+    let total_font = f_mono(10.0);
+    let mut rx = vpn_rect.left() - 12.0;
 
     // Optional external IP, between the VPN pill and the speed readouts so it
     // sits in the bottom-right corner and stays visible at minimum width.
@@ -1348,7 +2394,7 @@ fn status_bar(ui: &mut Ui, model: &UiModel) {
             }
             _ => ("External IP —".to_owned(), FAINT),
         };
-        let ip_font = f_semi(10.5);
+        let ip_font = f_mono(10.0);
         let ip_w = measure(&p, &ip_text, &ip_font);
         p.text(
             Pos2::new(rx, cy),
@@ -1357,90 +2403,141 @@ fn status_bar(ui: &mut Ui, model: &UiModel) {
             ip_font,
             ip_color,
         );
-        rx -= ip_w + 14.0;
+        rx -= ip_w + 12.0;
     }
 
-    p.text(
-        Pos2::new(rx, cy),
-        Align2::RIGHT_CENTER,
-        &up_str,
-        font_semi.clone(),
+    let draw_rate = |rx: &mut f32, arrow: &str, speed: u64, total: u64, color: Color32| {
+        let s = format!("{arrow} {}", format_speed(speed));
+        let t = format!("({})", format_bytes(total));
+        let sw = measure(&p, &s, &speed_font);
+        let tw = measure(&p, &t, &total_font);
+        let gap = 5.0;
+        if *rx - sw - gap - tw < rect.left() + 60.0 {
+            return;
+        }
+        p.text(
+            Pos2::new(*rx, cy),
+            Align2::RIGHT_CENTER,
+            &t,
+            total_font.clone(),
+            FAINT,
+        );
+        p.text(
+            Pos2::new(*rx - tw - gap, cy),
+            Align2::RIGHT_CENTER,
+            &s,
+            speed_font.clone(),
+            color,
+        );
+        *rx -= sw + gap + tw + 14.0;
+    };
+    draw_rate(
+        &mut rx,
+        "↑",
+        model.session.upload_bps,
+        model.session.total_uploaded,
         GREEN,
     );
-    rx -= up_w + 14.0;
-    p.text(
-        Pos2::new(rx, cy),
-        Align2::RIGHT_CENTER,
-        &down_str,
-        font_semi.clone(),
+    draw_rate(
+        &mut rx,
+        "↓",
+        model.session.download_bps,
+        model.session.total_downloaded,
         TEAL,
     );
-    rx -= down_w + 14.0;
 
-    // Left side: engine + guard + DHT, clipped before the right section.
+    // Left side: bound port, DHT, leak guard and forwarding, clipped before the right section.
     let max_left = rx - 10.0;
-    let start_x = rect.left() + 12.0;
-    let mut x = start_x;
+    let mut x = rect.left() + 10.0;
+    let mono = f_mono(10.0);
+    let mono_semi = f_semi(10.5);
     let engine_on = model.session.engine_running;
-    p.circle_filled(
-        Pos2::new(x + 4.0, cy),
-        3.2,
-        if engine_on { GREEN } else { FAINT },
-    );
-    x += 12.0;
-    let port_text = format!("Port {}", model.session.listen_port);
-    p.text(
-        Pos2::new(x, cy),
-        Align2::LEFT_CENTER,
-        &port_text,
-        font_semi.clone(),
-        TEXT_SOFT,
-    );
-    x += measure(&p, &port_text, &font_semi) + 12.0;
-
     let listen_default = if engine_on { "Listening" } else { "Stopped" };
     let listen = if model.session.listen_status.trim().is_empty() {
         listen_default
     } else {
         model.session.listen_status.trim()
     };
-    let mut push_segment = |dot_color: Color32, text: &str, color: Color32, semi: bool| {
-        let f = if semi {
-            font_semi.clone()
-        } else {
-            font.clone()
-        };
-        let w = measure(&p, text, &f);
-        if x + w + 22.0 <= max_left {
-            paint_dot(&p, Pos2::new(x + 3.0, cy), 2.2, dot_color);
-            p.text(Pos2::new(x + 11.0, cy), Align2::LEFT_CENTER, text, f, color);
-            x += 11.0 + w + 12.0;
-        }
+    let bound = match vpn.mode {
+        VpnModeUi::Direct => "Direct".to_owned(),
+        VpnModeUi::BuiltIn => "WireGuard".to_owned(),
+        VpnModeUi::NordApp => vpn
+            .adapter_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "NordVPN".to_owned()),
     };
-    push_segment(GREEN, listen, MUTED, false);
-    let (guard_text, guard_color) = if vpn.mode == VpnModeUi::Direct {
-        ("Leak guard: off", FAINT)
-    } else if vpn.leak_guard_armed && !vpn.gate_open {
-        ("Leak guard: holding engine", YELLOW)
-    } else if vpn.gate_open && vpn.leak_guard_armed {
-        ("Leak guard: armed", GREEN)
-    } else if vpn.gate_open {
-        ("Leak guard: active", GREEN)
-    } else {
-        ("Leak guard: idle", FAINT)
-    };
-    push_segment(guard_color, guard_text, MUTED, false);
-    let dht_text = format!("DHT: {} nodes", model.session.dht_nodes);
-    push_segment(
-        if model.session.dht_nodes > 0 {
-            TEAL
-        } else {
-            FAINT
-        },
-        &dht_text,
-        MUTED,
-        false,
+    let port_line = format!(
+        "Port {} • {} • Bound: {}",
+        model.session.listen_port, listen, bound
     );
+    let icon_w = 17.0;
+    let globe = Rect::from_center_size(Pos2::new(x + 7.0, cy), Vec2::splat(13.0));
+    let line_w = measure(&p, &port_line, &mono_semi);
+    if x + icon_w + line_w <= max_left {
+        paint_icon(
+            &p,
+            globe,
+            Icon::Globe,
+            if engine_on { GREEN } else { YELLOW },
+        );
+        p.text(
+            Pos2::new(x + icon_w, cy),
+            Align2::LEFT_CENTER,
+            &port_line,
+            mono_semi.clone(),
+            TEXT_SOFT,
+        );
+        x += icon_w + line_w;
+    } else if x + icon_w <= max_left {
+        paint_icon(
+            &p,
+            globe,
+            Icon::Globe,
+            if engine_on { GREEN } else { YELLOW },
+        );
+        x += icon_w;
+    }
+    let sep_gap = 13.0_f32;
+    let mut need_sep = x > rect.left() + 10.0;
+    let mut push_seg = |text: &str, color: Color32, font: &egui::FontId| {
+        let w = measure(&p, text, font);
+        let extra = if need_sep { sep_gap } else { 0.0 };
+        if x + extra + w > max_left {
+            return;
+        }
+        if need_sep {
+            let sx = x + sep_gap * 0.5;
+            p.line_segment(
+                [Pos2::new(sx, cy - 5.0), Pos2::new(sx, cy + 5.0)],
+                Stroke::new(1.0, BORDER),
+            );
+        }
+        x += extra;
+        p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, text, font.clone(), color);
+        x += w;
+        need_sep = true;
+    };
+    let dht_text = format!("DHT: {} nodes", model.session.dht_nodes);
+    push_seg(&dht_text, MUTED, &mono);
+    let (guard_label, guard_color, _) = leak_guard_display(vpn);
+    let guard_text = match guard_label {
+        "ARMED" => "Leak guard: armed",
+        "ACTIVE" => "Leak guard: active",
+        "HOLDING" => "Leak guard: holding",
+        "OFF" => "Leak guard: off",
+        _ => "Leak guard: idle",
+    };
+    push_seg(
+        guard_text,
+        if guard_color == FAINT { FAINT } else { guard_color },
+        &mono,
+    );
+    let forwarding = model.session.port_forwarding.trim();
+    if !forwarding.is_empty() {
+        let fwd_text = format!("Forwarding: {forwarding}");
+        push_seg(&fwd_text, MUTED, &mono);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,8 +2764,8 @@ mod tests {
         install_theme(&ctx);
         let mut app = test_app(UiModel::default());
         app.remove_target = Some(RemoveTarget {
-            id: 7,
-            name: "Ubuntu 26.04.1 LTS Desktop (amd64).iso".to_owned(),
+            ids: vec![7],
+            label: "Ubuntu 26.04.1 LTS Desktop (amd64).iso".to_owned(),
             delete_files: false,
         });
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 720.0));
@@ -1780,6 +2877,250 @@ mod tests {
         );
     }
 
+    fn tracker_menu_model() -> UiModel {
+        let url = "udp://tracker.example:1337/announce";
+        let mut model = UiModel::default();
+        model.torrents.push(TorrentUi {
+            id: 7,
+            name: "Ubuntu".to_owned(),
+            state: TorrentStateUi::Downloading,
+            trackers: vec![url.to_owned()],
+            tracker_details: vec![TrackerUi {
+                url: url.to_owned(),
+                status: TrackerStatusUi::Working,
+                seeds: Some(12),
+                peers: Some(4),
+                peers_returned: Some(9),
+                interval_secs: Some(1800),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        model.torrents.push(TorrentUi {
+            id: 8,
+            name: "Debian".to_owned(),
+            state: TorrentStateUi::Downloading,
+            ..Default::default()
+        });
+        model
+    }
+
+    fn click_pointer(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        actions: &mut Vec<UiAction>,
+        screen: Rect,
+        pos: Pos2,
+        button: egui::PointerButton,
+    ) {
+        let modifiers = egui::Modifiers::default();
+        let press = egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: true,
+            modifiers,
+        };
+        let release = egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers,
+        };
+        run_transfers_frame(
+            ctx,
+            model,
+            state,
+            actions,
+            screen,
+            vec![egui::Event::PointerMoved(pos), press],
+        );
+        run_transfers_frame(ctx, model, state, actions, screen, vec![release]);
+    }
+
+    /// Open a row context menu and return the popup rect. The popup area ID is
+    /// the row response ID with egui's "popup" suffix.
+    fn open_row_context_menu(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        actions: &mut Vec<UiAction>,
+        screen: Rect,
+        row_id: Id,
+    ) -> Rect {
+        let row = ctx
+            .read_response(row_id)
+            .unwrap_or_else(|| panic!("missing row response for {row_id:?}"));
+        assert!(row.rect.width() > 20.0 && row.rect.height() > 20.0);
+        click_pointer(
+            ctx,
+            model,
+            state,
+            actions,
+            screen,
+            row.rect.center(),
+            egui::PointerButton::Secondary,
+        );
+        // Let the popup finish its sizing pass before reading its rect.
+        for _ in 0..2 {
+            run_transfers_frame(ctx, model, state, actions, screen, Vec::new());
+        }
+        ctx.memory(|m| m.area_rect(row_id.with("popup")))
+            .unwrap_or_else(|| panic!("context menu popup did not open for {row_id:?}"))
+    }
+
+    /// First item in a context menu: 6 px menu margin + half of a 26 px button.
+    fn first_menu_item_pos(popup: Rect) -> Pos2 {
+        Pos2::new(popup.center().x, popup.top() + 6.0 + 13.0)
+    }
+
+    /// Second item in a context menu: first item + 26 px height + 6 px spacing.
+    fn second_menu_item_pos(popup: Rect) -> Pos2 {
+        Pos2::new(popup.center().x, popup.top() + 6.0 + 26.0 + 6.0 + 13.0)
+    }
+
+    #[test]
+    fn tracker_tab_reannounce_all_button_emits_action() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = tracker_menu_model();
+        let mut state = TransfersState::default();
+        state.selected_id = Some(7);
+        state.selected_ids.insert(7);
+        state.detail_tab = crate::transfers::DetailTab::Trackers;
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+        let btn = ctx
+            .read_response(Id::unique(("ox_tr_reannounce_all", 7usize)))
+            .expect("Reannounce All button must exist");
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            btn.rect.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::ReannounceTrackers { ids, tracker: None } if ids == &vec![7]
+            )),
+            "Reannounce All click must emit ReannounceTrackers, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn torrent_row_context_menu_reannounce_uses_selected_group() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = tracker_menu_model();
+        let mut state = TransfersState::default();
+        state.selected_ids = [7, 8].into_iter().collect();
+        state.selected_id = Some(7);
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+
+        let row_id = Id::unique(("ox_torrent_row", 7usize));
+        let popup = open_row_context_menu(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            row_id,
+        );
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            first_menu_item_pos(popup),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::ReannounceTrackers { ids, tracker: None } if ids == &vec![7, 8]
+            )),
+            "Reannounce Trackers on a selected row must cover the whole group, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn tracker_row_context_menu_emits_targeted_and_all_reannounce() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = tracker_menu_model();
+        let url = "udp://tracker.example:1337/announce";
+        let mut state = TransfersState::default();
+        state.selected_id = Some(7);
+        state.selected_ids.insert(7);
+        state.detail_tab = crate::transfers::DetailTab::Trackers;
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+
+        let row_id = Id::unique(("ox_tracker_row", 7usize, url));
+        let popup = open_row_context_menu(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            row_id,
+        );
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            first_menu_item_pos(popup),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::ReannounceTrackers { ids, tracker: Some(t) }
+                    if ids == &vec![7] && t == url
+            )),
+            "Reannounce This Tracker must target one tracker URL, got {actions:?}"
+        );
+
+        actions.clear();
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+        let popup = open_row_context_menu(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            row_id,
+        );
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            second_menu_item_pos(popup),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::ReannounceTrackers { ids, tracker: None } if ids == &vec![7]
+            )),
+            "Reannounce All Trackers must emit an all-tracker action, got {actions:?}"
+        );
+    }
+
     #[test]
     fn remove_selected_handles_pending_and_torrent_rows() {
         let mut model = UiModel::default();
@@ -1808,8 +3149,504 @@ mod tests {
 
         state.selected_id = Some(7);
         crate::transfers::remove_selected(&model, &mut state, &mut actions);
-        assert_eq!(state.remove_request.as_ref().map(|(id, _)| *id), Some(7));
+        assert_eq!(
+            state.remove_request,
+            Some((vec![7], "Ubuntu".to_owned()))
+        );
         assert_eq!(actions.len(), 1);
+    }
+
+    #[test]
+    fn multi_selection_click_and_context_helpers() {
+        use crate::transfers::{
+            apply_row_click, apply_row_context_click, is_torrent_selected,
+        };
+        let rows = [11usize, 12, 13, 14];
+        let plain = egui::Modifiers::default();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let mut state = TransfersState::default();
+
+        apply_row_click(&mut state, &rows, 12, plain);
+        assert_eq!(state.selected_ids.iter().copied().collect::<Vec<_>>(), [12]);
+        assert_eq!(state.selected_id, Some(12));
+        assert_eq!(state.selection_anchor_id, Some(12));
+
+        // Ctrl-click adds a row and moves the focus to it.
+        apply_row_click(&mut state, &rows, 14, ctrl);
+        assert_eq!(
+            state.selected_ids.iter().copied().collect::<Vec<_>>(),
+            [12, 14]
+        );
+        assert_eq!(state.selected_id, Some(14));
+        apply_row_click(&mut state, &rows, 14, ctrl);
+        assert_eq!(state.selected_ids.iter().copied().collect::<Vec<_>>(), [12]);
+        assert_eq!(state.selected_id, Some(12));
+        // Ctrl-click on the only selected row keeps it selected.
+        apply_row_click(&mut state, &rows, 12, ctrl);
+        assert_eq!(state.selected_ids.iter().copied().collect::<Vec<_>>(), [12]);
+
+        // Shift-click selects the inclusive range from the anchor.
+        apply_row_click(&mut state, &rows, 11, plain);
+        apply_row_click(&mut state, &rows, 13, shift);
+        assert_eq!(
+            state.selected_ids.iter().copied().collect::<Vec<_>>(),
+            [11, 12, 13]
+        );
+        assert_eq!(state.selected_id, Some(13));
+        assert_eq!(state.selection_anchor_id, Some(11));
+        apply_row_click(&mut state, &rows, 14, shift);
+        assert_eq!(
+            state.selected_ids.iter().copied().collect::<Vec<_>>(),
+            [11, 12, 13, 14]
+        );
+        assert_eq!(state.selected_id, Some(14));
+        assert_eq!(state.selection_anchor_id, Some(11));
+
+        // Right-click on a selected row keeps the group; an unselected row
+        // collapses the selection to itself.
+        state.selected_ids = [11, 13].into_iter().collect();
+        state.selected_id = Some(11);
+        apply_row_context_click(&mut state, 13);
+        assert!(is_torrent_selected(&state, 11));
+        assert!(is_torrent_selected(&state, 13));
+        apply_row_context_click(&mut state, 12);
+        assert!(!is_torrent_selected(&state, 11));
+        assert!(is_torrent_selected(&state, 12));
+        assert_eq!(state.selected_id, Some(12));
+        assert_eq!(state.selected_ids.iter().copied().collect::<Vec<_>>(), [12]);
+    }
+
+    #[test]
+    fn multi_selection_remove_request_lists_selected_torrents() {
+        let mut model = UiModel::default();
+        for (id, name) in [(1usize, "Alpha"), (2, "Beta"), (3, "Gamma")] {
+            model.torrents.push(TorrentUi {
+                id,
+                name: name.to_owned(),
+                ..Default::default()
+            });
+        }
+        let mut state = TransfersState::default();
+        state.selected_ids = [1, 3].into_iter().collect();
+        state.selected_id = Some(1);
+        let mut actions = Vec::new();
+        crate::transfers::remove_selected(&model, &mut state, &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(
+            state.remove_request,
+            Some((vec![1, 3], "Alpha and 1 more".to_owned()))
+        );
+    }
+
+    #[test]
+    fn completed_torrents_offer_resume() {
+        assert!(TorrentStateUi::Completed.can_resume());
+        assert!(TorrentStateUi::Paused.can_resume());
+        assert!(TorrentStateUi::Error.can_resume());
+        assert!(!TorrentStateUi::Seeding.can_resume());
+        assert!(!TorrentStateUi::Downloading.can_resume());
+        assert!(!TorrentStateUi::Queued.can_resume());
+        assert!(!TorrentStateUi::Metadata.can_resume());
+        assert!(!TorrentStateUi::Initializing.can_resume());
+    }
+
+    #[test]
+    fn window_controls_sit_at_right_without_overlapping_nav_space() {
+        for width in [1180.0_f32, 1600.0] {
+            let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, TOP_H));
+            let layout = WindowControlLayout::new(bar);
+            assert_eq!(layout.close.right(), width);
+            assert_eq!(layout.close.left(), layout.maximize.right());
+            assert_eq!(layout.maximize.left(), layout.minimize.right());
+            assert_eq!(layout.close.width(), WINDOW_CONTROL_WIDTH);
+            assert_eq!(layout.minimize.width(), WINDOW_CONTROL_WIDTH);
+            assert_eq!(layout.left(), width - WINDOW_CONTROL_WIDTH * 3.0);
+            assert!(layout.left() > width * 0.8);
+            for (_, rect) in layout.items() {
+                assert_eq!(rect.top(), bar.top());
+                assert_eq!(rect.bottom(), bar.bottom());
+                assert!(bar.contains_rect(rect));
+            }
+        }
+    }
+
+    #[test]
+    fn window_controls_emit_expected_viewport_commands() {
+        assert_eq!(
+            window_control_command(WindowControl::Minimize, false),
+            egui::ViewportCommand::Minimized(true)
+        );
+        assert_eq!(
+            window_control_command(WindowControl::Maximize, false),
+            egui::ViewportCommand::Maximized(true)
+        );
+        assert_eq!(
+            window_control_command(WindowControl::Maximize, true),
+            egui::ViewportCommand::Maximized(false)
+        );
+        assert_eq!(
+            window_control_command(WindowControl::Close, false),
+            egui::ViewportCommand::Close
+        );
+        assert_eq!(WindowControl::Maximize.tooltip(false), "Maximize");
+        assert_eq!(WindowControl::Maximize.tooltip(true), "Restore");
+    }
+
+    #[test]
+    fn window_control_clicks_emit_viewport_commands() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 720.0));
+        let mut app = test_app(UiModel::default());
+        let run = |ctx: &egui::Context,
+                   app: &mut OxidBitApp,
+                   events: Vec<egui::Event>|
+         -> Vec<egui::ViewportCommand> {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_pass(raw, |ctx| {
+                let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen.width(), TOP_H));
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    Id::unique("ox_top_bar_controls_test"),
+                    UiBuilder::new()
+                        .max_rect(bar)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                app.top_bar(&mut ui);
+            });
+            let commands = output
+                .viewport_output
+                .values()
+                .flat_map(|v| v.commands.iter().cloned())
+                .collect();
+            output.drop_without_applying_deltas();
+            commands
+        };
+        let click = |ctx: &egui::Context,
+                     app: &mut OxidBitApp,
+                     pos: Pos2|
+         -> Vec<egui::ViewportCommand> {
+            let _ = run(ctx, app, Vec::new());
+            let press = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            };
+            let _ = run(ctx, app, vec![egui::Event::PointerMoved(pos), press]);
+            let release = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            };
+            run(ctx, app, vec![release])
+        };
+
+        let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen.width(), TOP_H));
+        let layout = WindowControlLayout::new(bar);
+        let commands = click(&ctx, &mut app, layout.minimize.center());
+        assert!(
+            commands.contains(&egui::ViewportCommand::Minimized(true)),
+            "minimize click commands: {commands:?}"
+        );
+        let commands = click(&ctx, &mut app, layout.maximize.center());
+        assert!(
+            commands.contains(&egui::ViewportCommand::Maximized(true)),
+            "maximize click commands: {commands:?}"
+        );
+        let commands = click(&ctx, &mut app, layout.close.center());
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "close click commands: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn top_bar_background_drag_starts_window_drag() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 720.0));
+        let mut app = test_app(UiModel::default());
+        let run = |ctx: &egui::Context,
+                   app: &mut OxidBitApp,
+                   events: Vec<egui::Event>|
+         -> Vec<egui::ViewportCommand> {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_pass(raw, |ctx| {
+                let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen.width(), TOP_H));
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    Id::unique("ox_top_bar_drag_test"),
+                    UiBuilder::new()
+                        .max_rect(bar)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                app.top_bar(&mut ui);
+            });
+            let commands = output
+                .viewport_output
+                .values()
+                .flat_map(|v| v.commands.iter().cloned())
+                .collect();
+            output.drop_without_applying_deltas();
+            commands
+        };
+        let start = Pos2::new(80.0, TOP_H * 0.5);
+        let _ = run(&ctx, &mut app, Vec::new());
+        let press = egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run(&ctx, &mut app, vec![egui::Event::PointerMoved(start), press]);
+        let moved = start + Vec2::new(24.0, 0.0);
+        let commands = run(&ctx, &mut app, vec![egui::Event::PointerMoved(moved)]);
+        assert!(
+            commands.contains(&egui::ViewportCommand::StartDrag),
+            "drag commands: {commands:?}"
+        );
+        let release = egui::Event::PointerButton {
+            pos: moved,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run(&ctx, &mut app, vec![release]);
+    }
+
+    #[test]
+    fn update_exit_request_closes_window() {
+        let mut model = UiModel::default();
+        assert!(!test_app(model.clone()).is_close_requested());
+        model.update.exit_requested = true;
+        assert!(test_app(model).is_close_requested());
+    }
+
+    #[test]
+    fn top_bar_drag_regions_skip_update_badge() {
+        let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, TOP_H));
+        let badge = Rect::from_min_max(Pos2::new(205.0, 10.0), Pos2::new(292.0, 34.0));
+        let regions = top_bar_drag_rects(bar, 318.0, 736.0, 1042.0, Some(badge));
+        assert!(!regions.is_empty());
+        for region in &regions {
+            assert!(bar.contains_rect(*region));
+            assert!(
+                !region.intersects(badge),
+                "drag region overlaps update badge: {region:?}"
+            );
+        }
+        assert!(
+            regions
+                .iter()
+                .any(|r| r.contains(Pos2::new(80.0, TOP_H * 0.5)))
+        );
+        assert!(
+            regions
+                .iter()
+                .any(|r| r.contains(Pos2::new(900.0, TOP_H * 0.5)))
+        );
+
+        let plain = top_bar_drag_rects(bar, 318.0, 736.0, 1042.0, None);
+        assert!(
+            plain[0].contains(Pos2::new(80.0, TOP_H * 0.5)),
+            "brand area should still drag without a badge"
+        );
+        assert!(plain[0].right() >= 314.0);
+    }
+
+    #[test]
+    fn top_bar_update_badge_click_opens_settings() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 720.0));
+        let mut model = UiModel::default();
+        model.version = "0.1.0".to_owned();
+        model.update.status = UpdateStatusUi::Available;
+        model.update.latest_version = Some("0.2.0".to_owned());
+        let badge_text = top_bar_badge_text(&model.update).expect("badge text");
+        let mut app = test_app(model);
+
+        let painter = egui::Painter::new(
+            ctx.clone(),
+            egui::LayerId::background(),
+            screen,
+        );
+        let mut x = 10.0 + 20.0 + 7.0;
+        x += measure(&painter, "OxidBit", &f_bold(14.5)) + 6.0;
+        x += measure(&painter, "v0.1.0", &f_mono(9.5)) + 16.0 + 8.0;
+        let badge_width = measure(&painter, &badge_text, &f_semi(10.0)) + 16.0;
+        let badge_center = Pos2::new(x + badge_width * 0.5, TOP_H * 0.5);
+
+        let run = |ctx: &egui::Context,
+                   app: &mut OxidBitApp,
+                   events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_pass(raw, |ctx| {
+                let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen.width(), TOP_H));
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    Id::unique("ox_top_bar_badge_test"),
+                    UiBuilder::new()
+                        .max_rect(bar)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                app.top_bar(&mut ui);
+            });
+            output.drop_without_applying_deltas();
+        };
+        let _ = run(&ctx, &mut app, Vec::new());
+        let press = egui::Event::PointerButton {
+            pos: badge_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(badge_center), press],
+        );
+        let release = egui::Event::PointerButton {
+            pos: badge_center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run(&ctx, &mut app, vec![release]);
+        assert_eq!(app.view, View::Settings);
+    }
+
+    #[test]
+    fn window_resize_regions_cover_edges_and_corners_without_overlap() {
+        use egui::viewport::ResizeDirection as Dir;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 720.0));
+        let bar = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TOP_H));
+        let controls = WindowControlLayout::new(bar);
+        let regions = window_resize_regions(screen, controls);
+        assert_eq!(regions.len(), 7);
+        for dir in [
+            Dir::North,
+            Dir::South,
+            Dir::East,
+            Dir::West,
+            Dir::NorthWest,
+            Dir::SouthEast,
+            Dir::SouthWest,
+        ] {
+            assert!(
+                regions.iter().any(|(_, d, _)| *d == dir),
+                "missing resize direction {dir:?}"
+            );
+        }
+        assert!(
+            !regions.iter().any(|(_, d, _)| *d == Dir::NorthEast),
+            "caption buttons own the north-east corner"
+        );
+        for (i, (a, _, _)) in regions.iter().enumerate() {
+            assert!(screen.contains_rect(*a));
+            assert!(a.width() > 0.0 && a.height() > 0.0);
+            for (b, _, _) in regions.iter().skip(i + 1) {
+                let overlap = a.intersect(*b);
+                assert!(
+                    overlap.width() <= 0.0 || overlap.height() <= 0.0,
+                    "resize regions overlap: {a:?} and {b:?}"
+                );
+            }
+        }
+        assert_eq!(
+            regions[0].0,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(10.0, 10.0))
+        );
+        // No resize region may overlap a caption button, including the top
+        // strip and the top-right close corner.
+        for control_rect in [controls.minimize, controls.maximize, controls.close] {
+            let interior = control_rect.shrink(0.5);
+            let points = [
+                interior.left_top(),
+                interior.right_top(),
+                Pos2::new(interior.center().x, interior.top()),
+                interior.left_bottom(),
+                interior.right_bottom(),
+                interior.center(),
+            ];
+            for (rect, _, _) in &regions {
+                let overlap = rect.intersect(control_rect);
+                assert!(
+                    overlap.width() <= 0.0 || overlap.height() <= 0.0,
+                    "resize region {rect:?} overlaps caption button {control_rect:?}"
+                );
+                for point in points {
+                    assert!(
+                        !rect.contains(point),
+                        "resize region {rect:?} captures caption button point {point:?}"
+                    );
+                }
+            }
+        }
+        // Resizing still works on the left part of the top edge and below the
+        // caption buttons on the right edge.
+        assert!(regions.iter().any(|(rect, dir, _)| {
+            *dir == Dir::North && rect.contains(Pos2::new(120.0, 2.0))
+        }));
+        assert!(regions.iter().any(|(rect, dir, _)| {
+            *dir == Dir::East && rect.contains(Pos2::new(1178.0, 400.0))
+        }));
+    }
+
+    #[test]
+    fn sync_selection_prunes_removed_rows_and_keeps_group() {
+        let mut model = UiModel::default();
+        for id in [1usize, 2, 3] {
+            model.torrents.push(TorrentUi {
+                id,
+                name: format!("Torrent {id}"),
+                ..Default::default()
+            });
+        }
+        let mut app = test_app(model);
+        app.transfers.selected_ids = [1, 2].into_iter().collect();
+        app.transfers.selected_id = Some(2);
+        app.transfers.selection_anchor_id = Some(1);
+        app.sync_selection();
+        assert_eq!(app.transfers.selected_ids.iter().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(app.transfers.selected_id, Some(2));
+        assert_eq!(app.transfers.selection_anchor_id, Some(1));
+
+        app.model.torrents.retain(|t| t.id != 2);
+        app.sync_selection();
+        assert_eq!(app.transfers.selected_ids.iter().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(app.transfers.selected_id, Some(1));
+        assert_eq!(app.transfers.selection_anchor_id, Some(1));
+        assert!(app
+            .actions
+            .iter()
+            .any(|a| matches!(a, UiAction::SelectTorrent(1))));
+
+        app.model.torrents.retain(|t| t.id != 1);
+        app.sync_selection();
+        assert_eq!(app.transfers.selected_id, Some(3));
+        assert_eq!(app.transfers.selected_ids.iter().copied().collect::<Vec<_>>(), [3]);
     }
 
     #[test]
@@ -1826,10 +3663,365 @@ mod tests {
         app.sync_selection();
         assert_eq!(app.transfers.selected_pending_id, Some(9));
         assert_eq!(app.transfers.selected_id, None);
+        assert!(app.transfers.selected_ids.is_empty());
 
         app.model.pending.clear();
         app.sync_selection();
         assert_eq!(app.transfers.selected_pending_id, None);
         assert_eq!(app.transfers.selected_id, Some(7));
+        assert_eq!(app.transfers.selected_ids.iter().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn statistics_view_aliases_and_nav_entry_exist() {
+        let mut app = test_app(UiModel::default());
+        for name in ["statistics", "stats", "stats_overview", "STATISTICS"] {
+            app.set_view_by_name(name);
+            assert_eq!(app.view, View::Statistics);
+        }
+        assert_eq!(View::Statistics.label(), "Statistics");
+        assert!(TOP_NAV_ITEMS.contains(&View::Statistics));
+    }
+
+    fn toolbar_test_model() -> UiModel {
+        let mut model = UiModel::default();
+        model.vpn.gate_open = true;
+        model.torrents = vec![
+            TorrentUi {
+                id: 1,
+                name: "Active".to_owned(),
+                state: TorrentStateUi::Downloading,
+                ..Default::default()
+            },
+            TorrentUi {
+                id: 2,
+                name: "Paused".to_owned(),
+                state: TorrentStateUi::Paused,
+                progress: 0.4,
+                ..Default::default()
+            },
+            TorrentUi {
+                id: 3,
+                name: "Seed".to_owned(),
+                state: TorrentStateUi::Seeding,
+                progress: 1.0,
+                ..Default::default()
+            },
+        ];
+        model
+    }
+
+    fn run_toolbar_frame(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        actions: &mut Vec<UiAction>,
+        events: Vec<egui::Event>,
+    ) {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, TOOLBAR_H));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_pass(raw, |ctx| {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::unique("ox_toolbar_click_test"),
+                UiBuilder::new()
+                    .max_rect(screen)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            crate::transfers::toolbar(&mut ui, model, state, actions);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    fn click_toolbar_at(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        actions: &mut Vec<UiAction>,
+        pos: Pos2,
+    ) {
+        let _ = run_toolbar_frame(ctx, model, state, actions, Vec::new());
+        let modifiers = egui::Modifiers::default();
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        };
+        let _ = run_toolbar_frame(
+            ctx,
+            model,
+            state,
+            actions,
+            vec![egui::Event::PointerMoved(pos), press],
+        );
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        };
+        let _ = run_toolbar_frame(ctx, model, state, actions, vec![release]);
+    }
+
+    #[test]
+    fn transfers_toolbar_pointer_clicks_trigger_actions() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = toolbar_test_model();
+
+        let mut state = TransfersState::default();
+        let mut actions = Vec::new();
+        click_toolbar_at(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            Pos2::new(24.0, TOOLBAR_H * 0.5),
+        );
+        assert!(state.open_add_modal, "Add button must open the Add modal");
+
+        let mut resume_hit = false;
+        for x in (160..=270).step_by(3) {
+            let mut state = TransfersState::default();
+            state.selected_id = Some(2);
+            state.selected_ids.insert(2);
+            let mut actions = Vec::new();
+            click_toolbar_at(
+                &ctx,
+                &model,
+                &mut state,
+                &mut actions,
+                Pos2::new(x as f32, TOOLBAR_H * 0.5),
+            );
+            if actions
+                .iter()
+                .any(|a| matches!(a, UiAction::ResumeMany(ids) if ids == &vec![2]))
+            {
+                resume_hit = true;
+                break;
+            }
+        }
+        assert!(resume_hit, "Resume button must emit ResumeMany for the selection");
+
+        let mut pause_hit = false;
+        for x in (250..=350).step_by(3) {
+            let mut state = TransfersState::default();
+            state.selected_id = Some(1);
+            state.selected_ids.insert(1);
+            let mut actions = Vec::new();
+            click_toolbar_at(
+                &ctx,
+                &model,
+                &mut state,
+                &mut actions,
+                Pos2::new(x as f32, TOOLBAR_H * 0.5),
+            );
+            if actions
+                .iter()
+                .any(|a| matches!(a, UiAction::PauseMany(ids) if ids == &vec![1]))
+            {
+                pause_hit = true;
+                break;
+            }
+        }
+        assert!(pause_hit, "Pause button must emit PauseMany for the selection");
+
+        let mut remove_hit = false;
+        for x in (330..=435).step_by(3) {
+            let mut state = TransfersState::default();
+            state.selected_id = Some(1);
+            state.selected_ids.insert(1);
+            let mut actions = Vec::new();
+            click_toolbar_at(
+                &ctx,
+                &model,
+                &mut state,
+                &mut actions,
+                Pos2::new(x as f32, TOOLBAR_H * 0.5),
+            );
+            if state.remove_request.is_some() {
+                remove_hit = true;
+                break;
+            }
+        }
+        assert!(remove_hit, "Remove button must open the remove confirmation");
+
+        let mut settings_hit = false;
+        for x in (400..=540).step_by(3) {
+            let mut state = TransfersState::default();
+            let mut actions = Vec::new();
+            click_toolbar_at(
+                &ctx,
+                &model,
+                &mut state,
+                &mut actions,
+                Pos2::new(x as f32, TOOLBAR_H * 0.5),
+            );
+            if state.goto_settings {
+                settings_hit = true;
+                break;
+            }
+        }
+        assert!(settings_hit, "Settings button must request the Settings view");
+    }
+
+    fn sidebar_test_rect() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(SIDEBAR_W, 720.0))
+    }
+
+    fn run_sidebar_frame(ctx: &egui::Context, app: &mut OxidBitApp, events: Vec<egui::Event>) {
+        let screen = sidebar_test_rect();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_pass(raw, |ctx| {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::unique("ox_sidebar_click_test"),
+                UiBuilder::new()
+                    .max_rect(screen)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            app.sidebar(&mut ui);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    fn click_sidebar_at(ctx: &egui::Context, app: &mut OxidBitApp, pos: Pos2) {
+        let _ = run_sidebar_frame(ctx, app, Vec::new());
+        let modifiers = egui::Modifiers::default();
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        };
+        let _ = run_sidebar_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerMoved(pos), press],
+        );
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        };
+        let _ = run_sidebar_frame(ctx, app, vec![release]);
+    }
+
+    #[test]
+    fn sidebar_pointer_clicks_trigger_navigation_and_filters() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+
+        let mut app = test_app(tracker_menu_model());
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 50.0));
+        assert!(
+            app.transfers.open_add_modal,
+            "sidebar drop/Add button must open the Add modal"
+        );
+
+        let mut app = test_app(tracker_menu_model());
+        app.transfers.status_filter = StatusFilter::Paused;
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 179.5));
+        assert_eq!(
+            app.transfers.status_filter,
+            StatusFilter::All,
+            "smart view row must change the status filter"
+        );
+
+        let mut app = test_app(tracker_menu_model());
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 391.0));
+        assert_eq!(
+            app.transfers.category_filter,
+            CategoryFilter::Category(CategoryUi::Software),
+            "category row must change the category filter"
+        );
+
+        let mut app = test_app(tracker_menu_model());
+        app.select_torrent(7);
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 502.5));
+        assert_eq!(app.view, View::Transfers);
+        assert_eq!(
+            app.transfers.detail_tab,
+            DetailTab::Trackers,
+            "tracker health row must open the Trackers detail tab"
+        );
+
+        let mut app = test_app(tracker_menu_model());
+        click_sidebar_at(&ctx, &mut app, Pos2::new(216.0, 582.0));
+        assert_eq!(
+            app.view,
+            View::Settings,
+            "sidebar gear button must open Settings"
+        );
+
+        let mut app = test_app(tracker_menu_model());
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 689.0));
+        assert_eq!(
+            app.view,
+            View::Vpn,
+            "sidebar VPN strip must open the VPN Gate view"
+        );
+    }
+
+    #[test]
+    fn smart_view_completed_and_paused_counts_do_not_overlap() {
+        let mut model = UiModel::default();
+        model.torrents.push(TorrentUi {
+            state: TorrentStateUi::Paused,
+            progress: 1.0,
+            ..Default::default()
+        });
+        model.torrents.push(TorrentUi {
+            state: TorrentStateUi::Paused,
+            progress: 0.5,
+            ..Default::default()
+        });
+        assert_eq!(status_count(&model.torrents, StatusFilter::Completed), 1);
+        assert_eq!(status_count(&model.torrents, StatusFilter::Paused), 1);
+    }
+
+    #[test]
+    fn top_bar_nav_fits_with_statistics_at_minimum_width() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, TOP_H));
+        let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), bar);
+        let nav_font = f_semi(11.5);
+        let nav_total: f32 = TOP_NAV_ITEMS
+            .iter()
+            .map(|v| measure(&painter, v.label(), &nav_font) + 18.0)
+            .sum::<f32>()
+            + 2.0 * (TOP_NAV_ITEMS.len() - 1) as f32;
+        let brand_end = 10.0
+            + 20.0
+            + 7.0
+            + measure(&painter, "OxidBit", &f_bold(14.5))
+            + 6.0
+            + measure(&painter, "v0.1.0", &f_mono(9.5))
+            + 16.0
+            + 8.0;
+        let badge_reserve = measure(&painter, "Update v0.2.0", &f_semi(10.0)) + 16.0 + 8.0;
+        let left_end = brand_end + badge_reserve;
+        let controls = WindowControlLayout::new(bar);
+        let nav_left = bar.center().x - nav_total * 0.5;
+        assert!(
+            nav_left >= left_end + 14.0,
+            "centered navigation must clear the brand at 1180 px: nav_left={nav_left}, left_end={left_end}"
+        );
+        assert!(
+            nav_left + nav_total <= controls.left() - 12.0 - 120.0,
+            "six navigation tabs plus telemetry must fit at 1180 px: left={nav_left}, nav={nav_total}, controls_left={}",
+            controls.left()
+        );
     }
 }

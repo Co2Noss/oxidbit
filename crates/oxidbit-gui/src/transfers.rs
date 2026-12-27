@@ -4,8 +4,9 @@ use crate::theme::*;
 use crate::*;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Pos2, Rect,
-    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusFilter {
@@ -15,39 +16,32 @@ pub enum StatusFilter {
     Completed,
     Paused,
     Active,
+    Error,
 }
 
 impl StatusFilter {
-    pub const ALL: [StatusFilter; 6] = [
+    pub const ALL: [StatusFilter; 7] = [
         StatusFilter::All,
+        StatusFilter::Active,
         StatusFilter::Downloading,
         StatusFilter::Seeding,
+        StatusFilter::Error,
         StatusFilter::Completed,
         StatusFilter::Paused,
-        StatusFilter::Active,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::All => "All Torrents",
             Self::Downloading => "Downloading",
             Self::Seeding => "Seeding",
             Self::Completed => "Completed",
             Self::Paused => "Paused",
             Self::Active => "Active",
+            Self::Error => "Stalled / Error",
         }
     }
 
-    pub fn color(self) -> Color32 {
-        match self {
-            Self::All => Color32::from_rgb(150, 170, 190),
-            Self::Downloading => TEAL,
-            Self::Seeding => GREEN,
-            Self::Completed => BLUE,
-            Self::Paused => YELLOW,
-            Self::Active => ACCENT,
-        }
-    }
 }
 
 pub fn matches_status(t: &TorrentUi, filter: StatusFilter) -> bool {
@@ -65,7 +59,9 @@ pub fn matches_status(t: &TorrentUi, filter: StatusFilter) -> bool {
             t.state == TorrentStateUi::Completed
                 || (t.state == TorrentStateUi::Paused && t.progress >= 0.999)
         }
-        StatusFilter::Paused => t.state == TorrentStateUi::Paused,
+        // Finished paused torrents belong to Completed only, so the two
+        // smart-view counts never overlap.
+        StatusFilter::Paused => t.state == TorrentStateUi::Paused && t.progress < 0.999,
         StatusFilter::Active => matches!(
             t.state,
             TorrentStateUi::Queued
@@ -74,6 +70,7 @@ pub fn matches_status(t: &TorrentUi, filter: StatusFilter) -> bool {
                 | TorrentStateUi::Downloading
                 | TorrentStateUi::Seeding
         ),
+        StatusFilter::Error => t.state == TorrentStateUi::Error,
     }
 }
 
@@ -95,10 +92,6 @@ pub fn matches_category(t: &TorrentUi, filter: CategoryFilter) -> bool {
         CategoryFilter::All => true,
         CategoryFilter::Category(c) => t.category == c,
     }
-}
-
-pub fn category_count(torrents: &[TorrentUi], category: CategoryUi) -> usize {
-    torrents.iter().filter(|t| t.category == category).count()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,39 +140,243 @@ enum SortKey {
     Ratio,
 }
 
+struct FlagTexture {
+    id: egui::TextureId,
+    aspect: f32,
+    _handle: egui::TextureHandle,
+}
+
+/// Lazily decoded flag textures embedded in the executable.
+#[derive(Default)]
+pub(crate) struct FlagCache {
+    textures: HashMap<String, Option<FlagTexture>>,
+}
+
+impl std::fmt::Debug for FlagCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlagCache")
+            .field("loaded", &self.textures.len())
+            .finish()
+    }
+}
+
+impl Clone for FlagCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl FlagCache {
+    /// Texture id and width/height ratio for a two-letter country code.
+    fn texture(&mut self, ctx: &egui::Context, code: &str) -> Option<(egui::TextureId, f32)> {
+        let key = code.trim().to_ascii_lowercase();
+        if let Some(entry) = self.textures.get(&key) {
+            return entry.as_ref().map(|t| (t.id, t.aspect));
+        }
+        let entry = crate::flags::png(&key).and_then(|bytes| {
+            let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let (w, h) = (img.width(), img.height());
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                img.as_raw(),
+            );
+            let handle = ctx.load_texture(
+                format!("oxidbit_flag_{key}"),
+                color,
+                egui::TextureOptions::LINEAR,
+            );
+            let id = handle.id();
+            Some(FlagTexture {
+                id,
+                aspect: w as f32 / h as f32,
+                _handle: handle,
+            })
+        });
+        let result = entry.as_ref().map(|t| (t.id, t.aspect));
+        self.textures.insert(key, entry);
+        result
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TransfersState {
+    /// Focused torrent: the one shown in the detail pane.
     pub(crate) selected_id: Option<usize>,
+    /// All selected torrent rows (Ctrl/Shift multi-selection).
+    pub(crate) selected_ids: BTreeSet<usize>,
+    /// Anchor row for Shift-click range selection.
+    pub(crate) selection_anchor_id: Option<usize>,
     pub(crate) selected_pending_id: Option<u64>,
     pub(crate) last_requested_id: Option<usize>,
     pub(crate) status_filter: StatusFilter,
     pub(crate) category_filter: CategoryFilter,
     pub(crate) search: String,
+    /// Sidebar command-rail search: filters sidebar rows only.
+    pub(crate) sidebar_search: String,
     sort_key: SortKey,
     sort_asc: bool,
     pub(crate) detail_tab: DetailTab,
     pub(crate) open_add_modal: bool,
-    pub(crate) remove_request: Option<(usize, String)>,
+    /// Pending Remove dialog: torrent ids and a short label.
+    pub(crate) remove_request: Option<(Vec<usize>, String)>,
     pub(crate) goto_settings: bool,
+    pub(crate) flags: FlagCache,
 }
 
 impl Default for TransfersState {
     fn default() -> Self {
         Self {
             selected_id: None,
+            selected_ids: BTreeSet::new(),
+            selection_anchor_id: None,
             selected_pending_id: None,
             last_requested_id: None,
             status_filter: StatusFilter::All,
             category_filter: CategoryFilter::All,
             search: String::new(),
+            sidebar_search: String::new(),
             sort_key: SortKey::Name,
             sort_asc: true,
             detail_tab: DetailTab::General,
             open_add_modal: false,
             remove_request: None,
             goto_settings: false,
+            flags: FlagCache::default(),
         }
     }
+}
+
+pub(crate) fn is_torrent_selected(state: &TransfersState, id: usize) -> bool {
+    state.selected_ids.contains(&id) || state.selected_id == Some(id)
+}
+
+/// Selected torrent ids in table model order.
+pub(crate) fn selected_torrent_ids(model: &UiModel, state: &TransfersState) -> Vec<usize> {
+    model
+        .torrents
+        .iter()
+        .filter(|t| is_torrent_selected(state, t.id))
+        .map(|t| t.id)
+        .collect()
+}
+
+fn selected_torrents<'a>(model: &'a UiModel, state: &TransfersState) -> Vec<&'a TorrentUi> {
+    model
+        .torrents
+        .iter()
+        .filter(|t| is_torrent_selected(state, t.id))
+        .collect()
+}
+
+pub(crate) fn clear_torrent_selection(state: &mut TransfersState) {
+    state.selected_id = None;
+    state.selected_ids.clear();
+    state.selection_anchor_id = None;
+}
+
+pub(crate) fn select_single_torrent(state: &mut TransfersState, id: usize) {
+    state.selected_pending_id = None;
+    state.selected_id = Some(id);
+    state.selected_ids.clear();
+    state.selected_ids.insert(id);
+    state.selection_anchor_id = Some(id);
+}
+
+fn toggle_torrent_selection(state: &mut TransfersState, id: usize) {
+    state.selected_pending_id = None;
+    if state.selected_id == Some(id) {
+        state.selected_ids.insert(id);
+    }
+    if state.selected_ids.contains(&id) {
+        if state.selected_ids.len() == 1 {
+            state.selected_id = Some(id);
+            state.selection_anchor_id.get_or_insert(id);
+            return;
+        }
+        state.selected_ids.remove(&id);
+        if state.selected_id == Some(id) {
+            state.selected_id = state.selected_ids.iter().next().copied();
+        }
+        if state.selection_anchor_id == Some(id) {
+            state.selection_anchor_id = state.selected_id;
+        }
+    } else {
+        state.selected_ids.insert(id);
+        state.selected_id = Some(id);
+        state.selection_anchor_id = Some(id);
+    }
+}
+
+fn extend_selection_to(state: &mut TransfersState, row_ids: &[usize], id: usize) {
+    state.selected_pending_id = None;
+    let Some(click_idx) = row_ids.iter().position(|row| *row == id) else {
+        select_single_torrent(state, id);
+        return;
+    };
+    let anchor = state
+        .selection_anchor_id
+        .filter(|anchor| row_ids.contains(anchor))
+        .or_else(|| state.selected_id.filter(|focus| row_ids.contains(focus)))
+        .unwrap_or(id);
+    let Some(anchor_idx) = row_ids.iter().position(|row| *row == anchor) else {
+        select_single_torrent(state, id);
+        return;
+    };
+    let (start, end) = if anchor_idx <= click_idx {
+        (anchor_idx, click_idx)
+    } else {
+        (click_idx, anchor_idx)
+    };
+    state.selected_ids = row_ids[start..=end].iter().copied().collect();
+    state.selected_id = Some(id);
+    state.selection_anchor_id = Some(anchor);
+}
+
+/// Apply a primary click on a torrent row using the visible row order.
+pub(crate) fn apply_row_click(
+    state: &mut TransfersState,
+    row_ids: &[usize],
+    id: usize,
+    modifiers: egui::Modifiers,
+) {
+    if modifiers.shift {
+        extend_selection_to(state, row_ids, id);
+    } else if modifiers.ctrl || modifiers.command {
+        toggle_torrent_selection(state, id);
+    } else {
+        select_single_torrent(state, id);
+    }
+}
+
+/// A right-click keeps a multi-selection when it hits a selected row; on an
+/// unselected row it selects just that row.
+pub(crate) fn apply_row_context_click(state: &mut TransfersState, id: usize) {
+    state.selected_pending_id = None;
+    if !is_torrent_selected(state, id) {
+        select_single_torrent(state, id);
+    }
+}
+
+fn remove_request_for(model: &UiModel, ids: &[usize]) -> (Vec<usize>, String) {
+    let names: Vec<&str> = ids
+        .iter()
+        .filter_map(|id| {
+            model
+                .torrents
+                .iter()
+                .find(|t| t.id == *id)
+                .map(|t| t.name.as_str())
+        })
+        .collect();
+    let label = match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    };
+    (ids.to_vec(), label)
 }
 
 pub(crate) fn transfers_view(
@@ -192,23 +389,15 @@ pub(crate) fn transfers_view(
     if area.width() < 80.0 || area.height() < 120.0 {
         return;
     }
-    let toolbar_h = 34.0;
-    let gap = 8.0;
-    let detail_h = (area.height() * 0.34)
-        .clamp(224.0, 286.0)
-        .min(area.height() - toolbar_h - gap * 2.0 - 150.0)
-        .max(170.0);
-    let toolbar_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), toolbar_h));
+    let detail_h = (area.height() * 0.33)
+        .clamp(250.0, 265.0)
+        .min((area.height() - 150.0).max(170.0));
     let detail_rect = Rect::from_min_max(
         Pos2::new(area.left(), area.bottom() - detail_h),
         Pos2::new(area.right(), area.bottom()),
     );
-    let table_rect = Rect::from_min_max(
-        Pos2::new(area.left(), toolbar_rect.bottom() + gap),
-        Pos2::new(area.right(), detail_rect.top() - gap),
-    );
+    let table_rect = Rect::from_min_max(area.min, Pos2::new(area.right(), detail_rect.top()));
 
-    toolbar(ui, toolbar_rect, model, state, actions);
     table_panel(ui, table_rect, model, state, actions);
     detail_panel(ui, detail_rect, model, state, actions);
 }
@@ -217,87 +406,122 @@ pub(crate) fn transfers_view(
 // Toolbar
 // ---------------------------------------------------------------------------
 
-fn toolbar(
+pub(crate) fn toolbar(
     ui: &mut Ui,
-    rect: Rect,
     model: &UiModel,
     state: &mut TransfersState,
     actions: &mut Vec<UiAction>,
 ) {
+    let rect = ui.max_rect();
+    let p = ui.painter().clone();
+    p.rect_filled(rect, CornerRadius::ZERO, TOP);
+    p.line_segment(
+        [
+            Pos2::new(rect.left(), rect.bottom() - 0.5),
+            Pos2::new(rect.right(), rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, BORDER),
+    );
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + 10.0, rect.top()),
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 1.0),
+    );
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(rect)
+            .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            if button(
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+            if toolbar_button(
                 ui,
                 "Add Magnet / Torrent",
-                Some(Icon::Plus),
-                ButtonKind::Primary,
+                Icon::Plus,
+                WHITE,
+                ToolbarTone::Primary,
                 true,
             )
             .clicked()
             {
                 state.open_add_modal = true;
             }
-            ui.add_space(2.0);
-            let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
-            ui.painter().line_segment(
-                [sep.center_top(), sep.center_bottom()],
-                Stroke::new(1.0, BORDER),
-            );
-            ui.add_space(2.0);
+            toolbar_separator(ui);
 
-            let has_resumable = model
-                .torrents
+            let selected = selected_torrents(model, state);
+            let has_selection = !selected.is_empty();
+            let resumable_ids: Vec<usize> = selected
                 .iter()
-                .any(|t| matches!(t.state, TorrentStateUi::Paused | TorrentStateUi::Error));
-            let has_active = model.torrents.iter().any(|t| t.state.is_active());
-            if button(
+                .filter(|t| t.state.can_resume())
+                .map(|t| t.id)
+                .collect();
+            let active_ids: Vec<usize> = selected
+                .iter()
+                .filter(|t| t.state.is_active())
+                .map(|t| t.id)
+                .collect();
+            let has_resumable = if has_selection {
+                !resumable_ids.is_empty()
+            } else {
+                model.torrents.iter().any(|t| t.state.can_resume())
+            };
+            let has_active = if has_selection {
+                !active_ids.is_empty()
+            } else {
+                model.torrents.iter().any(|t| t.state.is_active())
+            };
+            if toolbar_button(
                 ui,
                 "Resume",
-                Some(Icon::Play),
-                ButtonKind::Secondary,
+                Icon::Play,
+                GREEN,
+                ToolbarTone::Normal,
                 has_resumable && model.vpn.gate_open,
             )
             .clicked()
             {
-                actions.push(UiAction::ResumeAll);
+                if has_selection {
+                    actions.push(UiAction::ResumeMany(resumable_ids.clone()));
+                } else {
+                    actions.push(UiAction::ResumeAll);
+                }
             }
-            if button(
+            if toolbar_button(
                 ui,
                 "Pause",
-                Some(Icon::Pause),
-                ButtonKind::Secondary,
+                Icon::Pause,
+                YELLOW,
+                ToolbarTone::Normal,
                 has_active,
             )
             .clicked()
             {
-                actions.push(UiAction::PauseAll);
+                if has_selection {
+                    actions.push(UiAction::PauseMany(active_ids.clone()));
+                } else {
+                    actions.push(UiAction::PauseAll);
+                }
             }
-            let selected = state
-                .selected_id
-                .and_then(|id| model.torrents.iter().find(|t| t.id == id));
             let selected_pending = state
                 .selected_pending_id
                 .and_then(|id| model.pending.iter().find(|p| p.id == id));
-            if button(
+            if toolbar_button(
                 ui,
                 "Remove",
-                Some(Icon::Trash),
-                ButtonKind::Secondary,
-                selected.is_some() || selected_pending.is_some(),
+                Icon::Trash,
+                RED,
+                ToolbarTone::Danger,
+                has_selection || selected_pending.is_some(),
             )
             .clicked()
             {
                 remove_selected(model, state, actions);
             }
-            if button(
+            toolbar_separator(ui);
+            if toolbar_button(
                 ui,
                 "Settings",
-                Some(Icon::Gear),
-                ButtonKind::Secondary,
+                Icon::Gear,
+                MUTED,
+                ToolbarTone::Normal,
                 true,
             )
             .clicked()
@@ -325,6 +549,125 @@ fn toolbar(
     );
 }
 
+fn toolbar_separator(ui: &mut Ui) {
+    ui.add_space(3.0);
+    let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
+    ui.painter().line_segment(
+        [sep.center_top(), sep.center_bottom()],
+        Stroke::new(1.0, BORDER),
+    );
+    ui.add_space(3.0);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolbarTone {
+    Primary,
+    Normal,
+    Danger,
+}
+
+fn toolbar_button(
+    ui: &mut Ui,
+    text: &str,
+    icon: Icon,
+    icon_color: Color32,
+    tone: ToolbarTone,
+    enabled: bool,
+) -> Response {
+    let font = f_semi(11.5);
+    let icon_size = 13.0_f32;
+    let pad = 10.0_f32;
+    let gap = 6.0_f32;
+    let width = (measure(ui.painter(), text, &font) + icon_size + gap + pad * 2.0).max(28.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), sense);
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let (bg, mut fg, mut border, mut ic) = match tone {
+        ToolbarTone::Primary => (
+            if pressed {
+                ACCENT_PRESSED
+            } else if hovered {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            },
+            WHITE,
+            None,
+            WHITE,
+        ),
+        ToolbarTone::Normal => (
+            if pressed {
+                BG_MAIN
+            } else if hovered {
+                PANEL2
+            } else {
+                Color32::TRANSPARENT
+            },
+            if hovered { TEXT } else { TEXT_SOFT },
+            if hovered { Some(BORDER) } else { None },
+            icon_color,
+        ),
+        ToolbarTone::Danger => (
+            if pressed {
+                BG_MAIN
+            } else if hovered {
+                RED_SOFT
+            } else {
+                Color32::TRANSPARENT
+            },
+            if hovered {
+                Color32::from_rgb(253, 164, 175)
+            } else {
+                TEXT_SOFT
+            },
+            if hovered { Some(RED_BORDER) } else { None },
+            if hovered { RED } else { icon_color },
+        ),
+    };
+    if !enabled {
+        fg = fade(fg, 90);
+        ic = fade(ic, 80);
+        border = border.map(|b| fade(b, 70));
+    }
+    let p = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(rect, CornerRadius::same(6), bg);
+    }
+    if let Some(b) = border {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, b),
+            StrokeKind::Inside,
+        );
+    }
+    let content_w = measure(p, text, &font) + icon_size + gap;
+    let mut x = rect.center().x - content_w * 0.5;
+    let ir = Rect::from_center_size(
+        Pos2::new(x + icon_size * 0.5, rect.center().y),
+        Vec2::splat(icon_size),
+    );
+    paint_icon(p, ir, icon, ic);
+    x += icon_size + gap;
+    p.text(
+        Pos2::new(x, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        font,
+        fg,
+    );
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 /// Toolbar Remove: torrents open the confirm dialog; pending adds are
 /// cancelled at once because they have no downloaded files.
 pub(crate) fn remove_selected(
@@ -332,40 +675,41 @@ pub(crate) fn remove_selected(
     state: &mut TransfersState,
     actions: &mut Vec<UiAction>,
 ) {
-    if let Some(t) = state
-        .selected_id
-        .and_then(|id| model.torrents.iter().find(|t| t.id == id))
-    {
-        state.remove_request = Some((t.id, t.name.clone()));
-    } else if let Some(p) = state
+    if let Some(p) = state
         .selected_pending_id
         .and_then(|id| model.pending.iter().find(|p| p.id == id))
     {
         state.selected_pending_id = None;
         actions.push(UiAction::RemovePending { id: p.id });
+        return;
+    }
+    let ids = selected_torrent_ids(model, state);
+    if !ids.is_empty() {
+        state.remove_request = Some(remove_request_for(model, &ids));
     }
 }
 
 fn search_box(ui: &mut Ui, value: &mut String) {
+    let id = ui.make_persistent_id("ox_search_edit");
+    let focused = ui.memory(|m| m.has_focus(id));
     let frame = Frame::NONE
         .fill(INPUT)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, if focused { TEAL } else { BORDER }))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(margin(8, 8, 4, 4));
     frame.show(ui, |ui| {
-        ui.set_width(206.0);
+        ui.set_width(216.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
             paint_icon(ui.painter(), ir, Icon::Search, FAINT);
-            let id = ui.make_persistent_id("ox_search_edit");
             ui.add(
                 egui::TextEdit::singleline(value)
                     .id(id)
                     .frame(Frame::NONE)
                     .desired_width(ui.available_width())
                     .text_color(TEXT)
-                    .font(f_reg(12.0))
+                    .font(f_reg(11.5))
                     .hint_text(RichText::new("Filter torrents...").color(FAINT)),
             );
         });
@@ -441,9 +785,20 @@ fn state_color(state: TorrentStateUi) -> Color32 {
         TorrentStateUi::Metadata | TorrentStateUi::Initializing => ACCENT,
         TorrentStateUi::Downloading => TEAL,
         TorrentStateUi::Seeding => GREEN,
-        TorrentStateUi::Completed => BLUE,
+        TorrentStateUi::Completed => TEXT_SOFT,
         TorrentStateUi::Paused => YELLOW,
         TorrentStateUi::Error => RED,
+    }
+}
+
+fn progress_color(state: TorrentStateUi) -> Color32 {
+    match state {
+        TorrentStateUi::Downloading => TEAL,
+        TorrentStateUi::Seeding | TorrentStateUi::Completed => GREEN,
+        TorrentStateUi::Paused => YELLOW,
+        TorrentStateUi::Metadata | TorrentStateUi::Initializing => ACCENT,
+        TorrentStateUi::Error => RED,
+        TorrentStateUi::Queued => FAINT,
     }
 }
 
@@ -514,24 +869,26 @@ fn table_panel(
     state: &mut TransfersState,
     actions: &mut Vec<UiAction>,
 ) {
-    panel_bg(ui.painter(), rect, PANEL, BORDER, 8);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, BG_MAIN);
     let header_h = 30.0;
     let header_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + header_h));
     let rows_rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + header_h), rect.max);
 
     // Header row.
+    ui.painter().rect_filled(header_rect, CornerRadius::ZERO, PANEL);
     let cols = Columns::new(header_rect);
     paint_table_header(ui, header_rect, &cols, state);
     let line_y = header_rect.bottom() - 0.5;
     ui.painter().line_segment(
         [
-            Pos2::new(rect.left() + 12.0, line_y),
-            Pos2::new(rect.right() - 12.0, line_y),
+            Pos2::new(rect.left(), line_y),
+            Pos2::new(rect.right(), line_y),
         ],
-        Stroke::new(1.0, BORDER_SOFT),
+        Stroke::new(1.0, BORDER),
     );
 
     let rows = filtered_sorted(model, state);
+    let row_ids: Vec<usize> = rows.iter().map(|t| t.id).collect();
     let no_rows = rows.is_empty() && model.pending.is_empty();
 
     if no_rows {
@@ -571,6 +928,7 @@ fn table_panel(
                             state,
                             actions,
                             t_idx + 1 == total_visual_rows,
+                            &row_ids,
                         );
                         t_idx += 1;
                     }
@@ -612,16 +970,10 @@ fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut Trans
         );
         let active = state.sort_key == *key;
         let hovered = resp.hovered();
-        let color = if active {
-            TEXT_SOFT
-        } else if hovered {
-            TEXT
-        } else {
-            FAINT
-        };
+        let color = if active || hovered { TEXT } else { MUTED };
         let font = f_semi(10.5);
         let label_w = measure(&painter, label, &font);
-        let y = rect.top() + 8.0;
+        let y = rect.center().y;
         let arrow_rect = if *align == Align2::LEFT_CENTER {
             painter.text(
                 Pos2::new(cell.left(), y),
@@ -670,6 +1022,26 @@ fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut Trans
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
     }
+    for r in [
+        cols.name,
+        cols.size,
+        cols.progress,
+        cols.status,
+        cols.seeds,
+        cols.peers,
+        cols.down,
+        cols.up,
+        cols.eta,
+    ] {
+        let x = r.right() + 5.0;
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.top() + 6.0),
+                Pos2::new(x, rect.bottom() - 6.0),
+            ],
+            Stroke::new(1.0, fade(BORDER, 150)),
+        );
+    }
 }
 
 fn pending_row(
@@ -680,7 +1052,7 @@ fn pending_row(
     actions: &mut Vec<UiAction>,
     is_last: bool,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
     let row_resp = ui.interact(
         rect,
         Id::unique(("ox_pending_row", pending.id)),
@@ -690,24 +1062,19 @@ fn pending_row(
     let hovered = row_resp.hovered();
     let p = ui.painter().clone();
     if selected {
-        p.rect_filled(rect, CornerRadius::same(5), ROW_SELECTED);
+        p.rect_filled(rect, CornerRadius::ZERO, ROW_SELECTED);
         p.rect_filled(
             Rect::from_min_max(
-                Pos2::new(rect.left(), rect.top() + 4.0),
-                Pos2::new(rect.left() + 2.5, rect.bottom() - 4.0),
+                Pos2::new(rect.left(), rect.top()),
+                Pos2::new(rect.left() + 2.0, rect.bottom()),
             ),
-            CornerRadius::same(1),
+            CornerRadius::ZERO,
             ROW_SELECTED_EDGE,
         );
     } else if hovered {
-        p.rect_filled(rect, CornerRadius::same(5), ROW_HOVER);
+        p.rect_filled(rect, CornerRadius::ZERO, ROW_HOVER);
     }
     let col = if pending.error.is_some() { RED } else { ACCENT };
-    p.rect_filled(
-        Rect::from_min_max(rect.min, Pos2::new(rect.left() + 2.0, rect.bottom())),
-        CornerRadius::ZERO,
-        col,
-    );
     let cy = rect.center().y;
     if pending.error.is_some() {
         let ir = Rect::from_center_size(Pos2::new(rect.left() + 22.0, cy), Vec2::splat(14.0));
@@ -764,10 +1131,10 @@ fn pending_row(
     if !is_last {
         p.line_segment(
             [
-                Pos2::new(rect.left() + 12.0, rect.bottom() - 0.5),
-                Pos2::new(rect.right() - 12.0, rect.bottom() - 0.5),
+                Pos2::new(rect.left(), rect.bottom() - 0.5),
+                Pos2::new(rect.right(), rect.bottom() - 0.5),
             ],
-            Stroke::new(1.0, fade(BORDER_SOFT, 180)),
+            Stroke::new(1.0, fade(BORDER, 100)),
         );
     }
 
@@ -795,8 +1162,8 @@ fn pending_row(
         }
         actions.push(UiAction::RemovePending { id: pending.id });
     } else if (row_resp.clicked() || row_resp.secondary_clicked()) && !remove_resp.hovered() {
+        clear_torrent_selection(state);
         state.selected_pending_id = Some(pending.id);
-        state.selected_id = None;
         state.last_requested_id = None;
     }
     if hovered || remove_resp.hovered() {
@@ -813,29 +1180,31 @@ fn torrent_row(
     state: &mut TransfersState,
     actions: &mut Vec<UiAction>,
     is_last: bool,
+    row_ids: &[usize],
 ) {
-    let row_h = 38.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
-    let selected = state.selected_id == Some(t.id);
+    let row_h = 32.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+    let resp = ui.interact(rect, Id::unique(("ox_torrent_row", t.id)), Sense::click());
+    let selected = is_torrent_selected(state, t.id);
     let hovered = resp.hovered();
     let p = ui.painter().clone();
 
     if selected {
         p.rect_filled(
-            rect.shrink2(Vec2::new(0.0, 0.0)),
-            CornerRadius::same(5),
-            ROW_SELECTED,
+            rect,
+            CornerRadius::ZERO,
+            if hovered { ROW_SELECTED_HOVER } else { ROW_SELECTED },
         );
         p.rect_filled(
             Rect::from_min_max(
-                Pos2::new(rect.left(), rect.top() + 4.0),
-                Pos2::new(rect.left() + 2.5, rect.bottom() - 4.0),
+                Pos2::new(rect.left(), rect.top()),
+                Pos2::new(rect.left() + 2.0, rect.bottom()),
             ),
-            CornerRadius::same(1),
+            CornerRadius::ZERO,
             ROW_SELECTED_EDGE,
         );
     } else if hovered {
-        p.rect_filled(rect, CornerRadius::same(5), ROW_HOVER);
+        p.rect_filled(rect, CornerRadius::ZERO, ROW_HOVER);
     }
 
     let cols = Columns::new(rect);
@@ -843,8 +1212,8 @@ fn torrent_row(
     let sc = state_color(t.state);
 
     // Name
-    let name_rect = cols.name.shrink2(Vec2::new(0.0, 0.0));
-    let name_font = if selected { f_semi(12.5) } else { f_reg(12.5) };
+    let name_rect = cols.name;
+    let name_font = if selected { f_semi(12.0) } else { f_reg(12.0) };
     let fitted_name = fit_text(&p, &t.name, &name_font, name_rect.width() - 4.0);
     p.with_clip_rect(rect).text(
         Pos2::new(name_rect.left(), cy),
@@ -857,27 +1226,21 @@ fn torrent_row(
     // Size
     draw_fit(
         &p,
-        cols.size.shrink2(Vec2::new(0.0, 0.0)),
+        cols.size,
         Align2::RIGHT_CENTER,
         &format_bytes(t.total_bytes),
-        f_reg(12.0),
+        f_mono(11.0),
         TEXT_SOFT,
     );
 
     // Progress
-    let prog_rect = cols.progress.shrink2(Vec2::new(0.0, 0.0));
+    let prog_rect = cols.progress;
     let pct_text = format!("{:.1}%", (t.progress.clamp(0.0, 1.0) * 100.0));
-    let pct_w = measure(&p, &pct_text, &f_semi(11.5));
+    let pct_font = f_mono(10.0);
+    let pct_w = measure(&p, &pct_text, &pct_font);
     let bar_w = (prog_rect.width() - pct_w - 8.0).max(10.0);
-    let bar = Rect::from_min_size(Pos2::new(prog_rect.left(), cy - 2.5), Vec2::new(bar_w, 5.0));
-    let bar_color = match t.state {
-        TorrentStateUi::Downloading => TEAL,
-        TorrentStateUi::Seeding | TorrentStateUi::Completed => GREEN,
-        TorrentStateUi::Paused => YELLOW,
-        TorrentStateUi::Metadata | TorrentStateUi::Initializing => ACCENT,
-        TorrentStateUi::Error => RED,
-        TorrentStateUi::Queued => FAINT,
-    };
+    let bar = Rect::from_min_size(Pos2::new(prog_rect.left(), cy - 3.0), Vec2::new(bar_w, 6.0));
+    let bar_color = progress_color(t.state);
     let shown_progress = if matches!(
         t.state,
         TorrentStateUi::Metadata | TorrentStateUi::Initializing
@@ -887,21 +1250,20 @@ fn torrent_row(
     } else {
         t.progress
     };
-    progress_bar(&p, bar, shown_progress, bar_color);
+    table_progress_bar(&p, bar, shown_progress, bar_color);
     p.text(
         Pos2::new(prog_rect.right(), cy),
         Align2::RIGHT_CENTER,
         pct_text,
-        f_semi(11.5),
+        pct_font,
         TEXT_SOFT,
     );
 
     // Status
-    let st_rect = cols.status.shrink2(Vec2::new(0.0, 0.0));
-    p.circle_filled(Pos2::new(st_rect.left() + 3.5, cy), 3.2, sc);
-    let st_label = fit_text(&p, t.state.label(), &f_semi(11.5), st_rect.width() - 13.0);
+    let st_rect = cols.status;
+    let st_label = fit_text(&p, t.state.label(), &f_semi(11.5), st_rect.width() - 2.0);
     p.text(
-        Pos2::new(st_rect.left() + 12.0, cy),
+        Pos2::new(st_rect.left(), cy),
         Align2::LEFT_CENTER,
         st_label,
         f_semi(11.5),
@@ -915,7 +1277,7 @@ fn torrent_row(
         cols.seeds,
         Align2::RIGHT_CENTER,
         &t.seeds.to_string(),
-        f_reg(12.0),
+        f_mono(11.0),
         seeds_color,
     );
     let peers_color = if t.peers > 0 { TEXT_SOFT } else { FAINT };
@@ -924,7 +1286,7 @@ fn torrent_row(
         cols.peers,
         Align2::RIGHT_CENTER,
         &t.peers.to_string(),
-        f_reg(12.0),
+        f_mono(11.0),
         peers_color,
     );
 
@@ -935,7 +1297,7 @@ fn torrent_row(
         cols.down,
         Align2::RIGHT_CENTER,
         &format_speed(t.download_bps),
-        f_semi(11.5),
+        f_mono(11.0),
         down_color,
     );
     let up_color = if t.upload_bps > 0 { GREEN } else { FAINT };
@@ -944,7 +1306,7 @@ fn torrent_row(
         cols.up,
         Align2::RIGHT_CENTER,
         &format_speed(t.upload_bps),
-        f_semi(11.5),
+        f_mono(11.0),
         up_color,
     );
 
@@ -954,13 +1316,13 @@ fn torrent_row(
         TorrentStateUi::Paused | TorrentStateUi::Queued | TorrentStateUi::Error => "—".to_owned(),
         _ => format_eta(t.eta_secs),
     };
-    let eta_color = if eta_text == "—" { FAINT } else { TEXT_SOFT };
+    let eta_color = if eta_text == "—" { MUTED } else { TEXT_SOFT };
     draw_fit(
         &p,
         cols.eta,
         Align2::RIGHT_CENTER,
         &eta_text,
-        f_reg(12.0),
+        f_mono(11.0),
         eta_color,
     );
 
@@ -970,31 +1332,78 @@ fn torrent_row(
         cols.ratio,
         Align2::RIGHT_CENTER,
         &format_ratio(t.ratio),
-        f_reg(12.0),
+        f_mono(11.0),
         TEXT_SOFT,
     );
 
     if !is_last {
         p.line_segment(
             [
-                Pos2::new(rect.left() + 12.0, rect.bottom() - 0.5),
-                Pos2::new(rect.right() - 12.0, rect.bottom() - 0.5),
+                Pos2::new(rect.left(), rect.bottom() - 0.5),
+                Pos2::new(rect.right(), rect.bottom() - 0.5),
             ],
-            Stroke::new(1.0, fade(BORDER_SOFT, 170)),
+            Stroke::new(1.0, fade(BORDER, 100)),
         );
     }
 
-    // Context menu.
-    let mut menu_pause: Option<usize> = None;
-    let mut menu_resume: Option<usize> = None;
-    let mut menu_remove: Option<(usize, String)> = None;
+    // Context menu. A right-click on a selected row keeps the group.
+    if resp.secondary_clicked() {
+        apply_row_context_click(state, t.id);
+    }
+    let targets = selected_torrent_ids(model, state);
+    let targets = if targets.contains(&t.id) {
+        targets
+    } else {
+        vec![t.id]
+    };
+    let resume_targets: Vec<usize> = targets
+        .iter()
+        .copied()
+        .filter(|id| {
+            model
+                .torrents
+                .iter()
+                .find(|x| x.id == *id)
+                .is_some_and(|x| x.state.can_resume())
+        })
+        .collect();
+    let pause_targets: Vec<usize> = targets
+        .iter()
+        .copied()
+        .filter(|id| {
+            model
+                .torrents
+                .iter()
+                .find(|x| x.id == *id)
+                .is_some_and(|x| x.state.is_active())
+        })
+        .collect();
+    let mut menu_pause = false;
+    let mut menu_resume = false;
+    let mut menu_reannounce = false;
+    let mut menu_remove = false;
     let mut menu_copy: Option<String> = None;
     let mut menu_folder: Option<String> = None;
     let gate_open = model.vpn.gate_open;
     resp.context_menu(|ui| {
         ui.set_min_width(176.0);
-        if t.state == TorrentStateUi::Paused || t.state == TorrentStateUi::Error {
-            if button_sized(
+        if button_sized(
+            ui,
+            "Reannounce Trackers",
+            Some(Icon::Refresh),
+            ButtonKind::Ghost,
+            true,
+            26.0,
+            12.0,
+            166.0,
+        )
+        .clicked()
+        {
+            menu_reannounce = true;
+            ui.close();
+        }
+        if !resume_targets.is_empty()
+            && button_sized(
                 ui,
                 "Resume",
                 Some(Icon::Play),
@@ -1005,23 +1414,24 @@ fn torrent_row(
                 166.0,
             )
             .clicked()
-            {
-                menu_resume = Some(t.id);
-                ui.close();
-            }
-        } else if button_sized(
-            ui,
-            "Pause",
-            Some(Icon::Pause),
-            ButtonKind::Ghost,
-            t.state.is_active(),
-            26.0,
-            12.0,
-            166.0,
-        )
-        .clicked()
         {
-            menu_pause = Some(t.id);
+            menu_resume = true;
+            ui.close();
+        }
+        if !pause_targets.is_empty()
+            && button_sized(
+                ui,
+                "Pause",
+                Some(Icon::Pause),
+                ButtonKind::Ghost,
+                true,
+                26.0,
+                12.0,
+                166.0,
+            )
+            .clicked()
+        {
+            menu_pause = true;
             ui.close();
         }
         if button_sized(
@@ -1036,7 +1446,7 @@ fn torrent_row(
         )
         .clicked()
         {
-            menu_remove = Some((t.id, t.name.clone()));
+            menu_remove = true;
             ui.close();
         }
         if button_sized(
@@ -1071,14 +1481,28 @@ fn torrent_row(
         }
     });
 
-    if let Some(id) = menu_pause {
-        actions.push(UiAction::Pause(id));
+    if menu_pause {
+        if pause_targets.len() == 1 {
+            actions.push(UiAction::Pause(pause_targets[0]));
+        } else if !pause_targets.is_empty() {
+            actions.push(UiAction::PauseMany(pause_targets.clone()));
+        }
     }
-    if let Some(id) = menu_resume {
-        actions.push(UiAction::Resume(id));
+    if menu_resume {
+        if resume_targets.len() == 1 {
+            actions.push(UiAction::Resume(resume_targets[0]));
+        } else if !resume_targets.is_empty() {
+            actions.push(UiAction::ResumeMany(resume_targets.clone()));
+        }
     }
-    if let Some((id, name)) = menu_remove {
-        state.remove_request = Some((id, name));
+    if menu_reannounce {
+        actions.push(UiAction::ReannounceTrackers {
+            ids: targets.clone(),
+            tracker: None,
+        });
+    }
+    if menu_remove {
+        state.remove_request = Some(remove_request_for(model, &targets));
     }
     if let Some(hash) = menu_copy {
         ui.ctx().copy_text(hash);
@@ -1088,11 +1512,9 @@ fn torrent_row(
     }
 
     let truncated = fitted_name.ends_with('…');
-    if resp.clicked() || resp.secondary_clicked() {
-        if state.selected_id != Some(t.id) {
-            state.selected_id = Some(t.id);
-        }
-        state.selected_pending_id = None;
+    if resp.clicked() {
+        let modifiers = ui.input(|i| i.modifiers);
+        apply_row_click(state, row_ids, t.id, modifiers);
     }
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1223,24 +1645,32 @@ fn detail_panel(
     state: &mut TransfersState,
     actions: &mut Vec<UiAction>,
 ) {
-    panel_bg(ui.painter(), rect, PANEL, BORDER, 8);
-    let tabs_h = 34.0;
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, PANEL);
+    let tabs_h = 32.0;
 
     let selected = state
         .selected_id
         .and_then(|id| model.torrents.iter().find(|t| t.id == id));
 
-    // Tabs header
+    // Tabs header: slate strip with a rust underline on the active tab.
     let header_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + tabs_h));
-    let mut x = header_rect.left() + 10.0;
+    ui.painter().rect_filled(header_rect, CornerRadius::ZERO, BG_MAIN);
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.top() + 0.5),
+            Pos2::new(rect.right(), rect.top() + 0.5),
+        ],
+        Stroke::new(1.0, BORDER),
+    );
+    let mut x = header_rect.left() + 8.0;
     let cy = header_rect.center().y;
     let tab_font = f_semi(11.5);
     for (i, tab) in DetailTab::ALL.iter().enumerate() {
         let mut label = tab.label().to_owned();
         if let Some(t) = selected {
             match tab {
-                DetailTab::Peers if !t.peers_detail.is_empty() => {
-                    label = format!("{label} ({})", t.peers_detail.len())
+                DetailTab::Peers if peer_row_count(t) > 0 => {
+                    label = format!("{label} ({})", peer_row_count(t))
                 }
                 DetailTab::Trackers if !t.trackers.is_empty() => {
                     label = format!("{label} ({})", t.trackers.len())
@@ -1251,11 +1681,8 @@ fn detail_panel(
                 _ => {}
             }
         }
-        let w = measure(ui.painter(), &label, &tab_font) + 20.0;
-        let tr = Rect::from_min_size(
-            Pos2::new(x, header_rect.top() + 2.0),
-            Vec2::new(w, tabs_h - 2.0),
-        );
+        let w = measure(ui.painter(), &label, &tab_font) + 24.0;
+        let tr = Rect::from_min_size(Pos2::new(x, header_rect.top()), Vec2::new(w, tabs_h));
         let resp = ui.interact(tr, ui.scope_id().with(("ox_detail_tab", i)), Sense::click());
         let active = state.detail_tab == *tab;
         let hovered = resp.hovered();
@@ -1275,11 +1702,11 @@ fn detail_panel(
         );
         if active {
             let line = Rect::from_min_size(
-                Pos2::new(tr.left() + 6.0, header_rect.bottom() - 2.0),
-                Vec2::new(tr.width() - 12.0, 2.0),
+                Pos2::new(tr.left(), header_rect.bottom() - 2.0),
+                Vec2::new(tr.width(), 2.0),
             );
             ui.painter()
-                .rect_filled(line, CornerRadius::same(1), ACCENT);
+                .rect_filled(line, CornerRadius::same(0), ACCENT);
         }
         if resp.clicked() {
             state.detail_tab = *tab;
@@ -1287,7 +1714,7 @@ fn detail_panel(
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        x += w + 4.0;
+        x += w + 2.0;
     }
 
     // Gate pill at right of tab bar.
@@ -1380,14 +1807,14 @@ fn detail_panel(
 
     ui.painter().line_segment(
         [
-            Pos2::new(rect.left() + 8.0, header_rect.bottom() + 0.5),
-            Pos2::new(rect.right() - 8.0, header_rect.bottom() + 0.5),
+            Pos2::new(rect.left(), header_rect.bottom() - 0.5),
+            Pos2::new(rect.right(), header_rect.bottom() - 0.5),
         ],
-        Stroke::new(1.0, BORDER_SOFT),
+        Stroke::new(1.0, BORDER),
     );
 
     let content = Rect::from_min_max(
-        Pos2::new(rect.left() + 12.0, header_rect.bottom() + 10.0),
+        Pos2::new(rect.left() + 12.0, header_rect.bottom() + 12.0),
         Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0),
     );
 
@@ -1407,8 +1834,8 @@ fn detail_panel(
         DetailTab::General => detail_general(ui, content, t, actions),
         DetailTab::SpeedGraph => detail_speed_graph(ui, content, model, t),
         DetailTab::Pieces => detail_pieces(ui, content, t),
-        DetailTab::Peers => detail_peers(ui, content, t),
-        DetailTab::Trackers => detail_trackers(ui, content, t),
+        DetailTab::Peers => detail_peers(ui, content, t, &mut state.flags),
+        DetailTab::Trackers => detail_trackers(ui, content, t, actions),
         DetailTab::Files => detail_files(ui, content, t),
     }
 }
@@ -1457,13 +1884,13 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
 
     // ----- Transfer card -----
     let p = ui.painter().clone();
-    panel_bg(&p, left, PANEL3, BORDER_SOFT, 6);
+    panel_bg(&p, left, PANEL3, BORDER, 6);
     p.text(
         Pos2::new(left.left() + 14.0, left.top() + 15.0),
         Align2::LEFT_CENTER,
         "TRANSFER",
         f_semi(9.5),
-        FAINT,
+        MUTED,
     );
     let now = now_unix();
     let active_secs = now.saturating_sub(t.added_unix);
@@ -1492,7 +1919,7 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
             Pos2::new(left.right() - 14.0, y),
             Align2::RIGHT_CENTER,
             val,
-            f_semi(12.0),
+            f_mono(11.5),
             *color,
         );
     }
@@ -1514,13 +1941,13 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
     }
 
     // ----- Information card -----
-    panel_bg(&p, right, PANEL3, BORDER_SOFT, 6);
+    panel_bg(&p, right, PANEL3, BORDER, 6);
     p.text(
         Pos2::new(right.left() + 14.0, right.top() + 15.0),
         Align2::LEFT_CENTER,
         "INFORMATION",
         f_semi(9.5),
-        FAINT,
+        MUTED,
     );
     let info_rows = 4usize;
     let r_top = right.top() + 38.0;
@@ -1593,7 +2020,7 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
             Pos2::new(right.right() - 14.0, y),
             Align2::RIGHT_CENTER,
             piece,
-            f_semi(11.5),
+            f_mono(10.5),
             TEXT_SOFT,
         );
     }
@@ -1607,27 +2034,41 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
             f_reg(11.5),
             MUTED,
         );
-        let copy_r = Rect::from_center_size(Pos2::new(right.right() - 26.0, y), Vec2::splat(24.0));
+        let copy_r = Rect::from_min_size(
+            Pos2::new(right.right() - 14.0 - 42.0, y - 9.0),
+            Vec2::new(42.0, 18.0),
+        );
         let copy_resp = ui.interact(
             copy_r,
             ui.scope_id().with("ox_copy_hash_btn"),
             Sense::click(),
         );
-        if copy_resp.hovered() {
-            p.rect_filled(copy_r, CornerRadius::same(5), HOVER);
-        }
-        paint_icon(
-            &p,
-            copy_r.shrink(5.5),
-            Icon::Copy,
-            if copy_resp.hovered() { TEXT } else { MUTED },
+        let copy_hovered = copy_resp.hovered();
+        p.rect_filled(
+            copy_r,
+            CornerRadius::same(4),
+            if copy_hovered { PANEL2 } else { PANEL },
+        );
+        p.rect_stroke(
+            copy_r,
+            CornerRadius::same(4),
+            Stroke::new(1.0, if copy_hovered { BORDER_STRONG } else { BORDER }),
+            StrokeKind::Inside,
+        );
+        p.text(
+            copy_r.center(),
+            Align2::CENTER_CENTER,
+            "Copy",
+            f_semi(9.5),
+            if copy_hovered { TEXT } else { TEXT_SOFT },
         );
         if copy_resp.clicked() && !t.info_hash.is_empty() {
             ui.ctx().copy_text(t.info_hash.clone());
         }
-        if copy_resp.hovered() {
+        if copy_hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
+        let _ = copy_resp.on_hover_text("Copy info hash");
         let shown_hash = if t.info_hash.is_empty() {
             "—".to_owned()
         } else {
@@ -1642,8 +2083,8 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
             hash_rect,
             Align2::RIGHT_CENTER,
             &shown_hash,
-            f_mono(11.0),
-            Color32::from_rgb(255, 154, 84),
+            f_mono(10.5),
+            ACCENT,
         );
     }
     // Row 3: Sequential download
@@ -1657,15 +2098,16 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
             MUTED,
         );
         let label = if t.sequential { "Enabled" } else { "Disabled" };
-        paint_pill_at(
+        draw_fit(
             &p,
-            Pos2::new(right.right() - 14.0, y),
+            Rect::from_min_max(
+                Pos2::new(right.left() + 132.0, y - 9.0),
+                Pos2::new(right.right() - 14.0, y + 9.0),
+            ),
             Align2::RIGHT_CENTER,
             label,
-            f_semi(10.0),
+            f_mono(10.5),
             if t.sequential { TEAL } else { MUTED },
-            if t.sequential { TEAL_SOFT } else { PANEL2 },
-            Some(if t.sequential { TEAL_DIM } else { BORDER }),
         );
     }
 }
@@ -1691,13 +2133,13 @@ fn nice_ceiling(v: f32) -> f32 {
 
 fn detail_speed_graph(ui: &mut Ui, rect: Rect, model: &UiModel, t: &TorrentUi) {
     let p = ui.painter().clone();
-    panel_bg(&p, rect, PANEL3, BORDER_SOFT, 6);
+    panel_bg(&p, rect, PANEL3, BORDER, 6);
     p.text(
         Pos2::new(rect.left() + 14.0, rect.top() + 15.0),
         Align2::LEFT_CENTER,
         "SPEED HISTORY",
         f_semi(9.5),
-        FAINT,
+        MUTED,
     );
     let history = &model.speed_history;
     let down_now = history.last().map(|s| s.down_bps).unwrap_or(t.download_bps);
@@ -1711,7 +2153,7 @@ fn detail_speed_graph(ui: &mut Ui, rect: Rect, model: &UiModel, t: &TorrentUi) {
     let down_w = measure(&p, &down_text, &leg_font);
     let ly = rect.top() + 15.0;
     let up_x = rect.right() - 14.0 - up_w;
-    p.circle_filled(Pos2::new(up_x - 9.0, ly), 3.0, ACCENT);
+    p.circle_filled(Pos2::new(up_x - 9.0, ly), 3.0, GREEN);
     p.text(
         Pos2::new(up_x, ly),
         Align2::LEFT_CENTER,
@@ -1755,7 +2197,7 @@ fn detail_speed_graph(ui: &mut Ui, rect: Rect, model: &UiModel, t: &TorrentUi) {
         let y = chart.bottom() - frac * chart.height();
         p.line_segment(
             [Pos2::new(chart.left(), y), Pos2::new(chart.right(), y)],
-            Stroke::new(1.0, fade(BORDER_SOFT, 150)),
+            Stroke::new(1.0, fade(BORDER, 110)),
         );
         let label = format_speed((scale * frac) as u64);
         p.text(
@@ -1770,7 +2212,7 @@ fn detail_speed_graph(ui: &mut Ui, rect: Rect, model: &UiModel, t: &TorrentUi) {
         let x = chart.left() + chart.width() * i as f32 / 6.0;
         p.line_segment(
             [Pos2::new(x, chart.top()), Pos2::new(x, chart.bottom())],
-            Stroke::new(1.0, fade(BORDER_SOFT, 80)),
+            Stroke::new(1.0, fade(BORDER, 60)),
         );
     }
 
@@ -1819,20 +2261,20 @@ fn detail_speed_graph(ui: &mut Ui, rect: Rect, model: &UiModel, t: &TorrentUi) {
             p.circle_filled(*last, 2.8, color);
         }
     };
-    draw_series(&|s| s.up_bps, ACCENT, 26);
+    draw_series(&|s| s.up_bps, GREEN, 24);
     draw_series(&|s| s.down_bps, TEAL, 34);
 }
 
 fn detail_pieces(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
     let p = ui.painter().clone();
-    panel_bg(&p, rect, PANEL3, BORDER_SOFT, 6);
+    panel_bg(&p, rect, PANEL3, BORDER, 6);
     let pct = t.progress.clamp(0.0, 1.0) * 100.0;
     p.text(
         Pos2::new(rect.left() + 14.0, rect.top() + 15.0),
         Align2::LEFT_CENTER,
         "PIECE MAP",
         f_semi(9.5),
-        FAINT,
+        MUTED,
     );
     let summary = if t.total_pieces > 0 {
         format!(
@@ -1849,43 +2291,41 @@ fn detail_pieces(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
         f_reg(11.0),
         TEXT_SOFT,
     );
-    let complete = t.progress >= 0.999;
+        let complete = t.progress >= 0.999
+        || matches!(t.state, TorrentStateUi::Seeding | TorrentStateUi::Completed);
     let have_color = if complete { GREEN } else { TEAL };
 
-    // Legend at right.
-    let legend_font = f_reg(10.0);
-    let legend = if t.total_pieces as usize > t.pieces.len() && !t.pieces.is_empty() {
-        "have   missing   (sampled)"
-    } else {
-        "have   missing"
-    };
-    let lw = measure(&p, legend, &legend_font);
-    let lx = rect.right() - 14.0 - lw;
-    let ly = rect.top() + 15.0;
-    if t.pieces.is_empty() {
-        p.circle_filled(Pos2::new(lx - 7.0, ly), 2.5, have_color);
-        p.text(
-            Pos2::new(lx - 1.0, ly),
-            Align2::LEFT_CENTER,
-            "have",
-            legend_font,
-            FAINT,
-        );
-    } else {
-        p.text(
-            Pos2::new(lx, ly),
-            Align2::LEFT_CENTER,
-            legend,
-            legend_font.clone(),
-            FAINT,
-        );
-        let missing_x = lx + measure(&p, "have   ", &legend_font);
-        p.circle_filled(Pos2::new(lx - 1.0, ly), 2.5, have_color);
-        p.circle_filled(
-            Pos2::new(missing_x - 1.0, ly),
-            2.5,
-            Color32::from_rgb(31, 47, 62),
-        );
+    // Legend at right: Done, Seeding, Active, Missing.
+    if !t.pieces.is_empty() {
+        let legend_items: [(&str, Color32); 4] = [
+            ("Done", TEAL),
+            ("Seeding", GREEN),
+            ("Active", ACCENT),
+            ("Missing", MISSING),
+        ];
+        let legend_font = f_reg(10.0);
+        let sw = 8.0_f32;
+        let gap_in = 4.0_f32;
+        let gap_out = 12.0_f32;
+        let mut total_w = gap_out * (legend_items.len() - 1) as f32;
+        for (label, _) in legend_items {
+            total_w += sw + gap_in + measure(&p, label, &legend_font);
+        }
+        let mut lx = rect.right() - 14.0 - total_w;
+        let ly = rect.top() + 15.0;
+        for (label, color) in legend_items {
+            let sq = Rect::from_center_size(Pos2::new(lx + sw * 0.5, ly), Vec2::splat(sw));
+            p.rect_filled(sq, CornerRadius::same(2), color);
+            lx += sw + gap_in;
+            p.text(
+                Pos2::new(lx, ly),
+                Align2::LEFT_CENTER,
+                label,
+                legend_font.clone(),
+                MUTED,
+            );
+            lx += measure(&p, label, &legend_font) + gap_out;
+        }
     }
 
     let grid = Rect::from_min_max(
@@ -1940,10 +2380,11 @@ fn detail_pieces(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
             break;
         }
         let cr = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(cell));
-        let color = if *have != 0 {
-            have_color
-        } else {
-            Color32::from_rgb(27, 42, 56)
+        let color = match *have {
+            0 => MISSING,
+            2 => GREEN,
+            3 => ACCENT,
+            _ => have_color,
         };
         p.rect_filled(cr, CornerRadius::same(radius), color);
         x += cell + gap;
@@ -1955,6 +2396,7 @@ struct PeerCols {
     address: Rect,
     country: Rect,
     client: Rect,
+    done: Rect,
     down: Rect,
     up: Rect,
     downloaded: Rect,
@@ -1962,13 +2404,36 @@ struct PeerCols {
     seed: Rect,
 }
 
+fn peer_row_count(t: &TorrentUi) -> usize {
+    t.peers_detail.len() + usize::from(t.self_peer.is_some())
+}
+
+/// Format a peer's completion for the `% DONE` column. Seeds show `100%`.
+/// Unknown or non-finite values show an em dash. Partial peers show one
+/// decimal place and never round up to `100%`; only an exact 100% or a seed
+/// shows `100%`.
+fn format_peer_done(progress: Option<f32>, is_seed: Option<bool>) -> String {
+    if is_seed == Some(true) {
+        return "100%".to_owned();
+    }
+    let Some(progress) = progress.filter(|value| value.is_finite()) else {
+        return "—".to_owned();
+    };
+    let progress = progress.clamp(0.0, 1.0);
+    if progress >= 1.0 {
+        "100%".to_owned()
+    } else {
+        format!("{:.1}%", (progress * 100.0).min(99.9))
+    }
+}
+
 impl PeerCols {
     fn new(rect: Rect) -> Self {
         let l = rect.left();
         let w = rect.width().max(320.0);
-        let widths = [0.225, 0.185, 0.15, 0.08, 0.08, 0.095, 0.095, 0.09];
+        let widths = [0.195, 0.155, 0.14, 0.075, 0.08, 0.08, 0.085, 0.085, 0.105];
         let mut x = l;
-        let mut rects = [Rect::NOTHING; 8];
+        let mut rects = [Rect::NOTHING; 9];
         for (i, frac) in widths.iter().enumerate() {
             let cw = w * frac;
             rects[i] =
@@ -1979,26 +2444,27 @@ impl PeerCols {
             address: rects[0],
             country: rects[1],
             client: rects[2],
-            down: rects[3],
-            up: rects[4],
-            downloaded: rects[5],
-            uploaded: rects[6],
-            seed: rects[7],
+            done: rects[3],
+            down: rects[4],
+            up: rects[5],
+            downloaded: rects[6],
+            uploaded: rects[7],
+            seed: rects[8],
         }
     }
 }
 
-fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
+fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi, flags: &mut FlagCache) {
     let p = ui.painter().clone();
-    panel_bg(&p, rect, PANEL3, BORDER_SOFT, 6);
+    panel_bg(&p, rect, PANEL3, BORDER, 6);
     let inner = rect.shrink2(Vec2::new(14.0, 8.0));
     let header_h = 18.0;
     let cols = PeerCols::new(Rect::from_min_size(
         inner.min,
         Vec2::new(inner.width(), header_h),
     ));
-    let hf = f_semi(9.5);
-    let hc = FAINT;
+    let hf = f_mono(9.0);
+    let hc = MUTED;
     p.text(
         Pos2::new(cols.address.left(), cols.address.center().y),
         Align2::LEFT_CENTER,
@@ -2017,6 +2483,13 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
         Pos2::new(cols.client.left(), cols.client.center().y),
         Align2::LEFT_CENTER,
         "CLIENT",
+        hf.clone(),
+        hc,
+    );
+    p.text(
+        Pos2::new(cols.done.right() - 8.0, cols.done.center().y),
+        Align2::RIGHT_CENTER,
+        "% DONE",
         hf.clone(),
         hc,
     );
@@ -2060,7 +2533,7 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
             Pos2::new(inner.left(), inner.top() + header_h + 0.5),
             Pos2::new(inner.right(), inner.top() + header_h + 0.5),
         ],
-        Stroke::new(1.0, BORDER_SOFT),
+        Stroke::new(1.0, fade(BORDER, 150)),
     );
     // DB-IP Lite attribution, required by its CC BY 4.0 license.
     let credit_font = f_reg(9.5);
@@ -2092,7 +2565,7 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
         Pos2::new(inner.left(), inner.top() + header_h + 2.0),
         Pos2::new(inner.right(), inner.bottom() - 14.0),
     );
-    if t.peers_detail.is_empty() {
+    if peer_row_count(t) == 0 {
         p.text(
             list_rect.center(),
             Align2::CENTER_CENTER,
@@ -2102,6 +2575,7 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
         );
         return;
     }
+    let ctx = ui.ctx().clone();
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(list_rect)
@@ -2113,96 +2587,28 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
                 .show(ui, |ui| {
                     ui.set_width(list_rect.width());
                     let row_h = 24.0;
+                    if let Some(peer) = &t.self_peer {
+                        let (row, _) = ui.allocate_exact_size(
+                            Vec2::new(list_rect.width(), row_h),
+                            Sense::hover(),
+                        );
+                        let pr = ui.painter();
+                        pr.rect_filled(
+                            row.shrink2(Vec2::new(0.0, 1.0)),
+                            CornerRadius::same(4),
+                            fade(TEAL_SOFT, 170),
+                        );
+                        let cols = PeerCols::new(row);
+                        paint_peer_row(pr, &cols, row, peer, true, &ctx, flags);
+                    }
                     for peer in &t.peers_detail {
                         let (row, _) = ui.allocate_exact_size(
                             Vec2::new(list_rect.width(), row_h),
                             Sense::hover(),
                         );
                         let cols = PeerCols::new(row);
-                        let cy = row.center().y;
                         let pr = ui.painter();
-                        draw_fit(
-                            pr,
-                            cols.address.shrink2(Vec2::new(0.0, 0.0)),
-                            Align2::LEFT_CENTER,
-                            &peer.address,
-                            f_mono(10.5),
-                            TEXT_SOFT,
-                        );
-                        paint_peer_country(pr, cols.country, peer);
-                        draw_fit(
-                            pr,
-                            cols.client,
-                            Align2::LEFT_CENTER,
-                            peer.client.as_deref().unwrap_or("—"),
-                            f_reg(11.0),
-                            MUTED,
-                        );
-                        let down = format_speed(peer.download_bps);
-                        let up = format_speed(peer.upload_bps);
-                        draw_fit(
-                            pr,
-                            Rect::from_min_max(
-                                Pos2::new(cols.down.left(), row.top()),
-                                Pos2::new(cols.down.right() - 8.0, row.bottom()),
-                            ),
-                            Align2::RIGHT_CENTER,
-                            &down,
-                            f_semi(10.5),
-                            if peer.download_bps > 0 { TEAL } else { FAINT },
-                        );
-                        draw_fit(
-                            pr,
-                            Rect::from_min_max(
-                                Pos2::new(cols.up.left(), row.top()),
-                                Pos2::new(cols.up.right() - 8.0, row.bottom()),
-                            ),
-                            Align2::RIGHT_CENTER,
-                            &up,
-                            f_semi(10.5),
-                            if peer.upload_bps > 0 { GREEN } else { FAINT },
-                        );
-                        draw_fit(
-                            pr,
-                            Rect::from_min_max(
-                                Pos2::new(cols.downloaded.left(), row.top()),
-                                Pos2::new(cols.downloaded.right() - 8.0, row.bottom()),
-                            ),
-                            Align2::RIGHT_CENTER,
-                            &format_bytes(peer.downloaded),
-                            f_reg(11.0),
-                            TEXT_SOFT,
-                        );
-                        draw_fit(
-                            pr,
-                            Rect::from_min_max(
-                                Pos2::new(cols.uploaded.left(), row.top()),
-                                Pos2::new(cols.uploaded.right() - 8.0, row.bottom()),
-                            ),
-                            Align2::RIGHT_CENTER,
-                            &format_bytes(peer.uploaded),
-                            f_reg(11.0),
-                            TEXT_SOFT,
-                        );
-                        let (role, role_color) = match peer.is_seed {
-                            Some(true) => ("Seed", GREEN),
-                            Some(false) => ("Peer", TEXT_SOFT),
-                            None => ("—", FAINT),
-                        };
-                        pr.text(
-                            Pos2::new(cols.seed.right(), cy),
-                            Align2::RIGHT_CENTER,
-                            role,
-                            f_semi(10.5),
-                            role_color,
-                        );
-                        pr.line_segment(
-                            [
-                                Pos2::new(row.left(), row.bottom() - 0.5),
-                                Pos2::new(row.right(), row.bottom() - 0.5),
-                            ],
-                            Stroke::new(1.0, fade(BORDER_SOFT, 130)),
-                        );
+                        paint_peer_row(pr, &cols, row, peer, false, &ctx, flags);
                     }
                     ui.add_space(2.0);
                 });
@@ -2210,71 +2616,483 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
     );
 }
 
-fn paint_peer_country(pr: &egui::Painter, rect: Rect, peer: &PeerUi) {
+#[allow(clippy::too_many_arguments)]
+fn paint_peer_row(
+    pr: &egui::Painter,
+    cols: &PeerCols,
+    row: Rect,
+    peer: &PeerUi,
+    is_self: bool,
+    ctx: &egui::Context,
+    flags: &mut FlagCache,
+) {
+    let cy = row.center().y;
+    draw_fit(
+        pr,
+        cols.address,
+        Align2::LEFT_CENTER,
+        &peer.address,
+        f_mono(10.5),
+        if is_self { ACCENT } else { TEXT_SOFT },
+    );
+    paint_peer_country(pr, cols.country, peer, ctx, flags);
+    draw_fit(
+        pr,
+        cols.client,
+        Align2::LEFT_CENTER,
+        peer.client.as_deref().unwrap_or("—"),
+        f_reg(11.0),
+        if is_self { TEXT_SOFT } else { MUTED },
+    );
+    let done = format_peer_done(peer.progress, peer.is_seed);
+    let complete = peer.is_seed == Some(true)
+        || peer
+            .progress
+            .is_some_and(|value| value.is_finite() && value.clamp(0.0, 1.0) >= 1.0);
+    let done_color = match peer.progress.filter(|value| value.is_finite()) {
+        Some(_) if complete => GREEN,
+        Some(_) if is_self => ACCENT,
+        Some(_) => TEXT_SOFT,
+        None if complete => GREEN,
+        None => FAINT,
+    };
+    draw_fit(
+        pr,
+        Rect::from_min_max(
+            Pos2::new(cols.done.left(), row.top()),
+            Pos2::new(cols.done.right() - 8.0, row.bottom()),
+        ),
+        Align2::RIGHT_CENTER,
+        &done,
+        f_semi(10.5),
+        done_color,
+    );
+    let down = format_speed(peer.download_bps);
+    let up = format_speed(peer.upload_bps);
+    draw_fit(
+        pr,
+        Rect::from_min_max(
+            Pos2::new(cols.down.left(), row.top()),
+            Pos2::new(cols.down.right() - 8.0, row.bottom()),
+        ),
+        Align2::RIGHT_CENTER,
+        &down,
+        f_semi(10.5),
+        if peer.download_bps > 0 { TEAL } else { FAINT },
+    );
+    draw_fit(
+        pr,
+        Rect::from_min_max(
+            Pos2::new(cols.up.left(), row.top()),
+            Pos2::new(cols.up.right() - 8.0, row.bottom()),
+        ),
+        Align2::RIGHT_CENTER,
+        &up,
+        f_semi(10.5),
+        if peer.upload_bps > 0 { GREEN } else { FAINT },
+    );
+    draw_fit(
+        pr,
+        Rect::from_min_max(
+            Pos2::new(cols.downloaded.left(), row.top()),
+            Pos2::new(cols.downloaded.right() - 8.0, row.bottom()),
+        ),
+        Align2::RIGHT_CENTER,
+        &format_bytes(peer.downloaded),
+        f_reg(11.0),
+        TEXT_SOFT,
+    );
+    draw_fit(
+        pr,
+        Rect::from_min_max(
+            Pos2::new(cols.uploaded.left(), row.top()),
+            Pos2::new(cols.uploaded.right() - 8.0, row.bottom()),
+        ),
+        Align2::RIGHT_CENTER,
+        &format_bytes(peer.uploaded),
+        f_reg(11.0),
+        TEXT_SOFT,
+    );
+    let (role, role_color) = if is_self {
+        ("You", ACCENT)
+    } else {
+        match peer.is_seed {
+            Some(true) => ("Seed", GREEN),
+            Some(false) => ("Peer", TEXT_SOFT),
+            None => ("—", FAINT),
+        }
+    };
+    pr.text(
+        Pos2::new(cols.seed.right(), cy),
+        Align2::RIGHT_CENTER,
+        role,
+        f_semi(10.5),
+        role_color,
+    );
+    pr.line_segment(
+        [
+            Pos2::new(row.left(), row.bottom() - 0.5),
+            Pos2::new(row.right(), row.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, fade(BORDER, 90)),
+    );
+}
+
+#[cfg(test)]
+mod peer_done_tests {
+    use super::format_peer_done;
+
+    #[test]
+    fn formats_peer_done_percentages() {
+        assert_eq!(format_peer_done(Some(1.0), Some(true)), "100%");
+        assert_eq!(format_peer_done(Some(0.5), Some(true)), "100%");
+        assert_eq!(format_peer_done(Some(1.0), Some(false)), "100%");
+        assert_eq!(format_peer_done(Some(1.5), None), "100%");
+        // A partial peer never rounds up to 100%, even close to the end.
+        assert_eq!(format_peer_done(Some(0.9995), Some(false)), "99.9%");
+        assert_eq!(format_peer_done(Some(0.9995), None), "99.9%");
+        assert_eq!(format_peer_done(Some(0.9994), Some(false)), "99.9%");
+        assert_eq!(format_peer_done(Some(0.42), Some(false)), "42.0%");
+        assert_eq!(format_peer_done(Some(0.0), Some(false)), "0.0%");
+        assert_eq!(format_peer_done(Some(-0.5), None), "0.0%");
+        assert_eq!(format_peer_done(None, None), "—");
+        assert_eq!(format_peer_done(None, Some(false)), "—");
+        assert_eq!(format_peer_done(Some(f32::NAN), None), "—");
+        assert_eq!(format_peer_done(Some(f32::INFINITY), None), "—");
+    }
+
+    #[test]
+    fn peer_columns_fill_the_row_width() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 24.0));
+        let cols = super::PeerCols::new(rect);
+        assert!((cols.address.left() - 0.0).abs() < 0.01);
+        assert!((cols.seed.right() - 900.0).abs() < 0.01);
+        assert!(cols.address.left() < cols.country.left());
+        assert!(cols.country.left() < cols.client.left());
+        assert!(cols.client.left() < cols.done.left());
+        assert!(cols.done.left() < cols.down.left());
+        assert!(cols.down.left() < cols.up.left());
+        assert!(cols.up.left() < cols.downloaded.left());
+        assert!(cols.downloaded.left() < cols.uploaded.left());
+        assert!(cols.uploaded.left() < cols.seed.left());
+        assert!(cols.done.width() >= 60.0);
+    }
+}
+
+fn paint_peer_country(
+    pr: &egui::Painter,
+    rect: Rect,
+    peer: &PeerUi,
+    ctx: &egui::Context,
+    flags: &mut FlagCache,
+) {
     let Some(country) = peer.country.as_ref() else {
         draw_fit(pr, rect, Align2::LEFT_CENTER, "—", f_reg(11.0), FAINT);
         return;
     };
-    let code = country.code.trim();
+    let code = country.code.trim().to_ascii_lowercase();
     let name = country.name.trim();
-    if code.len() != 2 || !code.chars().all(|ch| ch.is_ascii_alphabetic()) {
-        let (text, color) = if name.is_empty() {
-            ("—", FAINT)
-        } else {
-            (name, MUTED)
-        };
-        draw_fit(pr, rect, Align2::LEFT_CENTER, text, f_reg(11.0), color);
+    let code_ok = code.len() == 2 && code.chars().all(|ch| ch.is_ascii_alphabetic());
+    let flag = if code_ok {
+        flags.texture(ctx, &code)
+    } else {
+        None
+    };
+    let display_name = if !name.is_empty() {
+        name
+    } else if code_ok {
+        code.as_str()
+    } else {
+        ""
+    };
+    if display_name.is_empty() && flag.is_none() {
+        draw_fit(pr, rect, Align2::LEFT_CENTER, "—", f_reg(11.0), FAINT);
         return;
     }
-    let upper = code.to_ascii_uppercase();
-    let badge = Rect::from_min_size(
-        Pos2::new(rect.left(), rect.center().y - 8.5),
-        Vec2::new(26.0, 17.0),
-    );
-    pr.rect_filled(badge, CornerRadius::same(4), TEAL_SOFT);
-    pr.text(
-        badge.center(),
-        Align2::CENTER_CENTER,
-        &upper,
-        f_semi(9.0),
-        TEAL,
-    );
-    let name_rect = Rect::from_min_max(
-        Pos2::new(badge.right() + 6.0, rect.top()),
-        Pos2::new(rect.right() - 6.0, rect.bottom()),
-    );
-    draw_fit(
-        pr,
-        name_rect,
-        Align2::LEFT_CENTER,
-        if name.is_empty() { &upper } else { name },
-        f_reg(11.0),
-        TEXT_SOFT,
-    );
+    let name_left = if let Some((tex_id, aspect)) = flag {
+        let max_w = 20.0_f32;
+        let max_h = 13.0_f32;
+        let (fw, fh) = if aspect >= max_w / max_h {
+            (max_w, (max_w / aspect).max(8.0))
+        } else {
+            ((max_h * aspect).max(10.0), max_h)
+        };
+        let flag_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - fh * 0.5),
+            Vec2::new(fw, fh),
+        );
+        pr.image(
+            tex_id,
+            flag_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        pr.rect_stroke(
+            flag_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0, fade(BORDER_STRONG, 180)),
+            StrokeKind::Inside,
+        );
+        flag_rect.right() + 6.0
+    } else {
+        rect.left()
+    };
+    if !display_name.is_empty() {
+        let name_rect = Rect::from_min_max(
+            Pos2::new(name_left, rect.top()),
+            Pos2::new(rect.right() - 4.0, rect.bottom()),
+        );
+        draw_fit(
+            pr,
+            name_rect,
+            Align2::LEFT_CENTER,
+            display_name,
+            f_reg(11.0),
+            if flag.is_some() { TEXT_SOFT } else { MUTED },
+        );
+    }
 }
 
-fn detail_trackers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
+const TRACKER_STATUS_W: f32 = 84.0;
+const TRACKER_SEEDS_W: f32 = 46.0;
+const TRACKER_PEERS_W: f32 = 46.0;
+const TRACKER_SUPPLIED_W: f32 = 66.0;
+const TRACKER_NEXT_W: f32 = 76.0;
+const TRACKER_COPY_W: f32 = 24.0;
+const TRACKER_COL_GAP: f32 = 8.0;
+
+#[derive(Clone, Copy)]
+struct TrackerCols {
+    url: Rect,
+    status: Rect,
+    seeds: Rect,
+    peers: Rect,
+    supplied: Rect,
+    next: Rect,
+    copy: Rect,
+}
+
+impl TrackerCols {
+    fn new(rect: Rect) -> Self {
+        let top = rect.top();
+        let bottom = rect.bottom();
+        let mut x = rect.right();
+        let mut take = |width: f32| {
+            x -= width;
+            let r = Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + width, bottom));
+            x -= TRACKER_COL_GAP;
+            r
+        };
+        let copy = take(TRACKER_COPY_W);
+        let next = take(TRACKER_NEXT_W);
+        let supplied = take(TRACKER_SUPPLIED_W);
+        let peers = take(TRACKER_PEERS_W);
+        let seeds = take(TRACKER_SEEDS_W);
+        let status = take(TRACKER_STATUS_W);
+        let url_left = rect.left() + 16.0;
+        let url_right = (status.left() - 4.0).max(url_left + 24.0);
+        let url = Rect::from_min_max(Pos2::new(url_left, top), Pos2::new(url_right, bottom));
+        Self {
+            url,
+            status,
+            seeds,
+            peers,
+            supplied,
+            next,
+            copy,
+        }
+    }
+}
+
+pub(crate) fn tracker_status_label(status: TrackerStatusUi) -> &'static str {
+    match status {
+        TrackerStatusUi::Idle => "Waiting",
+        TrackerStatusUi::Announcing => "Checking…",
+        TrackerStatusUi::Working => "Working",
+        TrackerStatusUi::Error => "Error",
+    }
+}
+
+pub(crate) fn tracker_status_color(status: TrackerStatusUi) -> Color32 {
+    match status {
+        TrackerStatusUi::Idle => FAINT,
+        TrackerStatusUi::Announcing => YELLOW,
+        TrackerStatusUi::Working => GREEN,
+        TrackerStatusUi::Error => RED,
+    }
+}
+
+pub(crate) fn format_tracker_count(value: Option<u32>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "—".to_owned(),
+    }
+}
+
+pub(crate) fn tracker_count_color(value: Option<u32>, accent: Color32) -> Color32 {
+    match value {
+        Some(value) if value > 0 => accent,
+        Some(_) => MUTED,
+        None => FAINT,
+    }
+}
+
+/// Countdown text for the next automatic tracker announce or retry.
+pub(crate) fn format_tracker_next(now_unix: u64, next_unix: Option<u64>) -> String {
+    let Some(next) = next_unix else {
+        return "—".to_owned();
+    };
+    if next <= now_unix {
+        return "now".to_owned();
+    }
+    let secs = next - now_unix;
+    if secs < 60 {
+        format!("in {secs}s")
+    } else if secs < 3_600 {
+        format!("in {}m", secs / 60)
+    } else if secs < 86_400 {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        if mins > 0 {
+            format!("in {hours}h {mins}m")
+        } else {
+            format!("in {hours}h")
+        }
+    } else {
+        format!("in {}d", secs / 86_400)
+    }
+}
+
+pub(crate) fn tracker_next_color(now_unix: u64, next_unix: Option<u64>) -> Color32 {
+    match next_unix {
+        Some(next) if next <= now_unix => YELLOW,
+        Some(_) => TEXT_SOFT,
+        None => FAINT,
+    }
+}
+
+fn draw_tracker_header(pr: &egui::Painter, rect: Rect) {
+    let cols = TrackerCols::new(rect);
+    let hf = f_mono(9.0);
+    draw_fit(pr, cols.url, Align2::LEFT_CENTER, "TRACKER", hf.clone(), MUTED);
+    draw_fit(
+        pr,
+        Rect::from_min_max(Pos2::new(cols.status.left() + 11.0, rect.top()), cols.status.max),
+        Align2::LEFT_CENTER,
+        "STATUS",
+        hf.clone(),
+        MUTED,
+    );
+    draw_fit(pr, cols.seeds, Align2::RIGHT_CENTER, "SEEDS", hf.clone(), MUTED);
+    draw_fit(pr, cols.peers, Align2::RIGHT_CENTER, "PEERS", hf.clone(), MUTED);
+    draw_fit(pr, cols.supplied, Align2::RIGHT_CENTER, "SUPPLIED", hf.clone(), MUTED);
+    draw_fit(pr, cols.next, Align2::RIGHT_CENTER, "NEXT", hf, MUTED);
+}
+
+fn detail_trackers(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAction>) {
     let p = ui.painter().clone();
-    panel_bg(&p, rect, PANEL3, BORDER_SOFT, 6);
+    panel_bg(&p, rect, PANEL3, BORDER, 6);
     let inner = rect.shrink2(Vec2::new(14.0, 8.0));
+    let title_y = inner.top() + 8.0;
     p.text(
-        Pos2::new(inner.left(), inner.top() + 8.0),
+        Pos2::new(inner.left(), title_y),
         Align2::LEFT_CENTER,
         "TRACKER LIST",
         f_semi(9.5),
-        FAINT,
+        MUTED,
     );
-    p.text(
-        Pos2::new(inner.right(), inner.top() + 8.0),
-        Align2::RIGHT_CENTER,
-        "From the torrent + enabled GitHub lists",
-        f_reg(10.5),
-        FAINT,
+
+    // Header action: ask every tracker for an immediate announce.
+    let btn_font = f_semi(9.5);
+    let btn_text = "Reannounce All";
+    let btn_w = 10.0 + 11.0 + 4.0 + measure(&p, btn_text, &btn_font) + 10.0;
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(inner.right() - btn_w, title_y - 10.0),
+        Vec2::new(btn_w, 20.0),
     );
-    let list = Rect::from_min_max(Pos2::new(inner.left(), inner.top() + 22.0), inner.max);
-    if t.trackers.is_empty() {
+    let btn_resp = ui.interact(
+        btn_rect,
+        Id::unique(("ox_tr_reannounce_all", t.id)),
+        Sense::click(),
+    );
+    let btn_hovered = btn_resp.hovered();
+    let pr = ui.painter().clone();
+    pr.rect_filled(
+        btn_rect,
+        CornerRadius::same(5),
+        if btn_hovered { ACCENT_SOFT } else { PANEL },
+    );
+    pr.rect_stroke(
+        btn_rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, if btn_hovered { ACCENT_BORDER } else { BORDER }),
+        StrokeKind::Inside,
+    );
+    paint_icon(
+        &pr,
+        Rect::from_center_size(
+            Pos2::new(btn_rect.left() + 15.5, btn_rect.center().y),
+            Vec2::splat(11.0),
+        ),
+        Icon::Refresh,
+        if btn_hovered { ACCENT } else { MUTED },
+    );
+    pr.text(
+        Pos2::new(btn_rect.left() + 25.0, btn_rect.center().y),
+        Align2::LEFT_CENTER,
+        btn_text,
+        btn_font,
+        if btn_hovered { TEXT } else { TEXT_SOFT },
+    );
+    if btn_resp.clicked() {
+        actions.push(UiAction::ReannounceTrackers {
+            ids: vec![t.id],
+            tracker: None,
+        });
+    }
+    if btn_hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let _ = btn_resp.on_hover_text("Reannounce all trackers for this torrent now");
+
+    let hint_left = inner.left() + measure(&p, "TRACKER LIST", &f_semi(9.5)) + 14.0;
+    let hint_right = btn_rect.left() - 10.0;
+    if hint_right - hint_left > 80.0 {
+        let hint_rect = Rect::from_min_max(
+            Pos2::new(hint_left, title_y - 8.0),
+            Pos2::new(hint_right, title_y + 8.0),
+        );
+        draw_fit(
+            &p,
+            hint_rect,
+            Align2::LEFT_CENTER,
+            "Auto timer · right-click a tracker to reannounce",
+            f_reg(10.0),
+            FAINT,
+        );
+    }
+
+    let fallback: Vec<TrackerUi> = if t.tracker_details.is_empty() {
+        t.trackers
+            .iter()
+            .map(|url| TrackerUi {
+                url: url.clone(),
+                ..Default::default()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let rows: &[TrackerUi] = if t.tracker_details.is_empty() {
+        &fallback
+    } else {
+        &t.tracker_details
+    };
+
+    let table_top = inner.top() + 24.0;
+    if rows.is_empty() {
         p.text(
-            list.center(),
+            Rect::from_min_max(Pos2::new(inner.left(), table_top), inner.max).center(),
             Align2::CENTER_CENTER,
             "No trackers on this torrent yet. Enable GitHub lists in Trackers.",
             f_reg(11.5),
@@ -2282,6 +3100,25 @@ fn detail_trackers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
         );
         return;
     }
+
+    let header_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), table_top),
+        Pos2::new(inner.right(), table_top + 18.0),
+    );
+    draw_tracker_header(&p, header_rect);
+    p.line_segment(
+        [
+            Pos2::new(inner.left(), header_rect.bottom() + 0.5),
+            Pos2::new(inner.right(), header_rect.bottom() + 0.5),
+        ],
+        Stroke::new(1.0, fade(BORDER, 150)),
+    );
+    let list = Rect::from_min_max(
+        Pos2::new(inner.left(), header_rect.bottom() + 2.0),
+        inner.max,
+    );
+    let now = now_unix();
+
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(list)
@@ -2292,26 +3129,105 @@ fn detail_trackers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(list.width());
-                    for tr in &t.trackers {
-                        let (row, resp) =
-                            ui.allocate_exact_size(Vec2::new(list.width(), 24.0), Sense::hover());
+                    for row in rows {
+                        let error = row
+                            .last_error
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|e| !e.is_empty());
+                        let has_error = row.status == TrackerStatusUi::Error && error.is_some();
+                        let row_h = if has_error { 36.0 } else { 26.0 };
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(list.width(), row_h),
+                            Sense::hover(),
+                        );
+                        let resp = ui.interact(
+                            row_rect,
+                            Id::unique(("ox_tracker_row", t.id, row.url.as_str())),
+                            Sense::click(),
+                        );
                         let hovered = resp.hovered();
                         let pr = ui.painter().clone();
                         if hovered {
-                            pr.rect_filled(row, CornerRadius::same(4), ROW_HOVER);
+                            pr.rect_filled(row_rect, CornerRadius::same(4), ROW_HOVER);
                         }
-                        pr.circle_filled(
-                            Pos2::new(row.left() + 6.0, row.center().y),
-                            2.6,
-                            dot_color_for_tracker(tr),
+                        let cols = TrackerCols::new(row_rect);
+                        let cy = row_rect.center().y;
+                        let status_color = tracker_status_color(row.status);
+                        pr.circle_filled(Pos2::new(cols.status.left() + 4.0, cy), 2.6, status_color);
+                        draw_fit(
+                            &pr,
+                            Rect::from_min_max(
+                                Pos2::new(cols.status.left() + 11.0, row_rect.top()),
+                                cols.status.max,
+                            ),
+                            Align2::LEFT_CENTER,
+                            tracker_status_label(row.status),
+                            f_semi(10.0),
+                            status_color,
                         );
-                        let copy_r = Rect::from_center_size(
-                            Pos2::new(row.right() - 14.0, row.center().y),
-                            Vec2::splat(20.0),
+
+                        let url_rect = if has_error {
+                            Rect::from_min_max(
+                                Pos2::new(cols.url.left(), row_rect.top() + 2.0),
+                                Pos2::new(cols.url.right(), row_rect.top() + 18.0),
+                            )
+                        } else {
+                            cols.url
+                        };
+                        draw_fit(
+                            &pr,
+                            url_rect,
+                            Align2::LEFT_CENTER,
+                            &row.url,
+                            f_mono(10.5),
+                            TEXT_SOFT,
                         );
+                        if has_error && let Some(err) = error {
+                            let err_rect = Rect::from_min_max(
+                                Pos2::new(cols.url.left(), row_rect.top() + 18.0),
+                                Pos2::new(cols.url.right(), row_rect.bottom() - 2.0),
+                            );
+                            draw_fit(&pr, err_rect, Align2::LEFT_CENTER, err, f_reg(9.8), RED);
+                        }
+
+                        draw_fit(
+                            &pr,
+                            cols.seeds,
+                            Align2::RIGHT_CENTER,
+                            &format_tracker_count(row.seeds),
+                            f_semi(10.5),
+                            tracker_count_color(row.seeds, GREEN),
+                        );
+                        draw_fit(
+                            &pr,
+                            cols.peers,
+                            Align2::RIGHT_CENTER,
+                            &format_tracker_count(row.peers),
+                            f_semi(10.5),
+                            tracker_count_color(row.peers, TEAL),
+                        );
+                        draw_fit(
+                            &pr,
+                            cols.supplied,
+                            Align2::RIGHT_CENTER,
+                            &format_tracker_count(row.peers_returned),
+                            f_reg(10.5),
+                            tracker_count_color(row.peers_returned, TEXT_SOFT),
+                        );
+                        draw_fit(
+                            &pr,
+                            cols.next,
+                            Align2::RIGHT_CENTER,
+                            &format_tracker_next(now, row.next_announce_unix),
+                            f_reg(10.0),
+                            tracker_next_color(now, row.next_announce_unix),
+                        );
+
+                        let copy_r = Rect::from_center_size(cols.copy.center(), Vec2::splat(20.0));
                         let cr = ui.interact(
-                            Rect::from_center_size(copy_r.center(), Vec2::splat(24.0)),
-                            ui.scope_id().with(("ox_tr_copy", tr.as_str())),
+                            copy_r,
+                            Id::unique(("ox_tr_copy", t.id, row.url.as_str())),
                             Sense::click(),
                         );
                         if cr.hovered() {
@@ -2324,22 +3240,113 @@ fn detail_trackers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
                             if cr.hovered() { TEXT } else { MUTED },
                         );
                         if cr.clicked() {
-                            ui.ctx().copy_text(tr.clone());
+                            ui.ctx().copy_text(row.url.clone());
                         }
                         if cr.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
-                        let text_rect = Rect::from_min_max(
-                            Pos2::new(row.left() + 16.0, row.top()),
-                            Pos2::new(copy_r.left() - 10.0, row.bottom()),
-                        );
-                        draw_fit(
-                            &pr,
-                            text_rect,
-                            Align2::LEFT_CENTER,
-                            tr,
-                            f_mono(10.5),
-                            TEXT_SOFT,
+
+                        let mut reannounce_one = false;
+                        let mut reannounce_all = false;
+                        let mut copy_url = false;
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(206.0);
+                            if button_sized(
+                                ui,
+                                "Reannounce This Tracker",
+                                Some(Icon::Refresh),
+                                ButtonKind::Ghost,
+                                true,
+                                26.0,
+                                12.0,
+                                196.0,
+                            )
+                            .clicked()
+                            {
+                                reannounce_one = true;
+                                ui.close();
+                            }
+                            if button_sized(
+                                ui,
+                                "Reannounce All Trackers",
+                                Some(Icon::Refresh),
+                                ButtonKind::Ghost,
+                                true,
+                                26.0,
+                                12.0,
+                                196.0,
+                            )
+                            .clicked()
+                            {
+                                reannounce_all = true;
+                                ui.close();
+                            }
+                            if button_sized(
+                                ui,
+                                "Copy Tracker URL",
+                                Some(Icon::Copy),
+                                ButtonKind::Ghost,
+                                true,
+                                26.0,
+                                12.0,
+                                196.0,
+                            )
+                            .clicked()
+                            {
+                                copy_url = true;
+                                ui.close();
+                            }
+                        });
+                        if reannounce_one {
+                            actions.push(UiAction::ReannounceTrackers {
+                                ids: vec![t.id],
+                                tracker: Some(row.url.clone()),
+                            });
+                        } else if reannounce_all {
+                            actions.push(UiAction::ReannounceTrackers {
+                                ids: vec![t.id],
+                                tracker: None,
+                            });
+                        }
+                        if copy_url {
+                            ui.ctx().copy_text(row.url.clone());
+                        }
+                        if cr.hovered() {
+                            let _ = cr.on_hover_text("Copy tracker URL");
+                        } else {
+                            let mut tip = format!(
+                                "{}\nStatus: {}\nSeeds: {}\nPeers: {}\nSupplied: {}\nNext announce: {}",
+                                row.url,
+                                tracker_status_label(row.status),
+                                format_tracker_count(row.seeds),
+                                format_tracker_count(row.peers),
+                                format_tracker_count(row.peers_returned),
+                                format_tracker_next(now, row.next_announce_unix),
+                            );
+                            if let Some(done) = row.downloaded {
+                                tip.push_str(&format!("\nCompleted: {done}"));
+                            }
+                            if let Some(interval) = row.interval_secs {
+                                tip.push_str(&format!("\nTimer: every {interval}s"));
+                            }
+                            if let Some(success) = row.last_success_unix {
+                                tip.push_str(&format!(
+                                    "\nLast success: {}",
+                                    format_ago(Some(success))
+                                ));
+                            }
+                            if let Some(err) = error {
+                                tip.push_str(&format!("\nLast error: {err}"));
+                            }
+                            tip.push_str("\nRight-click to reannounce");
+                            let _ = resp.on_hover_text(tip);
+                        }
+                        pr.line_segment(
+                            [
+                                Pos2::new(row_rect.left(), row_rect.bottom() - 0.5),
+                                Pos2::new(row_rect.right(), row_rect.bottom() - 0.5),
+                            ],
+                            Stroke::new(1.0, fade(BORDER, 90)),
                         );
                     }
                     ui.add_space(2.0);
@@ -2348,22 +3355,9 @@ fn detail_trackers(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
     );
 }
 
-fn dot_color_for_tracker(url: &str) -> Color32 {
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("udp://") {
-        TEAL
-    } else if lower.starts_with("https://") {
-        GREEN
-    } else if lower.starts_with("http://") {
-        YELLOW
-    } else {
-        FAINT
-    }
-}
-
 fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
     let p = ui.painter().clone();
-    panel_bg(&p, rect, PANEL3, BORDER_SOFT, 6);
+    panel_bg(&p, rect, PANEL3, BORDER, 6);
     let inner = rect.shrink2(Vec2::new(14.0, 8.0));
     let header_h = 20.0;
     let size_w = 92.0;
@@ -2380,41 +3374,41 @@ fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
         Pos2::new(inner.right() - inc_w, inner.top()),
         Pos2::new(inner.right(), inner.top() + header_h),
     );
-    let hf = f_semi(9.5);
+    let hf = f_mono(9.0);
     p.text(
         Pos2::new(inner.left(), inner.top() + header_h * 0.5),
         Align2::LEFT_CENTER,
         "#",
         hf.clone(),
-        FAINT,
+        MUTED,
     );
     p.text(
         Pos2::new(name_r.left(), name_r.center().y),
         Align2::LEFT_CENTER,
         "NAME",
         hf.clone(),
-        FAINT,
+        MUTED,
     );
     p.text(
         Pos2::new(size_r.right() - 8.0, size_r.center().y),
         Align2::RIGHT_CENTER,
         "SIZE",
         hf.clone(),
-        FAINT,
+        MUTED,
     );
     p.text(
         Pos2::new(inc_r.right(), inc_r.center().y),
         Align2::RIGHT_CENTER,
         "STATUS",
         hf,
-        FAINT,
+        MUTED,
     );
     p.line_segment(
         [
             Pos2::new(inner.left(), inner.top() + header_h + 0.5),
             Pos2::new(inner.right(), inner.top() + header_h + 0.5),
         ],
-        Stroke::new(1.0, BORDER_SOFT),
+        Stroke::new(1.0, fade(BORDER, 150)),
     );
     let list = Rect::from_min_max(
         Pos2::new(inner.left(), inner.top() + header_h + 2.0),
@@ -2489,11 +3483,81 @@ fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
                                 Pos2::new(row.left(), row.bottom() - 0.5),
                                 Pos2::new(row.right(), row.bottom() - 0.5),
                             ],
-                            Stroke::new(1.0, fade(BORDER_SOFT, 120)),
+                            Stroke::new(1.0, fade(BORDER, 90)),
                         );
                     }
                     ui.add_space(2.0);
                 });
         },
     );
+}
+
+#[cfg(test)]
+mod tracker_ui_tests {
+    use super::{
+        format_tracker_count, format_tracker_next, tracker_count_color, tracker_next_color,
+        tracker_status_color, tracker_status_label, TrackerCols,
+    };
+    use crate::TrackerStatusUi;
+    use crate::theme::{FAINT, GREEN, MUTED, RED, TEXT_SOFT, YELLOW};
+    use eframe::egui::{Pos2, Rect, Vec2};
+
+    #[test]
+    fn tracker_status_labels_and_colors() {
+        assert_eq!(tracker_status_label(TrackerStatusUi::Idle), "Waiting");
+        assert_eq!(tracker_status_label(TrackerStatusUi::Announcing), "Checking…");
+        assert_eq!(tracker_status_label(TrackerStatusUi::Working), "Working");
+        assert_eq!(tracker_status_label(TrackerStatusUi::Error), "Error");
+        assert_eq!(tracker_status_color(TrackerStatusUi::Idle), FAINT);
+        assert_eq!(tracker_status_color(TrackerStatusUi::Announcing), YELLOW);
+        assert_eq!(tracker_status_color(TrackerStatusUi::Working), GREEN);
+        assert_eq!(tracker_status_color(TrackerStatusUi::Error), RED);
+    }
+
+    #[test]
+    fn tracker_counts_show_unknown_as_dash() {
+        assert_eq!(format_tracker_count(Some(0)), "0");
+        assert_eq!(format_tracker_count(Some(42)), "42");
+        assert_eq!(format_tracker_count(None), "—");
+        assert_eq!(tracker_count_color(Some(7), GREEN), GREEN);
+        assert_eq!(tracker_count_color(Some(0), GREEN), MUTED);
+        assert_eq!(tracker_count_color(None, GREEN), FAINT);
+    }
+
+    #[test]
+    fn tracker_next_formats_auto_reannounce_countdown() {
+        let now = 1_000_000u64;
+        assert_eq!(format_tracker_next(now, None), "—");
+        assert_eq!(format_tracker_next(now, Some(now)), "now");
+        assert_eq!(format_tracker_next(now, Some(now - 5)), "now");
+        assert_eq!(format_tracker_next(now, Some(now + 12)), "in 12s");
+        assert_eq!(format_tracker_next(now, Some(now + 59)), "in 59s");
+        assert_eq!(format_tracker_next(now, Some(now + 60)), "in 1m");
+        assert_eq!(format_tracker_next(now, Some(now + 4 * 60 + 40)), "in 4m");
+        assert_eq!(format_tracker_next(now, Some(now + 3_600)), "in 1h");
+        assert_eq!(format_tracker_next(now, Some(now + 3_900)), "in 1h 5m");
+        assert_eq!(format_tracker_next(now, Some(now + 2 * 86_400)), "in 2d");
+        assert_eq!(tracker_next_color(now, Some(now)), YELLOW);
+        assert_eq!(tracker_next_color(now, Some(now + 10)), TEXT_SOFT);
+        assert_eq!(tracker_next_color(now, None), FAINT);
+    }
+
+    #[test]
+    fn tracker_columns_fit_narrow_detail_width() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(880.0, 26.0));
+        let cols = TrackerCols::new(rect);
+        assert!((cols.url.left() - 16.0).abs() < 0.01);
+        assert!(cols.url.right() <= cols.status.left());
+        assert!(cols.status.right() <= cols.seeds.left());
+        assert!(cols.seeds.right() <= cols.peers.left());
+        assert!(cols.peers.right() <= cols.supplied.left());
+        assert!(cols.supplied.right() <= cols.next.left());
+        assert!(cols.next.right() <= cols.copy.left());
+        assert!((cols.copy.right() - 880.0).abs() < 0.01);
+        assert!(cols.url.width() >= 400.0);
+        assert!(cols.seeds.width() >= 40.0);
+        assert!(cols.peers.width() >= 40.0);
+        assert!(cols.next.width() >= 70.0);
+        assert!(cols.copy.width() >= 20.0);
+    }
 }

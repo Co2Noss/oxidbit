@@ -336,6 +336,8 @@ pub(crate) fn settings_view(
                         ui.set_width(right_w);
                         trackers_card(ui, state);
                         ui.add_space(10.0);
+                        crate::updates::updates_card(ui, version, &model.update, actions);
+                        ui.add_space(10.0);
                         windows_card(ui, model, state, actions);
                         ui.add_space(10.0);
                         about_card(ui, version, model);
@@ -353,7 +355,13 @@ pub(crate) fn settings_view(
         });
 }
 
-fn settings_card(ui: &mut Ui, icon: Icon, color: Color32, title: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn settings_card(
+    ui: &mut Ui,
+    icon: Icon,
+    color: Color32,
+    title: &str,
+    add: impl FnOnce(&mut Ui),
+) {
     Frame::NONE
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
@@ -802,14 +810,14 @@ fn switch_row(ui: &mut Ui, width: f32, title: &str, desc: &str, value: &mut bool
 
     let track = if on {
         if hovered {
-            Color32::from_rgb(33, 134, 128)
+            Color32::from_rgb(255, 106, 38)
         } else {
-            TEAL_DIM
+            ACCENT
         }
     } else if hovered {
-        Color32::from_rgb(32, 47, 62)
+        PANEL2
     } else {
-        Color32::from_rgb(25, 38, 51)
+        PANEL
     };
     p.rect_filled(sw, CornerRadius::same(10), track);
     if !on {
@@ -828,11 +836,7 @@ fn switch_row(ui: &mut Ui, width: f32, title: &str, desc: &str, value: &mut bool
     p.circle_filled(
         Pos2::new(kx, sw.center().y),
         7.0,
-        if on {
-            Color32::from_rgb(235, 255, 252)
-        } else {
-            TEXT_SOFT
-        },
+        if on { WHITE } else { TEXT_SOFT },
     );
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

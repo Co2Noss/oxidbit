@@ -1,17 +1,48 @@
 name: Windows build
 
+# Builds and tests every push and manual run on GitHub-hosted runners.
+#
+# Releases are published ONLY when explicitly requested:
+#   * push a tag named v<Cargo.toml version> (for example v0.2.0), or
+#   * run this workflow manually on main with "release" checked.
+#
+# Existing releases are never overwritten: bump [workspace.package] version in
+# Cargo.toml before publishing another release, so installs see a new version.
+#
+# Installer asset name: OxidBit-Setup-<version>.exe (Inno Setup 6).
+# The in-app updater reads the latest stable GitHub Release and downloads that
+# asset. Portable oxidbit.exe is attached to the same release.
+
 on:
   push:
   workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish a GitHub Release for this commit'
+        required: false
+        type: boolean
+        default: false
+      tag:
+        description: 'Optional release tag; must be v<Cargo.toml version>'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark a newly created release as a pre-release'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Test and build oxidbit.exe
+    name: Test, build and package
     runs-on: windows-latest
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,6 +53,23 @@ jobs:
           toolchain: stable
           targets: x86_64-pc-windows-msvc
 
+      - name: Read workspace version
+        id: version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "Could not read the package version from Cargo.toml." >&2
+            exit 1
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Cargo.toml version '$version' must be numeric major.minor.patch for the installer and updater tag." >&2
+            exit 1
+          fi
+          v4="$(printf '%s' "$version" | awk -F. '{printf "%s.%s.%s.%s", ($1==""?"0":$1), ($2==""?"0":$2), ($3==""?"0":$3), ($4==""?"0":$4)}')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version4=$v4" >> "$GITHUB_OUTPUT"
+
       - name: Run tests
         run: cargo test --workspace --locked
 
@@ -31,49 +79,183 @@ jobs:
       - name: Run release smoke test
         run: .\target\release\oxidbit.exe --smoke --smoke-seconds=10
 
-      - name: Upload oxidbit.exe
+      - name: Install pinned Inno Setup compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $innoVersion = '6.7.4'
+          $innoUrl = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          $innoSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-$innoVersion.exe"
+          Invoke-WebRequest -Uri $innoUrl -OutFile $setup -UseBasicParsing
+          $actual = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $innoSha256) {
+            throw "Inno Setup SHA-256 mismatch: expected $innoSha256, got $actual"
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup6'
+          $proc = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=$dir" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) {
+            throw "Inno Setup install failed with exit code $($proc.ExitCode)"
+          }
+          $iscc = Join-Path $dir 'ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          & $env:ISCC '/Qp' "/DAppVersion=${{ steps.version.outputs.version }}" "/DAppVersion4=${{ steps.version.outputs.version4 }}" 'installer\oxidbit.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
+          }
+          $setup = "dist\OxidBit-Setup-${{ steps.version.outputs.version }}.exe"
+          if (-not (Test-Path $setup)) {
+            throw "Installer not found: $setup"
+          }
+          Write-Host "Built installer: $setup ($((Get-Item $setup).Length) bytes)"
+
+      - name: Smoke-test installer (silent per-user install and uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path "dist\OxidBit-Setup-${{ steps.version.outputs.version }}.exe").Path
+          $dir = Join-Path $env:RUNNER_TEMP 'OxidBitInstallTest'
+          $log = Join-Path $env:RUNNER_TEMP 'oxidbit-install.log'
+          if (Test-Path $dir) {
+            Remove-Item -Recurse -Force $dir
+          }
+          $proc = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/launch=0',"/DIR=$dir","/LOG=$log" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log }
+            throw "Installer failed with exit code $($proc.ExitCode)"
+          }
+          $exe = Join-Path $dir 'oxidbit.exe'
+          if (-not (Test-Path $exe)) {
+            throw "Installed oxidbit.exe not found in $dir"
+          }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed oxidbit.exe --version failed with exit code $LASTEXITCODE"
+          }
+          if (Get-Process -Name 'oxidbit' -ErrorAction SilentlyContinue) {
+            throw "Installer relaunched oxidbit.exe despite /launch=0"
+          }
+          $uninstaller = Join-Path $dir 'unins000.exe'
+          if (-not (Test-Path $uninstaller)) {
+            throw "Uninstaller not found in $dir"
+          }
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
+          if ($uninstall.ExitCode -ne 0) {
+            throw "Uninstaller failed with exit code $($uninstall.ExitCode)"
+          }
+          if (Test-Path $exe) {
+            throw "Uninstaller did not remove oxidbit.exe"
+          }
+
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item 'target\release\oxidbit.exe' 'release\oxidbit.exe'
+          Copy-Item "dist\OxidBit-Setup-${{ steps.version.outputs.version }}.exe" "release\OxidBit-Setup-${{ steps.version.outputs.version }}.exe"
+          Get-ChildItem release | Format-Table Name, Length
+
+      - name: Upload release assets artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oxidbit-windows-x64
-          path: target/release/oxidbit.exe
+          path: release/*
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: |
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release == true && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_PRERELEASE: ${{ inputs.prerelease }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download oxidbit.exe
+      - name: Download release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: oxidbit-windows-x64
           path: release
 
-      - name: Create GitHub Release
+      - name: Validate release tag and assets
+        id: release
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           if [[ -z "$version" ]]; then
             echo "Could not read the package version from Cargo.toml." >&2
             exit 1
           fi
-          tag="v${version}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            if gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq 'oxidbit.exe'; then
-              echo "Release $tag already has oxidbit.exe. Skipping."
-            else
-              gh release upload "$tag" release/oxidbit.exe
-            fi
-            exit 0
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Cargo.toml version '$version' must be numeric major.minor.patch for a release." >&2
+            exit 1
           fi
-          gh release create "$tag" release/oxidbit.exe --target "$GITHUB_SHA" --title "OxidBit $tag" --generate-notes
+          expected="v${version}"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            actual="$GITHUB_REF_NAME"
+          else
+            actual="${INPUT_TAG:-$expected}"
+          fi
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Release tag '$actual' does not match Cargo.toml version '$version' (expected '$expected')." >&2
+            echo "Bump [workspace.package] version, push it, then release." >&2
+            exit 1
+          fi
+          if gh release view "$expected" >/dev/null 2>&1; then
+            echo "Release $expected already exists. Bump [workspace.package] version in Cargo.toml before publishing another release." >&2
+            exit 1
+          fi
+          remote_tags="$(git ls-remote --tags origin "refs/tags/${expected}*" || true)"
+          tag_sha="$(printf '%s\n' "$remote_tags" | awk -v peeled="refs/tags/${expected}^{}" -v direct="refs/tags/${expected}" '$2 == peeled { peeled_sha = $1 } $2 == direct { direct_sha = $1 } END { print (peeled_sha != "" ? peeled_sha : direct_sha) }')"
+          head_sha="$(git rev-parse HEAD)"
+          if [[ -n "$tag_sha" && "$tag_sha" != "$head_sha" ]]; then
+            echo "Tag $expected already exists at commit $tag_sha, not $head_sha. Bump [workspace.package] version in Cargo.toml before publishing a new release." >&2
+            exit 1
+          fi
+          for file in "release/oxidbit.exe" "release/OxidBit-Setup-${version}.exe"; do
+            if [[ ! -f "$file" ]]; then
+              echo "Missing release asset: $file" >&2
+              exit 1
+            fi
+          done
+          echo "tag=$expected" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          assets=("release/oxidbit.exe" "release/OxidBit-Setup-${VERSION}.exe")
+          extra=()
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            extra+=(--target "$GITHUB_SHA")
+          fi
+          if [[ "${INPUT_PRERELEASE:-false}" == "true" ]]; then
+            extra+=(--prerelease)
+          fi
+          gh release create "$TAG" "${assets[@]}" "${extra[@]}" --title "OxidBit ${TAG}" --generate-notes
+          gh release view "$TAG" --json url,isPrerelease,assets --jq '{url, isPrerelease, assets: [.assets[].name]}'
