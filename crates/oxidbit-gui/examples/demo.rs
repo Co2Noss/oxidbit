@@ -715,7 +715,7 @@ fn next_minor_version(current: &str) -> String {
     let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
     match (major, minor) {
         (Some(major), Some(minor)) => format!("{}.{}.0", major, minor.saturating_add(1)),
-        _ => "0.2.0".to_owned(),
+        _ => env!("CARGO_PKG_VERSION").to_owned(),
     }
 }
 
