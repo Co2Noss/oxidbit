@@ -2,13 +2,18 @@
 name = "oxidbit-platform"
 version.workspace = true
 edition = "2024"
-description = "Windows platform integration for OxidBit (paths, registry handlers, file pickers, single instance)"
+description = "Platform integration for OxidBit (paths, shell handlers, file pickers, single instance)"
 license = "MIT"
 
 [dependencies]
 rfd = "0.15"
 thiserror = "2"
-winreg = "0.55"
+
+# rfd uses ashpd on Linux/BSD; load Wayland at runtime (dlopen) instead of
+# linking it so builds do not need libwayland development packages installed.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+wayland-sys = { version = "0.31", default-features = false, features = ["dlopen"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

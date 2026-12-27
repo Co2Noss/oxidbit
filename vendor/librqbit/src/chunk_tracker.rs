@@ -672,6 +672,51 @@ mod tests {
         assert!(ct.queue_pieces[2]);
     }
 
+    #[test]
+    fn test_iter_queued_pieces_follows_file_priority_order() {
+        let piece_len = CHUNK_SIZE * 2;
+        let l = Lengths::new(piece_len as u64 * 4, piece_len).unwrap();
+        let files = vec![
+            FileInfo {
+                relative_filename: "a".into(),
+                offset_in_torrent: 0,
+                piece_range: 0..2,
+                len: piece_len as u64 * 2,
+                attrs: Default::default(),
+            },
+            FileInfo {
+                relative_filename: "b".into(),
+                offset_in_torrent: piece_len as u64 * 2,
+                piece_range: 2..4,
+                len: piece_len as u64 * 2,
+                attrs: Default::default(),
+            },
+        ];
+        let bf_len = l.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        selected.get_mut(0..4).unwrap().fill(true);
+        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
+        let queued = |ct: &ChunkTracker, order: &[usize]| -> Vec<usize> {
+            let order = order.to_vec();
+            ct.iter_queued_pieces(&order, &files)
+                .map(|p| p.get() as usize)
+                .collect()
+        };
+        assert_eq!(queued(&ct, &[0, 1]), vec![0, 1, 2, 3]);
+        // The highest-priority file's pieces are queued before lower-priority files.
+        assert_eq!(queued(&ct, &[1, 0]), vec![2, 3, 0, 1]);
+        // Reordering at runtime takes effect on the next pick without touching the queue.
+        assert_eq!(queued(&ct, &[0, 1]), vec![0, 1, 2, 3]);
+        // A DoNotDownload file is removed from the selection and never queued.
+        ct.update_only_files(&files, &HashSet::from_iter([1]))
+            .unwrap();
+        assert_eq!(queued(&ct, &[0, 1]), vec![2, 3]);
+        ct.update_only_files(&files, &HashSet::from_iter([0, 1]))
+            .unwrap();
+        assert_eq!(queued(&ct, &[1, 0]), vec![2, 3, 0, 1]);
+    }
+
     // Between its last chunk arriving and its hash passing, a piece is neither queued,
     // in-flight nor have. update_only_files() sees "selected and not have" and queues it,
     // and the hash then passes: without this, the piece is have AND queued, and the next

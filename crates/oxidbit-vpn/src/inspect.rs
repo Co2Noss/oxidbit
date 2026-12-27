@@ -1,8 +1,10 @@
-//! Live Windows adapter, route, and DNS inspection plus pure classification helpers.
+//! Live adapter, route, and DNS inspection plus pure classification helpers.
+//!
+//! On Windows the snapshot comes directly from the IP Helper API
+//! (`GetAdaptersAddresses`, `GetIpForwardTable2`, `GetIpInterfaceEntry`).
+//! No PowerShell process or other helper is started for VPN checks.
 
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde_json::Value;
 
 use crate::types::{AdapterInfo, DefaultRoute, VpnError};
 
@@ -163,174 +165,6 @@ pub(crate) fn make_adapter(
     }
 }
 
-fn json_u32(v: &Value, key: &str) -> Option<u32> {
-    let value = v.get(key)?;
-    if let Some(n) = value.as_u64() {
-        return u32::try_from(n).ok();
-    }
-    if let Some(n) = value.as_i64() {
-        return u32::try_from(n.max(0)).ok();
-    }
-    value.as_str().and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-fn json_string(v: &Value, key: &str) -> String {
-    match v.get(key) {
-        Some(Value::String(s)) => s.trim().to_owned(),
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn json_string_list(v: &Value, key: &str) -> Vec<String> {
-    let Some(value) = v.get(key) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut push = |s: String| {
-        let s = s.trim().to_owned();
-        if !s.is_empty() && !out.contains(&s) {
-            out.push(s);
-        }
-    };
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                match item {
-                    Value::String(s) => push(s.clone()),
-                    Value::Number(n) => push(n.to_string()),
-                    _ => {}
-                }
-            }
-        }
-        Value::String(s) => push(s.clone()),
-        _ => {}
-    }
-    out
-}
-
-/// `ConvertTo-Json` can collapse a one-element array into an object/string.
-fn lenient_array<'a>(v: Option<&'a Value>) -> Vec<&'a Value> {
-    match v {
-        Some(Value::Array(items)) => items.iter().collect(),
-        Some(Value::Object(_)) => vec![v.unwrap()],
-        _ => Vec::new(),
-    }
-}
-
-/// Parse the JSON printed by the snapshot PowerShell script.
-pub(crate) fn parse_snapshot_json(
-    text: &str,
-) -> Result<(Vec<AdapterInfo>, Vec<DefaultRoute>), VpnError> {
-    let cleaned = text.trim().trim_start_matches('\u{feff}');
-    let start = cleaned.find('{').ok_or_else(|| {
-        VpnError::Inspect(format!(
-            "unexpected network snapshot output: {}",
-            snippet(cleaned)
-        ))
-    })?;
-    let end = cleaned.rfind('}').ok_or_else(|| {
-        VpnError::Inspect(format!(
-            "incomplete network snapshot output: {}",
-            snippet(cleaned)
-        ))
-    })?;
-    if end < start {
-        return Err(VpnError::Inspect(
-            "malformed network snapshot output".to_string(),
-        ));
-    }
-    let root: Value = serde_json::from_str(&cleaned[start..=end])
-        .map_err(|e| VpnError::Inspect(format!("cannot parse network snapshot JSON: {e}")))?;
-
-    let mut adapters = Vec::new();
-    for item in lenient_array(root.get("adapters")) {
-        if !item.is_object() {
-            continue;
-        }
-        let name = json_string(item, "name");
-        let description = json_string(item, "description");
-        let if_index = json_u32(item, "if_index").unwrap_or(0);
-        if if_index == 0 && name.is_empty() {
-            continue;
-        }
-        let status = json_string(item, "status");
-        let ipv4 = json_string_list(item, "ipv4");
-        let ipv6 = json_string_list(item, "ipv6");
-        let dns = json_string_list(item, "dns");
-        let metric = json_u32(item, "interface_metric");
-        adapters.push(make_adapter(
-            name,
-            description,
-            if_index,
-            status,
-            ipv4,
-            ipv6,
-            dns,
-            metric,
-        ));
-    }
-
-    let mut routes = Vec::new();
-    for item in lenient_array(root.get("default_routes")) {
-        if !item.is_object() {
-            continue;
-        }
-        let interface_metric = json_u32(item, "interface_metric").unwrap_or(0);
-        let route_metric = json_u32(item, "route_metric").unwrap_or(0);
-        let effective_metric = json_u32(item, "effective_metric")
-            .unwrap_or_else(|| route_metric.saturating_add(interface_metric));
-        routes.push(DefaultRoute {
-            interface_index: json_u32(item, "interface_index").unwrap_or(0),
-            interface_alias: json_string(item, "interface_alias"),
-            next_hop: json_string(item, "next_hop"),
-            route_metric,
-            interface_metric,
-            effective_metric,
-        });
-    }
-    // Stable best-first ordering: lowest effective metric wins.
-    routes.sort_by_key(|r| r.effective_metric);
-    Ok((adapters, routes))
-}
-
-fn snippet(s: &str) -> String {
-    let mut out: String = s.chars().take(200).collect();
-    if s.chars().count() > 200 {
-        out.push('…');
-    }
-    out.replace(['\r', '\n'], " ")
-}
-
-#[cfg(windows)]
-const SNAPSHOT_SCRIPT: &str = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$metrics = @{}
-Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $metrics[[int]$_.InterfaceIndex] = [int]$_.InterfaceMetric }
-$dnsMap = @{}
-# Get-DnsClientServerAddress has InterfaceIndex, not the ifIndex alias.
-Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $dnsMap[[int]$_.InterfaceIndex] = @($_.ServerAddresses | Where-Object { $_ }) }
-$adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object {
-  $idx = [int]$_.InterfaceIndex
-  $v4 = @(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.AddressState -ne 'Tentative' } | ForEach-Object { [string]$_.IPAddress })
-  $v6 = @(Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.AddressState -ne 'Tentative' -and $_.IPAddress -notlike 'fe80*' } | ForEach-Object { [string]$_.IPAddress })
-  $dns = @()
-  if ($dnsMap.ContainsKey($idx)) { $dns = @($dnsMap[$idx]) }
-  $metric = $null
-  if ($metrics.ContainsKey($idx)) { $metric = [int]$metrics[$idx] }
-  [pscustomobject]@{ name = [string]$_.Name; description = [string]$_.InterfaceDescription; if_index = $idx; status = [string]$_.Status; ipv4 = $v4; ipv6 = $v6; dns = $dns; interface_metric = $metric }
-})
-$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object {
-  $idx = [int]$_.InterfaceIndex
-  $im = 0
-  if ($metrics.ContainsKey($idx)) { $im = [int]$metrics[$idx] }
-  $rm = [int]$_.RouteMetric
-  [pscustomobject]@{ interface_index = $idx; interface_alias = [string]$_.InterfaceAlias; next_hop = [string]$_.NextHop; route_metric = $rm; interface_metric = $im; effective_metric = ($rm + $im) }
-})
-[pscustomobject]@{ adapters = $adapters; default_routes = $routes } | ConvertTo-Json -Depth 5 -Compress
-"#;
-
 /// Snapshot of live adapter and default-route state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NetworkSnapshot {
@@ -338,276 +172,293 @@ pub(crate) struct NetworkSnapshot {
     pub default_routes: Vec<DefaultRoute>,
 }
 
-/// Persistent, hidden PowerShell helper for fast repeated network snapshots.
-///
-/// Starting PowerShell and autoloading the NetAdapter/NetTCPIP modules costs
-/// about 3.5 seconds per call. The helper is started once, keeps those modules
-/// loaded, and answers each `SNAP` request with the same JSON snapshot in a
-/// fraction of a second. If the helper dies or wedges, it is killed and the
-/// error is returned; the gate fails closed and the next poll starts a new one.
 #[cfg(windows)]
-mod ps_helper {
-    use super::{SNAPSHOT_SCRIPT, snippet};
-    use std::process::Stdio;
-    use std::sync::OnceLock;
-    use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-    use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-    use tokio::sync::Mutex;
+mod win {
+    use std::ffi::c_void;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use crate::types::VpnError;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR, WIN32_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+        GetIpForwardTable2, GetIpInterfaceEntry, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+        MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, IpDadStateTentative, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+        SOCKADDR_INET,
+    };
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const READY_MARK: &str = "OXIDBIT_HELPER_READY";
-    const BEGIN_MARK: &str = "OXIDBIT_SNAPSHOT_BEGIN";
-    const END_MARK: &str = "OXIDBIT_SNAPSHOT_END";
-    const QUERY: &str = "SNAP";
-    const READY_TIMEOUT: Duration = Duration::from_secs(10);
-    const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-    const LOCK_TIMEOUT: Duration = Duration::from_secs(12);
+    use super::{NetworkSnapshot, make_adapter};
+    use crate::types::{AdapterInfo, DefaultRoute, VpnError};
 
-    struct Helper {
-        child: Child,
-        stdin: ChildStdin,
-        lines: Lines<BufReader<ChildStdout>>,
+    fn win_error(code: u32) -> String {
+        let io_err = std::io::Error::from_raw_os_error(code as i32);
+        format!("Windows error {code}: {io_err}")
     }
 
-    static HELPER: OnceLock<Mutex<Option<Helper>>> = OnceLock::new();
-
-    fn helper_script() -> String {
-        format!(
-            "$ErrorActionPreference = 'SilentlyContinue'\n\
-$ProgressPreference = 'SilentlyContinue'\n\
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
-$snap = {{\n{SNAPSHOT_SCRIPT}\n}}\n\
-[Console]::Out.WriteLine('{READY_MARK}')\n\
-[Console]::Out.Flush()\n\
-while ($true) {{\n\
-  $line = [Console]::In.ReadLine()\n\
-  if ($null -eq $line) {{ break }}\n\
-  if ($line.Trim() -ne '{QUERY}') {{ continue }}\n\
-  try {{\n\
-    $json = & $snap\n\
-    if ($null -eq $json) {{ $json = '{{}}' }}\n\
-    [Console]::Out.WriteLine('{BEGIN_MARK}')\n\
-    [Console]::Out.WriteLine([string]$json)\n\
-    [Console]::Out.WriteLine('{END_MARK}')\n\
-  }} catch {{\n\
-    [Console]::Out.WriteLine('{BEGIN_MARK}')\n\
-    [Console]::Out.WriteLine('OXIDBIT_HELPER_ERROR ' + $_.Exception.Message)\n\
-    [Console]::Out.WriteLine('{END_MARK}')\n\
-  }}\n\
-  [Console]::Out.Flush()\n\
-}}\n"
-        )
-    }
-
-    /// Base64 of the UTF-16LE encoding of `text`, which `-EncodedCommand` expects.
-    fn base64_utf16le(text: &str) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((n >> 18) & 63) as usize] as char);
-            out.push(TABLE[((n >> 12) & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                TABLE[((n >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                TABLE[(n & 63) as usize] as char
-            } else {
-                '='
-            });
+    /// Copy a NUL-terminated UTF-16 string from a Win32 pointer.
+    fn wide_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
         }
-        out
+        let mut len = 0usize;
+        // SAFETY: the pointer comes from a Windows API buffer that ends with a
+        // NUL code unit. Cap the scan so a missing terminator cannot run away.
+        unsafe {
+            while len < 32_768 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            String::from_utf16_lossy(slice).trim().to_owned()
+        }
     }
 
-    impl Helper {
-        async fn spawn() -> Result<Self, String> {
-            let encoded = base64_utf16le(&helper_script());
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                &encoded,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .kill_on_drop(true);
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("cannot start PowerShell: {e}"))?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| "PowerShell stdin unavailable".to_string())?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "PowerShell stdout unavailable".to_string())?;
-            let mut lines = BufReader::new(stdout).lines();
-            let ready = tokio::time::timeout(READY_TIMEOUT, async {
-                loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) => {
-                            if line.trim() == READY_MARK {
-                                return Ok(());
+    fn push_unique(list: &mut Vec<String>, value: String) {
+        if !value.is_empty() && !list.contains(&value) {
+            list.push(value);
+        }
+    }
+
+    fn is_ipv6_link_local(addr: &Ipv6Addr) -> bool {
+        (addr.segments()[0] & 0xffc0) == 0xfe80
+    }
+
+    /// Convert a `SOCKADDR` of either IP family to an `IpAddr`.
+    pub(super) fn sockaddr_to_ip(sock: *const SOCKADDR, len: i32) -> Option<IpAddr> {
+        if sock.is_null() || len < 2 {
+            return None;
+        }
+        let family = unsafe { (*sock).sa_family };
+        match family {
+            AF_INET if (len as usize) >= std::mem::size_of::<SOCKADDR_IN>() => {
+                let sin = unsafe { &*(sock as *const SOCKADDR_IN) };
+                // s_addr is stored in network byte order (memory bytes in order).
+                let bits = unsafe { sin.sin_addr.S_un.S_addr }.to_be();
+                Some(IpAddr::V4(Ipv4Addr::from(bits)))
+            }
+            AF_INET6 if (len as usize) >= std::mem::size_of::<SOCKADDR_IN6>() => {
+                let sin6 = unsafe { &*(sock as *const SOCKADDR_IN6) };
+                let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Convert a `SOCKADDR_INET` union used by route-table rows to an `IpAddr`.
+    pub(super) fn sockaddr_inet_to_ip(addr: &SOCKADDR_INET) -> Option<IpAddr> {
+        let family = unsafe { addr.si_family };
+        match family {
+            AF_INET => {
+                let v4 = unsafe { addr.Ipv4 };
+                let bits = unsafe { v4.sin_addr.S_un.S_addr }.to_be();
+                Some(IpAddr::V4(Ipv4Addr::from(bits)))
+            }
+            AF_INET6 => {
+                let v6 = unsafe { addr.Ipv6 };
+                let bytes = unsafe { v6.sin6_addr.u.Byte };
+                Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+            }
+            _ => None,
+        }
+    }
+
+    /// IPv4 interface metric for an interface, or `None` when Windows has no
+    /// IPv4 entry for it (for example a disconnected adapter).
+    fn ipv4_interface_metric(if_index: u32, luid: NET_LUID_LH) -> Option<u32> {
+        let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        row.Family = AF_INET;
+        row.InterfaceLuid = luid;
+        row.InterfaceIndex = if_index;
+        let status = unsafe { GetIpInterfaceEntry(&mut row) };
+        if status == NO_ERROR {
+            Some(row.Metric)
+        } else {
+            None
+        }
+    }
+
+    fn fetch_adapters() -> Result<Vec<AdapterInfo>, VpnError> {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+        let mut size: u32 = 16 * 1024;
+        for _ in 0..4 {
+            // u64 elements give the 8-byte alignment the adapter structs need.
+            let mut buffer: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
+            let ptr = buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+            let status = unsafe {
+                GetAdaptersAddresses(
+                    AF_UNSPEC as u32,
+                    flags,
+                    std::ptr::null(),
+                    ptr,
+                    &mut size,
+                )
+            };
+            if status == ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            if status != NO_ERROR {
+                return Err(VpnError::Inspect(format!(
+                    "GetAdaptersAddresses failed ({}).",
+                    win_error(status)
+                )));
+            }
+
+            let mut adapters = Vec::new();
+            let mut current = ptr as *const IP_ADAPTER_ADDRESSES_LH;
+            while !current.is_null() {
+                // SAFETY: `current` points into the buffer filled by Windows.
+                let adapter = unsafe { &*current };
+                current = adapter.Next;
+                if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                    continue;
+                }
+                let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+                let name = wide_to_string(adapter.FriendlyName);
+                let description = wide_to_string(adapter.Description);
+                if if_index == 0 && name.is_empty() {
+                    continue;
+                }
+
+                let status_label = if adapter.OperStatus == IfOperStatusUp {
+                    "Up"
+                } else {
+                    "Disconnected"
+                };
+
+                let mut ipv4 = Vec::new();
+                let mut ipv6 = Vec::new();
+                let mut unicast = adapter.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let entry = unsafe { &*unicast };
+                    unicast = entry.Next;
+                    if entry.DadState == IpDadStateTentative {
+                        continue;
+                    }
+                    let sock = entry.Address.lpSockaddr;
+                    let sock_len = entry.Address.iSockaddrLength;
+                    match sockaddr_to_ip(sock, sock_len) {
+                        Some(IpAddr::V4(v4)) => push_unique(&mut ipv4, v4.to_string()),
+                        Some(IpAddr::V6(v6)) => {
+                            if !is_ipv6_link_local(&v6) {
+                                push_unique(&mut ipv6, v6.to_string());
                             }
                         }
-                        Ok(None) => {
-                            return Err(
-                                "PowerShell network helper exited before it was ready".to_string()
-                            );
-                        }
-                        Err(e) => {
-                            return Err(format!(
-                                "cannot read PowerShell network helper output: {e}"
-                            ));
-                        }
+                        None => {}
                     }
                 }
-            })
-            .await;
-            match ready {
-                Ok(Ok(())) => Ok(Self {
-                    child,
-                    stdin,
-                    lines,
-                }),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err("PowerShell network helper did not become ready in time".to_string()),
-            }
-        }
 
-        async fn query(&mut self) -> Result<String, String> {
-            self.stdin
-                .write_all(format!("{QUERY}\n").as_bytes())
-                .await
-                .map_err(|e| {
-                    format!("cannot send a request to the PowerShell network helper: {e}")
-                })?;
-            self.stdin
-                .flush()
-                .await
-                .map_err(|e| format!("cannot flush the PowerShell network helper request: {e}"))?;
-            let read =
-                tokio::time::timeout(QUERY_TIMEOUT, async {
-                    loop {
-                        match self.lines.next_line().await {
-                            Ok(Some(line)) => {
-                                if line.trim() == BEGIN_MARK {
-                                    break;
-                                }
-                            }
-                            Ok(None) => {
-                                return Err("PowerShell network helper exited during a snapshot"
-                                    .to_string());
-                            }
-                            Err(e) => {
-                                return Err(format!(
-                                    "cannot read PowerShell network helper output: {e}"
-                                ));
-                            }
-                        }
-                    }
-                    let mut body = Vec::new();
-                    loop {
-                        match self.lines.next_line().await {
-                            Ok(Some(line)) => {
-                                if line.trim() == END_MARK {
-                                    break;
-                                }
-                                body.push(line);
-                            }
-                            Ok(None) => {
-                                return Err("PowerShell network helper exited during a snapshot"
-                                    .to_string());
-                            }
-                            Err(e) => {
-                                return Err(format!(
-                                    "cannot read PowerShell network helper output: {e}"
-                                ));
-                            }
-                        }
-                    }
-                    Ok(body.join("\n"))
-                })
-                .await;
-            match read {
-                Ok(Ok(body)) => {
-                    if let Some(rest) = body.trim().strip_prefix("OXIDBIT_HELPER_ERROR ") {
-                        Err(format!(
-                            "PowerShell network helper error: {}",
-                            snippet(rest.trim())
-                        ))
-                    } else {
-                        Ok(body)
+                let mut dns = Vec::new();
+                let mut server = adapter.FirstDnsServerAddress;
+                while !server.is_null() {
+                    let entry = unsafe { &*server };
+                    server = entry.Next;
+                    let sock = entry.Address.lpSockaddr;
+                    let sock_len = entry.Address.iSockaddrLength;
+                    if let Some(IpAddr::V4(v4)) = sockaddr_to_ip(sock, sock_len) {
+                        push_unique(&mut dns, v4.to_string());
                     }
                 }
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(
-                    "PowerShell network helper timed out while inspecting the network".to_string(),
-                ),
+
+                let advertised_metric = adapter.Ipv4Metric;
+                let interface_metric = ipv4_interface_metric(if_index, adapter.Luid)
+                    .or((advertised_metric != 0).then_some(advertised_metric));
+
+                adapters.push(make_adapter(
+                    name,
+                    description,
+                    if_index,
+                    status_label.to_string(),
+                    ipv4,
+                    ipv6,
+                    dns,
+                    interface_metric,
+                ));
             }
+            return Ok(adapters);
         }
+        Err(VpnError::Inspect(
+            "GetAdaptersAddresses kept reporting a buffer overflow.".to_string(),
+        ))
     }
 
-    pub(super) async fn snapshot_json() -> Result<String, VpnError> {
-        let cell = HELPER.get_or_init(|| Mutex::new(None));
-        let mut guard = match tokio::time::timeout(LOCK_TIMEOUT, cell.lock()).await {
-            Ok(guard) => guard,
-            Err(_) => return Err(VpnError::Inspect("network inspector is busy".to_string())),
-        };
-        let mut helper = match guard.take() {
-            Some(helper) => helper,
-            None => Helper::spawn().await.map_err(VpnError::Inspect)?,
-        };
-        match helper.query().await {
-            Ok(json) => {
-                *guard = Some(helper);
-                Ok(json)
-            }
-            Err(err) => {
-                // Kill the dead or wedged helper. The next poll starts a new one.
-                let _ = helper.child.kill().await;
-                Err(VpnError::Inspect(err))
-            }
+    fn fetch_default_routes(adapters: &[AdapterInfo]) -> Result<Vec<DefaultRoute>, VpnError> {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        let status: WIN32_ERROR = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+        if status != NO_ERROR || table.is_null() {
+            return Err(VpnError::Inspect(format!(
+                "GetIpForwardTable2 failed ({}).",
+                win_error(status)
+            )));
         }
+
+        let mut routes = Vec::new();
+        // SAFETY: `table` is a valid table from GetIpForwardTable2 until freed.
+        unsafe {
+            let count = (*table).NumEntries as usize;
+            let rows = (*table).Table.as_ptr();
+            for i in 0..count {
+                let row = &*rows.add(i);
+                let dest = &row.DestinationPrefix;
+                // Only the IPv4 default route 0.0.0.0/0.
+                if dest.PrefixLength != 0 || dest.Prefix.si_family != AF_INET {
+                    continue;
+                }
+                let Some(next_hop) = sockaddr_inet_to_ip(&row.NextHop) else {
+                    continue;
+                };
+                let if_index = row.InterfaceIndex;
+                let adapter = adapters.iter().find(|a| a.if_index == if_index);
+                let interface_alias = adapter.map(|a| a.name.clone()).unwrap_or_default();
+                let interface_metric = adapter
+                    .and_then(|a| a.interface_metric)
+                    .unwrap_or(0);
+                let route_metric = row.Metric;
+                routes.push(DefaultRoute {
+                    interface_index: if_index,
+                    interface_alias,
+                    next_hop: next_hop.to_string(),
+                    route_metric,
+                    interface_metric,
+                    effective_metric: route_metric.saturating_add(interface_metric),
+                });
+            }
+            FreeMibTable(table as *const c_void);
+        }
+        // Stable best-first ordering: lowest effective metric wins.
+        routes.sort_by_key(|r| r.effective_metric);
+        Ok(routes)
+    }
+
+    /// One synchronous native snapshot of adapters, addresses, DNS, and routes.
+    pub(super) fn snapshot() -> Result<NetworkSnapshot, VpnError> {
+        let adapters = fetch_adapters()?;
+        let default_routes = fetch_default_routes(&adapters)?;
+        Ok(NetworkSnapshot {
+            adapters,
+            default_routes,
+        })
     }
 }
 
 #[cfg(windows)]
 pub(crate) async fn network_snapshot() -> Result<NetworkSnapshot, VpnError> {
-    let stdout = ps_helper::snapshot_json().await?;
-    let (adapters, default_routes) = parse_snapshot_json(&stdout)?;
-    if adapters.is_empty() {
-        return Err(VpnError::Inspect(format!(
-            "no network adapters returned; {}",
-            snippet(stdout.trim())
-        )));
+    // The IP Helper calls are quick, but keep them off the async worker threads.
+    match tokio::task::spawn_blocking(win::snapshot).await {
+        Ok(result) => result,
+        Err(err) => Err(VpnError::Inspect(format!(
+            "network inspection task failed: {err}"
+        ))),
     }
-    Ok(NetworkSnapshot {
-        adapters,
-        default_routes,
-    })
 }
 
 #[cfg(not(windows))]
 pub(crate) async fn network_snapshot() -> Result<NetworkSnapshot, VpnError> {
     Err(VpnError::Inspect(
-        "Windows network inspection is only available on Windows".to_string(),
+        "the VPN gate can inspect adapters, routes, and DNS only on Windows in this version; \
+         select Direct connection mode on this platform"
+            .to_string(),
     ))
 }
 
@@ -621,7 +472,7 @@ pub async fn default_routes() -> Result<Vec<DefaultRoute>, VpnError> {
     Ok(network_snapshot().await?.default_routes)
 }
 
-/// Choose the default route Windows will prefer: lowest `route_metric + interface_metric`.
+/// Choose the default route the OS will prefer: lowest `route_metric + interface_metric`.
 pub(crate) fn best_route(routes: &[DefaultRoute]) -> Option<&DefaultRoute> {
     routes
         .iter()
@@ -704,48 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_script_reads_dns_by_interface_index() {
-        // Get-DnsClientServerAddress objects have InterfaceIndex but no ifIndex
-        // property. Using ifIndex collapses every adapter into key 0 and loses
-        // all DNS servers, which closes the gate with a false "no DNS" error.
-        let dns_line = SNAPSHOT_SCRIPT
-            .lines()
-            .find(|line| line.contains("Get-DnsClientServerAddress -AddressFamily"))
-            .expect("snapshot script queries DNS");
-        assert!(dns_line.contains("$_.InterfaceIndex"));
-        assert!(!dns_line.contains("$_.ifIndex"));
-        assert!(!SNAPSHOT_SCRIPT.contains("$_.ifIndex"));
-    }
-
-    #[test]
-    fn parse_snapshot_handles_single_arrays_and_nulls() {
-        let json = r#"{
-            "adapters": {
-                "name": "NordLynx",
-                "description": "NordLynx Tunnel",
-                "if_index": 36,
-                "status": "Up",
-                "ipv4": "100.127.215.139",
-                "ipv6": null,
-                "dns": "100.127.215.139",
-                "interface_metric": 5
-            },
-            "default_routes": [
-                {"interface_index": 36, "interface_alias": "NordLynx", "next_hop": "100.64.0.1", "route_metric": 1, "interface_metric": 5, "effective_metric": 6},
-                {"interface_index": 5, "interface_alias": "Ethernet", "next_hop": "10.0.0.1", "route_metric": 0, "interface_metric": 20, "effective_metric": 20}
-            ]
-        }"#;
-        let (adapters, routes) = parse_snapshot_json(json).unwrap();
-        assert_eq!(adapters.len(), 1);
-        assert_eq!(adapters[0].ipv4, vec!["100.127.215.139"]);
-        assert_eq!(adapters[0].dns, vec!["100.127.215.139"]);
-        assert!(adapters[0].is_nord_adapter);
-        assert!(!adapters[0].is_builtin_adapter);
-        assert_eq!(routes.len(), 2);
-        assert_eq!(best_route(&routes).unwrap().interface_alias, "NordLynx");
-    }
-
-    #[test]
     fn best_route_uses_effective_metric() {
         let routes = vec![
             DefaultRoute {
@@ -767,5 +576,117 @@ mod tests {
         ];
         assert_eq!(best_route(&routes).unwrap().interface_index, 36);
         assert!(best_route(&[]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sockaddr_conversion_handles_ipv4_and_ipv6() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use windows_sys::Win32::Networking::WinSock::{
+            AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
+            SOCKADDR_IN6, SOCKADDR_INET,
+        };
+
+        let v4 = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: 0,
+            sin_addr: IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    // Memory bytes 100.64.0.1 (network byte order).
+                    S_addr: u32::from_ne_bytes([100, 64, 0, 1]),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        let ip = win::sockaddr_to_ip(
+            &v4 as *const SOCKADDR_IN as *const SOCKADDR,
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        );
+        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+
+        let mut v6: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
+        v6.sin6_family = AF_INET6;
+        v6.sin6_addr = IN6_ADDR {
+            u: IN6_ADDR_0 {
+                Byte: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            },
+        };
+        let ip6 = win::sockaddr_to_ip(
+            &v6 as *const SOCKADDR_IN6 as *const SOCKADDR,
+            std::mem::size_of::<SOCKADDR_IN6>() as i32,
+        );
+        assert_eq!(
+            ip6,
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)))
+        );
+
+        // The route-table union follows the same byte order.
+        let mut route_addr: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        route_addr.Ipv4 = v4;
+        assert_eq!(
+            win::sockaddr_inet_to_ip(&route_addr),
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)))
+        );
+        let mut route_addr6: SOCKADDR_INET = unsafe { std::mem::zeroed() };
+        route_addr6.Ipv6 = v6;
+        assert_eq!(
+            win::sockaddr_inet_to_ip(&route_addr6),
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)))
+        );
+
+        // Too short or null input is rejected rather than read out of bounds.
+        assert_eq!(win::sockaddr_to_ip(std::ptr::null(), 16), None);
+        assert_eq!(
+            win::sockaddr_to_ip(&v4 as *const SOCKADDR_IN as *const SOCKADDR, 1),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_snapshot_is_internally_consistent() {
+        let snap = win::snapshot().expect("native Windows network snapshot");
+        assert!(
+            !snap.adapters.is_empty(),
+            "Windows must report at least one non-loopback adapter"
+        );
+        assert!(
+            snap.default_routes
+                .windows(2)
+                .all(|w| w[0].effective_metric <= w[1].effective_metric),
+            "default routes must be sorted best-first"
+        );
+        for route in &snap.default_routes {
+            assert!(
+                route.next_hop.parse::<std::net::Ipv4Addr>().is_ok(),
+                "next hop must be an IPv4 address: {}",
+                route.next_hop
+            );
+            assert_eq!(
+                route.effective_metric,
+                route.route_metric.saturating_add(route.interface_metric)
+            );
+            if let Some(adapter) = snap
+                .adapters
+                .iter()
+                .find(|a| a.if_index == route.interface_index)
+            {
+                assert_eq!(route.interface_alias, adapter.name);
+                assert_eq!(route.interface_metric, adapter.interface_metric.unwrap_or(0));
+            }
+        }
+        for adapter in &snap.adapters {
+            assert!(
+                adapter.is_up() || !adapter.is_usable(),
+                "an adapter that is not Up must never be usable"
+            );
+            for addr in &adapter.ipv4 {
+                assert!(addr.parse::<std::net::Ipv4Addr>().is_ok());
+            }
+            for addr in &adapter.ipv6 {
+                assert!(addr.parse::<std::net::Ipv6Addr>().is_ok());
+                assert!(!addr.to_ascii_lowercase().starts_with("fe80"));
+            }
+        }
     }
 }

@@ -9,7 +9,7 @@
 //! 0.25 s after the helper starts); any failure closes the gate immediately,
 //! stops and replaces the torrent manager, and requeues in-flight additions.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -19,16 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidbit_blocklist::{AUTO_REFRESH_HOURS, BlocklistManager, BlocklistRefresh, SourceKind};
 use oxidbit_gui::{
-    BlockSourceUi, CategoryUi, ExternalIpSourceUi, FileUi, HostCountUi, NoticeLevel, NoticeUi,
+    BlockSourceUi, CategoryUi, ExternalIpSourceUi, FilePriorityUi, FileUi, HostCountUi,
+    NoticeLevel, NoticeUi,
     PeerBlockUi, PeerCountryUi, PeerUi, PendingUi, PlatformUi, SessionUi, SettingsUi, SpeedPoint,
     TorrentStateUi, TorrentUi, TrackerSourceUi, TrackerStatusUi, TrackerUi, TrackersUi, UiAction,
     UiModel, VpnCheckUi, VpnModeUi, VpnUi,
 };
 use oxidbit_platform as platform;
 use oxidbit_torrent::{
-    AddOptions, AddOutcome, AddSource, EngineSnapshot, PeerView, SessionView, TorrentCategory,
-    TorrentConfig, TorrentFileView, TorrentManager, TorrentState, TorrentView, TrackerStateView,
-    TrackerView,
+    AddOptions, AddOutcome, AddSource, EngineSnapshot, FilePriority, PeerView, SessionView,
+    TorrentCategory, TorrentConfig, TorrentFileView, TorrentManager, TorrentState, TorrentView,
+    TrackerStateView, TrackerView,
 };
 use oxidbit_trackers::{TrackerManager, TrackerRefresh};
 use oxidbit_vpn::{
@@ -36,6 +37,7 @@ use oxidbit_vpn::{
     fetch_public_ip,
 };
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -209,6 +211,76 @@ fn map_tracker_status(state: TrackerStateView) -> TrackerStatusUi {
     }
 }
 
+fn file_priority_to_ui(priority: FilePriority) -> FilePriorityUi {
+    match priority {
+        FilePriority::DoNotDownload => FilePriorityUi::DoNotDownload,
+        FilePriority::VeryLow => FilePriorityUi::VeryLow,
+        FilePriority::Low => FilePriorityUi::Low,
+        FilePriority::Normal => FilePriorityUi::Normal,
+        FilePriority::High => FilePriorityUi::High,
+        FilePriority::VeryHigh => FilePriorityUi::VeryHigh,
+        FilePriority::Highest => FilePriorityUi::Highest,
+    }
+}
+
+fn file_priority_from_ui(priority: FilePriorityUi) -> FilePriority {
+    match priority {
+        FilePriorityUi::DoNotDownload => FilePriority::DoNotDownload,
+        FilePriorityUi::VeryLow => FilePriority::VeryLow,
+        FilePriorityUi::Low => FilePriority::Low,
+        FilePriorityUi::Normal => FilePriority::Normal,
+        FilePriorityUi::High => FilePriority::High,
+        FilePriorityUi::VeryHigh => FilePriority::VeryHigh,
+        FilePriorityUi::Highest => FilePriority::Highest,
+    }
+}
+
+/// Per-file download priorities saved across restarts, keyed by lower-case info hash.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct FilePriorityStore {
+    #[serde(default)]
+    torrents: BTreeMap<String, Vec<FilePriority>>,
+}
+
+impl FilePriorityStore {
+    fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(path, &json).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn get(&self, info_hash: &str) -> Option<&Vec<FilePriority>> {
+        self.torrents.get(&info_hash.trim().to_ascii_lowercase())
+    }
+
+    fn set(&mut self, info_hash: &str, levels: Vec<FilePriority>) {
+        self.torrents
+            .insert(info_hash.trim().to_ascii_lowercase(), levels);
+    }
+
+    fn remove(&mut self, info_hash: &str) -> bool {
+        self.torrents
+            .remove(&info_hash.trim().to_ascii_lowercase())
+            .is_some()
+    }
+}
+
 fn torrent_to_ui(v: TorrentView) -> TorrentUi {
     TorrentUi {
         id: v.id,
@@ -255,7 +327,8 @@ fn torrent_to_ui(v: TorrentView) -> TorrentUi {
                 index: f.index,
                 name: f.name,
                 length: f.length,
-                included: f.included,
+                included: f.included && f.priority.is_download(),
+                priority: file_priority_to_ui(f.priority),
             })
             .collect(),
         // Injected by `build_model` while the engine is running.
@@ -598,6 +671,8 @@ fn blocklists_ui(
 pub struct Backend {
     settings_path: PathBuf,
     trackers_path: PathBuf,
+    file_priorities_path: PathBuf,
+    file_priorities: FilePriorityStore,
     settings: PersistedSettings,
     settings_rev: u64,
 
@@ -692,6 +767,8 @@ impl Backend {
             .ok()
             .and_then(|text| TrackerManager::from_json(&text))
             .unwrap_or_else(TrackerManager::new);
+        let file_priorities_path = trackers_path.with_file_name("file-priorities.json");
+        let file_priorities = FilePriorityStore::load(&file_priorities_path);
 
         let mut pending = Vec::new();
         for raw in &settings.pending_inputs {
@@ -761,6 +838,8 @@ impl Backend {
         let mut backend = Self {
             settings_path,
             trackers_path,
+            file_priorities_path,
+            file_priorities,
             settings,
             settings_rev,
             pending,
@@ -990,6 +1069,103 @@ impl Backend {
         }
     }
 
+    fn persist_file_priorities(&mut self) {
+        if let Err(err) = self.file_priorities.save(&self.file_priorities_path) {
+            self.notice(
+                NoticeLevel::Error,
+                format!("Could not save file priorities: {err}"),
+            );
+        }
+    }
+
+    /// Save one torrent's current priority levels keyed by its info hash.
+    fn remember_file_priorities(&mut self, info_hash: &str, files: &[TorrentFileView]) {
+        if files.is_empty() {
+            return;
+        }
+        let levels: Vec<FilePriority> = files.iter().map(|f| f.priority).collect();
+        if self.file_priorities.get(info_hash) == Some(&levels) {
+            return;
+        }
+        self.file_priorities.set(info_hash, levels);
+        self.persist_file_priorities();
+    }
+
+    /// Apply saved priorities to restored torrents after the engine starts.
+    async fn apply_saved_file_priorities(&mut self) {
+        if !self.torrent.is_running() {
+            return;
+        }
+        let targets: Vec<(usize, String, Vec<FilePriority>)> = self
+            .library
+            .iter()
+            .filter_map(|t| {
+                let levels = self.file_priorities.get(&t.info_hash)?;
+                (levels.len() == t.files.len()).then(|| (t.id, t.info_hash.clone(), levels.clone()))
+            })
+            .collect();
+        let mut changed = false;
+        for (id, info_hash, levels) in targets {
+            match self.torrent.set_file_priorities(id, &levels) {
+                Ok(()) => changed = true,
+                Err(err) => self.notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Could not restore file priorities for {}: {err}",
+                        truncate_chars(&info_hash, 12)
+                    ),
+                ),
+            }
+        }
+        if changed {
+            self.refresh_engine_view().await;
+        }
+    }
+
+    async fn set_file_priority(&mut self, id: usize, file_index: usize, priority: FilePriorityUi) {
+        let priority = file_priority_from_ui(priority);
+        if self.torrent.is_running() {
+            match self.torrent.set_file_priority(id, file_index, priority) {
+                Ok(()) => {
+                    self.refresh_engine_view().await;
+                    if let Some(t) = self.library.iter().find(|t| t.id == id) {
+                        let (info_hash, files) = (t.info_hash.clone(), t.files.clone());
+                        self.remember_file_priorities(&info_hash, &files);
+                    }
+                }
+                Err(err) => {
+                    self.notice(
+                        NoticeLevel::Error,
+                        format!("Could not change file priority: {err}"),
+                    );
+                    self.refresh_engine_view().await;
+                }
+            }
+            return;
+        }
+        // Engine held by the VPN gate (or still starting): update the held
+        // library view and persist now; the saved levels apply on engine start.
+        let Some(t) = self.library.iter_mut().find(|t| t.id == id) else {
+            self.notice(NoticeLevel::Warning, self.engine_starting_notice());
+            return;
+        };
+        let Some(file) = t.files.iter_mut().find(|f| f.index == file_index) else {
+            self.notice(
+                NoticeLevel::Error,
+                format!("Could not change file priority: file {file_index} was not found"),
+            );
+            return;
+        };
+        if file.priority == priority && file.included == priority.is_download() {
+            return;
+        }
+        file.priority = priority;
+        file.included = priority.is_download();
+        let (info_hash, files) = (t.info_hash.clone(), t.files.clone());
+        self.remember_file_priorities(&info_hash, &files);
+        self.publish_model();
+    }
+
     fn refresh_handlers_registered(&mut self) {
         let exe = current_exe();
         self.magnet_registered = exe
@@ -1062,6 +1238,7 @@ impl Backend {
                 );
                 self.refresh_engine_view().await;
                 self.apply_cancel_hashes().await;
+                self.apply_saved_file_priorities().await;
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -1424,12 +1601,25 @@ impl Backend {
             );
             return;
         }
+        let hashes: HashMap<usize, String> = ids
+            .iter()
+            .filter_map(|id| {
+                self.library
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .map(|t| (*id, t.info_hash.clone()))
+            })
+            .collect();
         let mut removed = 0usize;
         let mut first_error = None;
+        let mut priorities_changed = false;
         for &id in ids {
             match self.torrent.remove(id, delete_files).await {
                 Ok(()) => {
                     self.library.retain(|t| t.id != id);
+                    if let Some(hash) = hashes.get(&id) {
+                        priorities_changed |= self.file_priorities.remove(hash);
+                    }
                     removed += 1;
                 }
                 Err(err) => {
@@ -1438,6 +1628,9 @@ impl Backend {
                     }
                 }
             }
+        }
+        if priorities_changed {
+            self.persist_file_priorities();
         }
         if let Some(err) = first_error {
             let failed = ids.len().saturating_sub(removed);
@@ -1488,6 +1681,18 @@ impl Backend {
     }
 
     fn start_update_check(&mut self, manual: bool) {
+        if !updater::UPDATES_SUPPORTED {
+            if manual {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!(
+                        "Update check failed: {}",
+                        updater::UPDATES_UNSUPPORTED_MESSAGE
+                    ),
+                );
+            }
+            return;
+        }
         match self.updater.begin_check(manual) {
             Some(token) => {
                 self.spawn_update_check(token);
@@ -1509,6 +1714,16 @@ impl Backend {
     }
 
     fn start_update_download(&mut self) {
+        if !updater::UPDATES_SUPPORTED {
+            self.notice(
+                NoticeLevel::Error,
+                format!(
+                    "Update download failed: {}",
+                    updater::UPDATES_UNSUPPORTED_MESSAGE
+                ),
+            );
+            return;
+        }
         let Some(job) = self.updater.begin_download() else {
             let status = self.updater.ui().status;
             let message = if status == oxidbit_gui::UpdateStatusUi::Downloading {
@@ -1545,6 +1760,16 @@ impl Backend {
     }
 
     fn install_update(&mut self) {
+        if !updater::UPDATES_SUPPORTED {
+            self.notice(
+                NoticeLevel::Error,
+                format!(
+                    "Could not install the update: {}",
+                    updater::UPDATES_UNSUPPORTED_MESSAGE
+                ),
+            );
+            return;
+        }
         let installer = match self.updater.prepare_install() {
             Ok(path) => path,
             Err(err) => {
@@ -1622,6 +1847,13 @@ impl Backend {
             }
             UiAction::ReannounceTrackers { ids, tracker } => {
                 self.reannounce_trackers(&ids, tracker.as_deref()).await;
+            }
+            UiAction::SetFilePriority {
+                id,
+                file_index,
+                priority,
+            } => {
+                self.set_file_priority(id, file_index, priority).await;
             }
             UiAction::PauseAll => {
                 if !self.torrent.is_running() {
@@ -2709,6 +2941,15 @@ impl Backend {
                             at: Instant::now(),
                         },
                     );
+                }
+                // A torrent re-added with the same info hash gets its saved priorities back.
+                if let Some(levels) = self.file_priorities.get(&outcome.info_hash).cloned() {
+                    if let Err(err) = self.torrent.set_file_priorities(outcome.id, &levels) {
+                        self.notice(
+                            NoticeLevel::Warning,
+                            format!("Could not restore file priorities: {err}"),
+                        );
+                    }
                 }
                 let name = match timeout(Duration::from_millis(500), self.torrent.snapshot()).await
                 {
@@ -4130,6 +4371,8 @@ mod tests {
         Backend {
             settings_path: root.join("settings.json"),
             trackers_path: root.join("trackers.json"),
+            file_priorities_path: root.join("file-priorities.json"),
+            file_priorities: FilePriorityStore::load(&root.join("file-priorities.json")),
             settings,
             settings_rev: 1,
             pending: Vec::new(),
@@ -4467,6 +4710,226 @@ mod tests {
             ui.sources
                 .iter()
                 .any(|s| !s.enabled && s.status == "Disabled")
+        );
+    }
+
+    #[test]
+    fn file_priority_store_round_trips_and_ignores_bad_json() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("nested").join("file-priorities.json");
+        let mut store = FilePriorityStore::default();
+        let levels = vec![
+            FilePriority::DoNotDownload,
+            FilePriority::VeryLow,
+            FilePriority::Highest,
+        ];
+        store.set("ABCDEF0123", levels.clone());
+        assert_eq!(store.get("abcdef0123"), Some(&levels));
+        assert_eq!(store.get("ABCDEF0123"), Some(&levels));
+        store.save(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"abcdef0123\""), "{text}");
+        assert!(text.contains("\"do_not_download\""), "{text}");
+        assert!(text.contains("\"highest\""), "{text}");
+        let mut loaded = FilePriorityStore::load(&path);
+        assert_eq!(loaded.get("abcdef0123"), Some(&levels));
+        assert!(loaded.remove("ABCDEF0123"));
+        assert!(!loaded.remove("abcdef0123"));
+        assert!(loaded.get("abcdef0123").is_none());
+        assert!(loaded.torrents.is_empty());
+
+        // Corrupt or missing files fall back to an empty store instead of crashing.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(FilePriorityStore::load(&path).torrents.is_empty());
+        assert!(FilePriorityStore::load(&root.path().join("missing.json"))
+            .torrents
+            .is_empty());
+    }
+
+    #[test]
+    fn ui_file_priorities_map_both_ways() {
+        for priority in FilePriority::ALL {
+            let ui = file_priority_to_ui(priority);
+            assert_eq!(file_priority_from_ui(ui), priority);
+            assert_eq!(ui.label(), priority.label());
+        }
+        for priority in FilePriorityUi::ALL {
+            assert_eq!(file_priority_to_ui(file_priority_from_ui(priority)), priority);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_file_priority_persists_and_applies_after_engine_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(minimal_torrent("priority-test")),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut backend = test_backend(root.path(), manager.clone());
+        backend.refresh_engine_view().await;
+        assert_eq!(
+            backend
+                .library
+                .iter()
+                .find(|t| t.id == added.id)
+                .unwrap()
+                .files[0]
+                .priority,
+            FilePriority::Normal
+        );
+
+        // Selecting a real level stores it and updates the engine view.
+        backend
+            .handle_ui(UiAction::SetFilePriority {
+                id: added.id,
+                file_index: 0,
+                priority: FilePriorityUi::High,
+            })
+            .await;
+        let snap = manager.snapshot().await;
+        let view = snap.torrents.iter().find(|t| t.id == added.id).unwrap();
+        assert_eq!(view.files[0].priority, FilePriority::High);
+        assert!(view.files[0].included);
+        assert_eq!(
+            backend.file_priorities.get(&added.info_hash),
+            Some(&vec![FilePriority::High])
+        );
+        let saved = FilePriorityStore::load(&backend.file_priorities_path);
+        assert_eq!(saved.get(&added.info_hash), Some(&vec![FilePriority::High]));
+        assert!(backend
+            .active_notices()
+            .iter()
+            .all(|n| n.level != NoticeLevel::Error));
+
+        // Do Not Download removes the file from the selection.
+        backend
+            .handle_ui(UiAction::SetFilePriority {
+                id: added.id,
+                file_index: 0,
+                priority: FilePriorityUi::DoNotDownload,
+            })
+            .await;
+        let snap = manager.snapshot().await;
+        let view = snap.torrents.iter().find(|t| t.id == added.id).unwrap();
+        assert_eq!(view.files[0].priority, FilePriority::DoNotDownload);
+        assert!(!view.files[0].included);
+        let ui_view = torrent_to_ui(view.clone());
+        assert_eq!(ui_view.files[0].priority, FilePriorityUi::DoNotDownload);
+        assert!(!ui_view.files[0].included);
+        let saved = FilePriorityStore::load(&backend.file_priorities_path);
+        assert_eq!(
+            saved.get(&added.info_hash),
+            Some(&vec![FilePriority::DoNotDownload])
+        );
+
+        // Unknown file indices report an error and keep the saved levels.
+        backend
+            .handle_ui(UiAction::SetFilePriority {
+                id: added.id,
+                file_index: 42,
+                priority: FilePriorityUi::Highest,
+            })
+            .await;
+        assert!(backend.active_notices().iter().any(|n| {
+            n.level == NoticeLevel::Error && n.message.contains("Could not change file priority")
+        }));
+        assert_eq!(
+            backend.file_priorities.get(&added.info_hash),
+            Some(&vec![FilePriority::DoNotDownload])
+        );
+
+        // Simulate an app restart: the manager restores the librqbit session and
+        // a fresh backend re-applies the saved levels from disk.
+        manager.stop().await;
+        manager.start().await.unwrap();
+        let mut restarted = test_backend(root.path(), manager.clone());
+        restarted.refresh_engine_view().await;
+        assert!(restarted.library.iter().any(|t| t.id == added.id));
+        restarted.apply_saved_file_priorities().await;
+        let mut applied = false;
+        for _ in 0..80 {
+            let snap = manager.snapshot().await;
+            if let Some(t) = snap.torrents.iter().find(|t| t.id == added.id) {
+                if t.files
+                    .first()
+                    .is_some_and(|f| f.priority == FilePriority::DoNotDownload && !f.included)
+                {
+                    applied = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            applied,
+            "saved Do Not Download priority must apply after restart"
+        );
+
+        // Removing the torrent drops its saved priorities.
+        restarted.refresh_engine_view().await;
+        restarted
+            .handle_ui(UiAction::Remove {
+                id: added.id,
+                delete_files: false,
+            })
+            .await;
+        let saved = FilePriorityStore::load(&restarted.file_priorities_path);
+        assert!(saved.get(&added.info_hash).is_none());
+        manager.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_file_priority_while_engine_held_updates_library_and_store() {
+        let root = tempfile::tempdir().unwrap();
+        let stopped = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("downloads"),
+            state_dir: root.path().join("state"),
+            ..Default::default()
+        });
+        let mut backend = test_backend(root.path(), stopped);
+        let mut view = sample_view(TorrentState::Downloading, 0.25);
+        view.id = 11;
+        view.info_hash = "AaBbCc".into();
+        view.files = vec![
+            TorrentFileView {
+                index: 0,
+                name: "one.bin".into(),
+                length: 10,
+                included: true,
+                priority: FilePriority::Normal,
+            },
+            TorrentFileView {
+                index: 1,
+                name: "two.bin".into(),
+                length: 5,
+                included: true,
+                priority: FilePriority::Normal,
+            },
+        ];
+        backend.library = vec![view];
+        backend.gate_open = false;
+        backend
+            .handle_ui(UiAction::SetFilePriority {
+                id: 11,
+                file_index: 1,
+                priority: FilePriorityUi::DoNotDownload,
+            })
+            .await;
+        let model = backend.build_model();
+        let files = &model.torrents[0].files;
+        assert_eq!(files[1].priority, FilePriorityUi::DoNotDownload);
+        assert!(!files[1].included);
+        assert_eq!(files[0].priority, FilePriorityUi::Normal);
+        assert!(files[0].included);
+        let saved = FilePriorityStore::load(&root.path().join("file-priorities.json"));
+        assert_eq!(
+            saved.get("aabbcc"),
+            Some(&vec![FilePriority::Normal, FilePriority::DoNotDownload])
         );
     }
 }

@@ -229,6 +229,7 @@ impl TorrentStateLive {
         paused: TorrentStatePaused,
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
+        file_order: Option<Vec<usize>>,
     ) -> anyhow::Result<Arc<Self>> {
         let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
         let session = paused
@@ -243,10 +244,10 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        // TODO: make it configurable
-        let file_priorities = {
+        // Explicit priority order from update_file_priorities; otherwise sort by
+        // filename, cause many torrents have random sort order.
+        let file_priorities = file_order.unwrap_or_else(|| {
             let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
             pri.sort_unstable_by_key(|id| {
                 paused
                     .metadata
@@ -255,7 +256,7 @@ impl TorrentStateLive {
                     .map(|fi| fi.relative_filename.as_path())
             });
             pri
-        };
+        });
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -825,6 +826,29 @@ impl TorrentStateLive {
         // With the state lock released. A dying peer holds its shard of the peer table
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
+        if !hns.finished() {
+            self.reconnect_all_not_needed_peers();
+        }
+        Ok(())
+    }
+
+    /// Replace the file download order and selection for a live torrent.
+    ///
+    /// `file_priorities` is a permutation of file indices, highest priority
+    /// first. The chunk picker reads this order on every acquire, so queued
+    /// pieces follow the new order at once; in-flight pieces finish normally.
+    pub(crate) fn update_priorities(
+        &self,
+        file_priorities: FilePriorities,
+        only_files: &HashSet<usize>,
+    ) -> anyhow::Result<()> {
+        let hns = {
+            let mut g = self.lock_write("update_priorities");
+            g.file_priorities = file_priorities;
+            g.get_pieces_mut()?
+                .update_only_files(&self.metadata.file_infos, only_files)?
+        };
+        // Same lock-order rule as update_only_files: reconnect outside the state lock.
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
         }

@@ -108,11 +108,20 @@ pub fn f_mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// Load a Windows system font. Other platforms use egui's bundled fonts.
+#[cfg(windows)]
 fn read_font(file: &str) -> Option<Vec<u8>> {
     std::fs::read(format!("C:/Windows/Fonts/{file}")).ok()
 }
 
-/// Install Windows fonts (when present) and the OxidBit visual style.
+/// System font loading is Windows-only; other platforms fall back to egui fonts.
+#[cfg(not(windows))]
+fn read_font(_file: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// Install system fonts (Segoe UI / Consolas on Windows, when present) and the
+/// OxidBit visual style.
 pub fn install_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 

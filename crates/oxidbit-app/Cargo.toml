@@ -2,7 +2,7 @@
 name = "oxidbit-app"
 version.workspace = true
 edition = "2024"
-description = "OxidBit — Rust BitTorrent client for Windows with a hard NordVPN gate"
+description = "OxidBit — Rust BitTorrent client for Windows, Linux, and macOS with a hard NordVPN gate"
 license = "MIT"
 
 [[bin]]

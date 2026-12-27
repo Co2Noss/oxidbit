@@ -77,7 +77,16 @@ jobs:
         run: cargo build --release --locked -p oxidbit-app
 
       - name: Run release smoke test
-        run: .\target\release\oxidbit.exe --smoke --smoke-seconds=10
+        shell: pwsh
+        run: |
+          # The release executable uses the Windows GUI subsystem (no console
+          # window). Redirect its output and wait for the process explicitly.
+          $out = Join-Path $env:RUNNER_TEMP 'oxidbit-smoke.out'
+          $err = Join-Path $env:RUNNER_TEMP 'oxidbit-smoke.err'
+          $proc = Start-Process -FilePath '.\target\release\oxidbit.exe' -ArgumentList '--smoke','--smoke-seconds=10' -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          Get-Content -Path $out
+          if (Test-Path $err) { Get-Content -Path $err }
+          exit $proc.ExitCode
 
       - name: Install pinned Inno Setup compiler
         shell: pwsh

@@ -55,6 +55,57 @@ use self::paused::TorrentStatePaused;
 pub use self::stats::{TorrentStats, TorrentStatsState};
 pub use self::streaming::FileStream;
 
+/// Download priority for one file, from lowest (`DoNotDownload`) to highest.
+///
+/// Files above `DoNotDownload` are selected for download and queued in priority
+/// order (highest first); `DoNotDownload` files are excluded from `only_files`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum FilePriority {
+    DoNotDownload = 0,
+    VeryLow = 1,
+    Low = 2,
+    #[default]
+    Normal = 3,
+    High = 4,
+    VeryHigh = 5,
+    Highest = 6,
+}
+
+/// Highest priority first; equal levels keep their original file index order.
+pub(crate) fn file_order_from_levels(levels: &[FilePriority]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..levels.len()).collect();
+    order.sort_by(|&a, &b| levels[b].cmp(&levels[a]).then_with(|| a.cmp(&b)));
+    order
+}
+
+/// `only_files` derived from priority levels. Returns `None` when every file is
+/// selected (the engine's default "all files" state).
+fn only_files_from_levels(levels: &[FilePriority]) -> Option<Vec<usize>> {
+    if levels
+        .iter()
+        .any(|p| *p == FilePriority::DoNotDownload)
+    {
+        Some(
+            levels
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| **p != FilePriority::DoNotDownload)
+                .map(|(idx, _)| idx)
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
+fn selected_set_from_only_files(only_files: Option<&[usize]>, file_count: usize) -> HashSet<usize> {
+    match only_files {
+        Some(files) => files.iter().copied().collect(),
+        None => (0..file_count).collect(),
+    }
+}
+
 // State machine transitions.
 //
 // - error -> initializing
@@ -105,6 +156,9 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) paused: bool,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
+    /// Per-file priorities set by `update_file_priorities`. Kept across
+    /// pause/unpause and applied when an initializing torrent goes live.
+    pub(crate) file_priorities: Option<Vec<FilePriority>>,
 }
 
 #[derive(Default)]
@@ -398,7 +452,7 @@ impl ManagedTorrent {
                             init.finish_check();
 
                             match check_result {
-                                Ok(paused) => {
+                                Ok(mut paused) => {
                                     let mut g = t.locked.write();
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
@@ -408,6 +462,20 @@ impl ManagedTorrent {
                                         return Ok(());
                                     }
 
+                                    // Apply file selection/priority changes made while
+                                    // the initial file check was running.
+                                    if g.only_files != init.only_files {
+                                        let selected = selected_set_from_only_files(
+                                            g.only_files.as_deref(),
+                                            paused.metadata.file_infos.len(),
+                                        );
+                                        if let Err(err) = paused.update_only_files(&selected) {
+                                            warn!(
+                                                id = ?t.shared.id,
+                                                "error applying file selection after initial check: {err:#}"
+                                            );
+                                        }
+                                    }
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
@@ -435,7 +503,11 @@ impl ManagedTorrent {
                     }
                     let paused = g.state.take().assert_paused();
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    let live = TorrentStateLive::new(paused, tx, token.clone())?;
+                    let file_order = g
+                        .file_priorities
+                        .as_deref()
+                        .map(file_order_from_levels);
+                    let live = TorrentStateLive::new(paused, tx, token.clone(), file_order)?;
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 
@@ -662,6 +734,65 @@ impl ManagedTorrent {
         };
 
         g.only_files = Some(only_files.iter().copied().collect());
+        // Keep explicit priority levels consistent with the new selection.
+        if let Some(levels) = g.file_priorities.as_mut() {
+            if levels.len() == file_count {
+                for (idx, level) in levels.iter_mut().enumerate() {
+                    if only_files.contains(&idx) {
+                        if *level == FilePriority::DoNotDownload {
+                            *level = FilePriority::Normal;
+                        }
+                    } else {
+                        *level = FilePriority::DoNotDownload;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Per-file download priority levels, or `None` while the default order is in use.
+    pub fn file_priorities(&self) -> Option<Vec<FilePriority>> {
+        self.locked.read().file_priorities.clone()
+    }
+
+    /// Replace the per-file download priorities.
+    ///
+    /// `priorities.len()` must equal the torrent's file count. Files above
+    /// [`FilePriority::DoNotDownload`] are selected for download; higher
+    /// priority files are fetched first and ties keep file index order.
+    /// `DoNotDownload` files are removed from `only_files`. Works for live,
+    /// paused and initializing torrents; the levels survive pause/unpause.
+    pub fn update_file_priorities(&self, priorities: &[FilePriority]) -> anyhow::Result<()> {
+        let metadata = self.metadata.load();
+        let metadata = metadata.as_ref().context("torrent is not resolved")?;
+        let file_count = metadata.file_infos.len();
+        if priorities.len() != file_count {
+            bail!(
+                "expected {file_count} file priorities, got {}",
+                priorities.len()
+            );
+        }
+        let order = file_order_from_levels(priorities);
+        let only_files = only_files_from_levels(priorities);
+        let selected = selected_set_from_only_files(only_files.as_deref(), file_count);
+
+        let mut g = self.locked.write();
+        match &mut g.state {
+            ManagedTorrentState::Live(l) => {
+                l.update_priorities(order, &selected)?;
+            }
+            ManagedTorrentState::Paused(p) => {
+                p.update_only_files(&selected)?;
+            }
+            // Stored in `g`; an initializing torrent applies them when its
+            // check finishes, and an errored torrent when it next starts.
+            ManagedTorrentState::Initializing(_)
+            | ManagedTorrentState::Error(_)
+            | ManagedTorrentState::None => {}
+        }
+        g.file_priorities = Some(priorities.to_vec());
+        g.only_files = only_files;
         Ok(())
     }
 }
@@ -698,6 +829,40 @@ fn spawn_fatal_errors_receiver(
             Ok(())
         },
     );
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::{FilePriority, file_order_from_levels, only_files_from_levels};
+
+    #[test]
+    fn priority_order_is_highest_first_with_index_ties() {
+        use FilePriority::*;
+        let levels = [Normal, Highest, VeryLow, Normal, DoNotDownload, High, Highest];
+        // Highest: 1, 6; High: 5; Normal: 0, 3; VeryLow: 2; DoNotDownload: 4 (last).
+        assert_eq!(file_order_from_levels(&levels), vec![1, 6, 5, 0, 3, 2, 4]);
+        assert_eq!(file_order_from_levels(&[]), Vec::<usize>::new());
+        assert_eq!(file_order_from_levels(&[Normal, Normal, Normal]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn priority_levels_select_everything_except_do_not_download() {
+        use FilePriority::*;
+        assert_eq!(only_files_from_levels(&[Normal, High, VeryLow]), None);
+        assert_eq!(
+            only_files_from_levels(&[High, DoNotDownload, Normal, DoNotDownload]),
+            Some(vec![0, 2])
+        );
+        assert_eq!(only_files_from_levels(&[DoNotDownload]), Some(vec![]));
+    }
+
+    #[test]
+    fn file_priority_orders_do_not_download_below_every_level() {
+        use FilePriority::*;
+        assert!(Highest > VeryHigh && VeryHigh > High && High > Normal);
+        assert!(Normal > Low && Low > VeryLow && VeryLow > DoNotDownload);
+        assert_eq!(FilePriority::default(), Normal);
+    }
 }
 
 fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {

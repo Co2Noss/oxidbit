@@ -345,12 +345,53 @@ pub struct TorrentUi {
     pub sequential: bool,
 }
 
+/// Per-file download priority shown in the Files tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilePriorityUi {
+    DoNotDownload,
+    VeryLow,
+    Low,
+    #[default]
+    Normal,
+    High,
+    VeryHigh,
+    Highest,
+}
+
+impl FilePriorityUi {
+    /// Right-click menu order: Do Not Download first, then lowest to highest.
+    pub const ALL: [FilePriorityUi; 7] = [
+        FilePriorityUi::DoNotDownload,
+        FilePriorityUi::VeryLow,
+        FilePriorityUi::Low,
+        FilePriorityUi::Normal,
+        FilePriorityUi::High,
+        FilePriorityUi::VeryHigh,
+        FilePriorityUi::Highest,
+    ];
+
+    /// Human-readable name used in the menu and tooltip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DoNotDownload => "Do Not Download",
+            Self::VeryLow => "Very Low",
+            Self::Low => "Low",
+            Self::Normal => "Normal",
+            Self::High => "High",
+            Self::VeryHigh => "Very High",
+            Self::Highest => "Highest",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FileUi {
     pub index: usize,
     pub name: String,
     pub length: u64,
     pub included: bool,
+    /// Download priority selected by the user in the Files tab.
+    pub priority: FilePriorityUi,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -513,6 +554,12 @@ pub enum UiAction {
     DisconnectBuiltIn,
     OpenNordVpnApp,
     ReannounceTrackers { ids: Vec<usize>, tracker: Option<String> },
+    /// Set one file's download priority from the Files tab context menu.
+    SetFilePriority {
+        id: usize,
+        file_index: usize,
+        priority: FilePriorityUi,
+    },
     RefreshTrackers,
     ToggleTrackerSource { id: String, enabled: bool },
     AddTrackerSource { url: String, name: Option<String> },

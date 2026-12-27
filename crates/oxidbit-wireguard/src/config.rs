@@ -585,7 +585,9 @@ pub(crate) fn is_valid_hostname(host: &str) -> bool {
 
 /// Generate a fresh WireGuard key pair. Returns `(private_base64, public_base64)`.
 pub fn generate_keypair() -> (String, String) {
-    use boringtun::x25519::{PublicKey, StaticSecret};
+    // Use X25519 directly so key generation works on every platform without
+    // the Windows-only tunnel dependencies.
+    use x25519_dalek::{PublicKey, StaticSecret};
 
     let secret_bytes: [u8; 32] = rand::random();
     let secret = StaticSecret::from(secret_bytes);

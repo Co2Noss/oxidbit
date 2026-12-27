@@ -548,18 +548,11 @@ impl TrackerComms {
                     self.tracker_one_request_udp(addr, &client, event).await
                 }
                 UdpTrackerResolveResult::Two(v4, v6) => {
-                    let (r4, r6) = tokio::join!(
+                    race_udp_families(
                         self.tracker_one_request_udp(v4.into(), &client, event),
-                        self.tracker_one_request_udp(v6.into(), &client, event)
-                    );
-                    match (r4, r6) {
-                        (Ok(v4), Ok(v6)) => Ok(combine_udp_outcomes(v4, v6)),
-                        (Ok(v4), Err(_)) => Ok(v4),
-                        (Err(_), Ok(v6)) => Ok(v6),
-                        (Err(e4), Err(e6)) => Err(anyhow::anyhow!(
-                            "IPv4: {e4:#}; IPv6: {e6:#}"
-                        )),
-                    }
+                        self.tracker_one_request_udp(v6.into(), &client, event),
+                    )
+                    .await
                 }
             };
 
@@ -646,30 +639,111 @@ impl TrackerComms {
     }
 }
 
-fn combine_udp_outcomes(
-    first: TrackerAnnounceOutcome,
-    second: TrackerAnnounceOutcome,
-) -> TrackerAnnounceOutcome {
-    TrackerAnnounceOutcome {
-        interval: first.interval.min(second.interval),
-        seeds: match (first.seeds, second.seeds) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+/// Race the IPv4 and IPv6 announce of one dual-stack UDP tracker. The first
+/// success wins at once, so a dead address family (common without IPv6 or
+/// behind a VPN) does not delay a working announce. Only when the first
+/// attempt fails do we wait for the other family.
+async fn race_udp_families<F4, F6>(v4: F4, v6: F6) -> anyhow::Result<TrackerAnnounceOutcome>
+where
+    F4: std::future::Future<Output = anyhow::Result<TrackerAnnounceOutcome>>,
+    F6: std::future::Future<Output = anyhow::Result<TrackerAnnounceOutcome>>,
+{
+    let mut f4 = Box::pin(v4);
+    let mut f6 = Box::pin(v6);
+    let (first, was_v4) = tokio::select! {
+        r = &mut f4 => (r, true),
+        r = &mut f6 => (r, false),
+    };
+    match (first, was_v4) {
+        (Ok(outcome), _) => Ok(outcome),
+        (Err(e4), true) => match f6.await {
+            Ok(outcome) => Ok(outcome),
+            Err(e6) => Err(anyhow::anyhow!("IPv4: {e4:#}; IPv6: {e6:#}")),
         },
-        peers: match (first.peers, second.peers) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+        (Err(e6), false) => match f4.await {
+            Ok(outcome) => Ok(outcome),
+            Err(e4) => Err(anyhow::anyhow!("IPv4: {e4:#}; IPv6: {e6:#}")),
         },
-        downloaded: first.downloaded.or(second.downloaded),
-        peers_returned: first
-            .peers_returned
-            .saturating_add(second.peers_returned),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn udp_outcome(seeds: u32, peers: u32, returned: u32) -> TrackerAnnounceOutcome {
+        TrackerAnnounceOutcome {
+            interval: Duration::from_secs(30),
+            seeds: Some(seeds),
+            peers: Some(peers),
+            downloaded: None,
+            peers_returned: returned,
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_family_race_uses_first_success_without_waiting_for_the_other() {
+        let outcome = race_udp_families(
+            async { Ok(udp_outcome(5, 2, 3)) },
+            async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(udp_outcome(9, 9, 9))
+            },
+        );
+        let result = tokio::time::timeout(Duration::from_millis(500), outcome)
+            .await
+            .expect("first success must win without waiting for the slow family")
+            .expect("race should succeed");
+        assert_eq!(result.seeds, Some(5));
+        assert_eq!(result.peers, Some(2));
+        assert_eq!(result.peers_returned, 3);
+    }
+
+    #[tokio::test]
+    async fn udp_family_race_falls_back_to_the_other_family() {
+        // IPv4 fails at once; IPv6 answers later and must win.
+        let outcome = race_udp_families(
+            async { anyhow::bail!("IPv4 tracker is down") },
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(udp_outcome(7, 1, 2))
+            },
+        )
+        .await
+        .expect("second family should succeed");
+        assert_eq!(outcome.seeds, Some(7));
+        assert_eq!(outcome.peers, Some(1));
+        assert_eq!(outcome.peers_returned, 2);
+
+        // IPv6 fails at once; IPv4 answers later and must win.
+        let outcome = race_udp_families(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(udp_outcome(4, 0, 1))
+            },
+            async { anyhow::bail!("IPv6 unreachable") },
+        )
+        .await
+        .expect("IPv4 family should succeed");
+        assert_eq!(outcome.seeds, Some(4));
+        assert_eq!(outcome.peers_returned, 1);
+    }
+
+    #[tokio::test]
+    async fn udp_family_race_reports_both_errors() {
+        let err = race_udp_families(
+            async { anyhow::bail!("v4 timed out") },
+            async {
+                tokio::task::yield_now().await;
+                anyhow::bail!("v6 timed out")
+            },
+        )
+        .await
+        .expect_err("both families failing must be an error");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("IPv4: v4 timed out"), "{msg}");
+        assert!(msg.contains("IPv6: v6 timed out"), "{msg}");
+    }
 
     fn stats(state: TrackerCommsStatsState, downloaded: u64, total: u64) -> TrackerCommsStats {
         TrackerCommsStats {

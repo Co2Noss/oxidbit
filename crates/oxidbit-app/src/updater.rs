@@ -6,11 +6,16 @@
 //! Builds and releases are produced by GitHub Actions; this module only
 //! consumes published releases.
 //!
+//! In-app update installation is Windows-only: releases ship an Inno Setup
+//! installer and a PowerShell relaunch helper. Other platforms can still check
+//! the releases page from the app, but they do not download or run the Windows
+//! installer.
+//!
 //! Installer contract: the release must contain an asset named
 //! `OxidBit-Setup-<version>.exe` (see the release workflow). On install, a
 //! hidden helper waits for the running OxidBit process to exit (releasing the
 //! single-instance mutex and executable lock), then starts the installer with
-//! [`INSTALLER_ARGS`]. The installer script must relaunch OxidBit after a
+//! `INSTALLER_ARGS`. The installer script must relaunch OxidBit after a
 //! silent install; `/launch=0` suppresses that relaunch in CI tests.
 
 use std::fs;
@@ -35,6 +40,7 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/Co2Noss/oxidbit/releases
 pub const INSTALLER_ASSET_PREFIX: &str = "OxidBit-Setup-";
 /// Silent Inno Setup flags used by the relaunch helper. Do not add
 /// `/launch=0`: the installer relaunches OxidBit when installation finishes.
+#[cfg(windows)]
 pub const INSTALLER_ARGS: [&str; 4] = [
     "/VERYSILENT",
     "/SUPPRESSMSGBOXES",
@@ -44,11 +50,13 @@ pub const INSTALLER_ARGS: [&str; 4] = [
 /// Seconds the relaunch helper waits for the old OxidBit process to exit
 /// before it starts the installer anyway. The old app closes in at most about
 /// 21 seconds; the installer can still force-close it after this timeout.
+#[cfg(windows)]
 pub const RELAUNCH_WAIT_SECONDS: u64 = 45;
 /// Seconds the relaunch helper waits for the installer process itself to exit.
 /// The installer starts the new OxidBit and exits; the helper must not wait on
 /// that child process. If the installer hangs past this limit, the helper kills
 /// it and launches the previous executable again.
+#[cfg(windows)]
 pub const INSTALLER_WAIT_SECONDS: u64 = 300;
 /// Hard cap for a downloaded installer. Keeps a bad response from filling disk.
 pub const MAX_INSTALLER_BYTES: u64 = 160 * 1024 * 1024;
@@ -60,6 +68,13 @@ const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_NOTES_CHARS: usize = 4000;
 
+/// True when this build can download and install OxidBit updates in the app.
+/// Only Windows builds include the Inno Setup installer and relaunch helper.
+pub const UPDATES_SUPPORTED: bool = cfg!(windows);
+
+/// User-facing message for update actions on platforms without in-app updates.
+pub const UPDATES_UNSUPPORTED_MESSAGE: &str = "In-app updates are available on Windows only in this version. Download new releases from the GitHub releases page.";
+
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -67,6 +82,7 @@ pub fn current_version() -> &'static str {
 /// PowerShell script for the hidden relaunch helper. It reads the installer
 /// path, old process ID, current executable, and log path from environment
 /// variables so no path or argument is interpolated into the script text.
+#[cfg(windows)]
 fn relaunch_helper_script() -> String {
     let args: Vec<String> = INSTALLER_ARGS
         .iter()
@@ -112,11 +128,7 @@ fn powershell_executable() -> PathBuf {
     PathBuf::from("powershell.exe")
 }
 
-#[cfg(not(windows))]
-fn powershell_executable() -> PathBuf {
-    PathBuf::from("powershell.exe")
-}
-
+#[cfg(windows)]
 fn relaunch_helper_command(
     installer: &Path,
     current_exe: &Path,
@@ -144,7 +156,7 @@ fn relaunch_helper_command(
 }
 
 /// Start a hidden PowerShell helper that waits for this OxidBit process to
-/// exit, then starts the verified installer with [`INSTALLER_ARGS`].
+/// exit, then starts the verified installer with `INSTALLER_ARGS`.
 ///
 /// The old process must exit before the installer starts so the single-instance
 /// mutex is released before the installer's `[Run]` entry launches the new
@@ -155,6 +167,7 @@ fn relaunch_helper_command(
 /// that the installer starts. If the installer cannot start, hangs, or exits
 /// non-zero, the helper logs the failure and relaunches the previous
 /// executable best-effort.
+#[cfg(windows)]
 pub fn spawn_relaunch_helper(installer: &Path) -> std::io::Result<()> {
     let current_exe = std::env::current_exe()?;
     let log_path = installer
@@ -166,6 +179,16 @@ pub fn spawn_relaunch_helper(installer: &Path) -> std::io::Result<()> {
     }
     let mut command = relaunch_helper_command(installer, &current_exe, &log_path);
     command.spawn().map(|_| ())
+}
+
+/// In-app updates install a Windows executable, so other platforms return a
+/// clear error instead of trying to start PowerShell.
+#[cfg(not(windows))]
+pub fn spawn_relaunch_helper(_installer: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        UPDATES_UNSUPPORTED_MESSAGE,
+    ))
 }
 
 fn user_agent() -> String {
@@ -639,7 +662,8 @@ impl Updater {
             .timeout(DOWNLOAD_TIMEOUT)
             .build()
             .unwrap_or_else(|_| Client::new());
-        let next_auto_check = auto_checks_enabled().then(|| Instant::now() + AUTO_CHECK_DELAY);
+        let next_auto_check = (UPDATES_SUPPORTED && auto_checks_enabled())
+            .then(|| Instant::now() + AUTO_CHECK_DELAY);
         Self {
             ui: UpdateUi {
                 current_version: version,
@@ -1203,6 +1227,15 @@ mod tests {
     }
 
     #[test]
+    fn update_capability_and_unsupported_message_are_consistent() {
+        assert_eq!(UPDATES_SUPPORTED, cfg!(windows));
+        assert!(UPDATES_UNSUPPORTED_MESSAGE.contains("Windows only"));
+        assert!(UPDATES_UNSUPPORTED_MESSAGE.contains("GitHub releases"));
+        assert!(RELEASES_PAGE_URL.starts_with("https://github.com/"));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn relaunch_helper_waits_for_old_process_and_starts_installer_silently() {
         let script = relaunch_helper_script();
         assert!(script.contains("$ErrorActionPreference = 'Stop'"));
@@ -1234,6 +1267,7 @@ mod tests {
         assert!(!INSTALLER_ARGS.iter().any(|arg| arg.eq_ignore_ascii_case("/launch=0")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn relaunch_helper_command_sets_environment_contract() {
         let installer = Path::new(

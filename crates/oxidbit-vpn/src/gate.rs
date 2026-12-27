@@ -815,7 +815,7 @@ fn inspection_failure_report(
         checked_at_unix: now_unix(),
         ..Default::default()
     };
-    let detail = format!("Could not inspect Windows network state: {error}");
+    let detail = format!("Could not inspect network state: {error}");
     for (id, label, d) in [
         ("adapter", "VPN adapter", detail.clone()),
         (
@@ -837,7 +837,7 @@ fn inspection_failure_report(
     if include_external_skips {
         external_skipped_checks(
             &mut report,
-            "Skipped because Windows network inspection failed.",
+            "Skipped because network inspection failed.",
         );
     }
     report

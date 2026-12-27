@@ -24,7 +24,7 @@ pub struct GateConfig {
     pub baseline_direct_ip: Option<IpAddr>,
 }
 
-/// A Windows network adapter as reported by `Get-NetAdapter` plus IP/DNS data.
+/// A network adapter with its addresses, DNS servers, and interface metric.
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct AdapterInfo {
     pub name: String,
@@ -130,7 +130,7 @@ pub struct BuiltInStatus {
 /// Errors returned by inspection or built-in tunnel control.
 #[derive(Debug, thiserror::Error)]
 pub enum VpnError {
-    #[error("Windows network inspection failed: {0}")]
+    #[error("network inspection failed: {0}")]
     Inspect(String),
     #[error("Administrator rights are required for the built-in WireGuard tunnel: {0}")]
     NotElevated(String),

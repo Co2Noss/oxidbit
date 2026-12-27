@@ -132,6 +132,7 @@ enum SortKey {
     Size,
     Progress,
     Status,
+    Health,
     Seeds,
     Peers,
     Down,
@@ -218,6 +219,9 @@ pub struct TransfersState {
     pub(crate) sidebar_search: String,
     sort_key: SortKey,
     sort_asc: bool,
+    /// Optional Torrent Health column in the transfers table. Off by default;
+    /// toggled from the toolbar Columns menu or a right-click on the header.
+    pub(crate) show_health_column: bool,
     pub(crate) detail_tab: DetailTab,
     pub(crate) open_add_modal: bool,
     /// Pending Remove dialog: torrent ids and a short label.
@@ -240,6 +244,7 @@ impl Default for TransfersState {
             sidebar_search: String::new(),
             sort_key: SortKey::Name,
             sort_asc: true,
+            show_health_column: false,
             detail_tab: DetailTab::General,
             open_add_modal: false,
             remove_request: None,
@@ -528,6 +533,23 @@ pub(crate) fn toolbar(
             {
                 state.goto_settings = true;
             }
+            let columns_resp = toolbar_button(
+                ui,
+                "Columns",
+                Icon::File,
+                MUTED,
+                ToolbarTone::Normal,
+                true,
+            )
+            .on_hover_text("Show or hide table columns");
+            #[cfg(test)]
+            ui.ctx().memory_mut(|m| {
+                m.data.insert_temp(
+                    Id::unique("ox_test_columns_button_rect"),
+                    columns_resp.rect,
+                );
+            });
+            egui::Popup::menu(&columns_resp).show(|ui| column_menu(ui, state));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 search_box(ui, &mut state.search);
@@ -720,12 +742,209 @@ fn search_box(ui: &mut Ui, value: &mut String) {
 // Table
 // ---------------------------------------------------------------------------
 
+/// Swarm health of one torrent, in the spirit of the SonicBit health-check
+/// guide: how likely the torrent is to complete. It is derived only from data
+/// already in [`TorrentUi`]: tracker-reported seeder counts (working trackers
+/// only), connected peer seed flags and piece completion, and your own
+/// progress. A complete torrent counts you as one seeder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TorrentHealth {
+    /// Not active, or no seeder, peer or tracker data yet.
+    #[default]
+    Unknown,
+    /// No seeders and the known pieces cannot supply the whole torrent.
+    Dead,
+    /// No seeders, but the known pieces add up to a full copy (availability
+    /// 1.0 or more).
+    Low,
+    /// 1 to 4 seeders.
+    Good,
+    /// 5 or more seeders.
+    Healthy,
+}
+
+impl TorrentHealth {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Dead => "Dead",
+            Self::Low => "Low",
+            Self::Good => "Good",
+            Self::Healthy => "Healthy",
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::Unknown => FAINT,
+            Self::Dead => RED,
+            Self::Low => YELLOW,
+            Self::Good => TEAL,
+            Self::Healthy => GREEN,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HealthAssessment {
+    level: TorrentHealth,
+    seeds: u32,
+    tracker_seeds: Option<u32>,
+    self_seed: bool,
+    availability: f64,
+}
+
+fn assess_health(t: &TorrentUi) -> HealthAssessment {
+    let unknown = HealthAssessment {
+        level: TorrentHealth::Unknown,
+        seeds: 0,
+        tracker_seeds: None,
+        self_seed: false,
+        availability: 0.0,
+    };
+    // Paused, completed and errored torrents are not talking to the swarm, so
+    // any counts left over from an earlier run would be stale.
+    if !t.state.is_active() {
+        return unknown;
+    }
+    let mut tracker_seeds: Option<u32> = None;
+    let mut tracker_reports = false;
+    for tr in &t.tracker_details {
+        if tr.status == TrackerStatusUi::Error {
+            continue;
+        }
+        if let Some(seeds) = tr.seeds {
+            tracker_seeds = Some(tracker_seeds.map_or(seeds, |cur| cur.max(seeds)));
+            tracker_reports = true;
+        }
+        // A leecher count alone says nothing about seeders: a tracker that
+        // reports peers but no seeder count leaves the health unknown.
+    }
+    let peer_seeds = t
+        .peers_detail
+        .iter()
+        .filter(|p| p.is_seed == Some(true))
+        .count() as u32;
+    let connected_seeds = t.seeds.max(peer_seeds);
+    let self_seed = t.progress >= 0.999;
+    // Tracker counts usually include us while we seed; take the larger of the
+    // tracker's swarm count and the seeders we can see plus ourselves.
+    let seeds = tracker_seeds
+        .unwrap_or(0)
+        .max(connected_seeds.saturating_add(u32::from(self_seed)));
+    let mut availability = if self_seed {
+        1.0
+    } else {
+        t.progress.clamp(0.0, 1.0) as f64
+    };
+    for peer in &t.peers_detail {
+        if peer.is_seed == Some(true) {
+            availability += 1.0;
+        } else if let Some(progress) = peer.progress.filter(|value| value.is_finite()) {
+            availability += progress.clamp(0.0, 1.0) as f64;
+        }
+    }
+    let known = tracker_reports
+        || connected_seeds > 0
+        || t.peers > 0
+        || !t.peers_detail.is_empty()
+        || self_seed;
+    let level = if !known {
+        TorrentHealth::Unknown
+    } else if seeds >= 5 {
+        TorrentHealth::Healthy
+    } else if seeds >= 1 {
+        TorrentHealth::Good
+    } else if availability >= 1.0 {
+        TorrentHealth::Low
+    } else {
+        TorrentHealth::Dead
+    };
+    HealthAssessment {
+        level,
+        seeds,
+        tracker_seeds,
+        self_seed,
+        availability,
+    }
+}
+
+fn torrent_health(t: &TorrentUi) -> TorrentHealth {
+    assess_health(t).level
+}
+
+fn health_tooltip(t: &TorrentUi) -> String {
+    let a = assess_health(t);
+    let mut lines = vec![format!("Torrent Health: {}", a.level.label())];
+    lines.push(
+        match a.level {
+            TorrentHealth::Unknown => {
+                "No seeder, peer or tracker data yet, or the torrent is not active."
+            }
+            TorrentHealth::Dead => "No seeders and the swarm cannot supply every piece right now.",
+            TorrentHealth::Low => {
+                "No seeders, but the swarm already holds every piece. Completion is possible."
+            }
+            TorrentHealth::Good => "Seeders are present. Completion is likely.",
+            TorrentHealth::Healthy => "5 or more seeders. Completion is very likely.",
+        }
+        .to_owned(),
+    );
+    if a.level != TorrentHealth::Unknown {
+        let mut seeders = format!("Seeders: {}", a.seeds);
+        if let Some(reported) = a.tracker_seeds {
+            seeders.push_str(&format!(" (tracker reports {reported})"));
+        }
+        if a.self_seed {
+            seeders.push_str(" (includes you)");
+        }
+        lines.push(seeders);
+        lines.push(format!(
+            "Availability: {:.2} (1.00 or more can complete)",
+            a.availability
+        ));
+        lines.push(
+            "From tracker seeder counts, connected peers and piece availability.".to_owned(),
+        );
+    }
+    lines.join("\n")
+}
+
+fn column_menu(ui: &mut Ui, state: &mut TransfersState) {
+    ui.set_min_width(196.0);
+    let icon = if state.show_health_column {
+        Icon::Check
+    } else {
+        Icon::Minus
+    };
+    let item = button_sized(
+        ui,
+        "Torrent Health column",
+        Some(icon),
+        ButtonKind::Ghost,
+        true,
+        26.0,
+        12.0,
+        178.0,
+    );
+    #[cfg(test)]
+    ui.ctx().memory_mut(|m| {
+        m.data
+            .insert_temp(Id::unique("ox_test_column_menu_item_rect"), item.rect);
+    });
+    if item.clicked() {
+        state.show_health_column = !state.show_health_column;
+        ui.close();
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Columns {
     name: Rect,
     size: Rect,
     progress: Rect,
     status: Rect,
+    health: Option<Rect>,
     seeds: Rect,
     peers: Rect,
     down: Rect,
@@ -735,46 +954,63 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(rect: Rect) -> Self {
+    fn new(rect: Rect, show_health: bool) -> Self {
         let l = rect.left() + 12.0;
         let r = rect.right() - 12.0;
         let usable = (r - l).max(300.0);
         let gap = 10.0_f32;
+        let health_w = if show_health { 58.0_f32 } else { 0.0 };
         let w = [
-            76.0_f32, // size
-            116.0,    // progress
-            86.0,     // status
-            40.0,     // seeds
-            40.0,     // peers
-            82.0,     // down
-            82.0,     // up
-            50.0,     // eta
-            46.0,     // ratio
+            76.0_f32,   // size
+            116.0,      // progress
+            86.0,       // status
+            health_w,   // health (optional)
+            40.0,       // seeds
+            40.0,       // peers
+            82.0,       // down
+            82.0,       // up
+            50.0,       // eta
+            46.0,       // ratio
         ];
-        let fixed: f32 = w.iter().sum::<f32>() + gap * (w.len() as f32 + 1.0);
+        let shown = w.iter().filter(|width| **width > 0.0).count();
+        let fixed: f32 = w.iter().sum::<f32>() + gap * (shown as f32 + 1.0);
         let name_w = (usable - fixed).max(120.0);
         let name = Rect::from_min_max(
             Pos2::new(l, rect.top()),
             Pos2::new(l + name_w, rect.bottom()),
         );
         let mut x = l + name_w + gap;
-        let mut cells = [Rect::NOTHING; 9];
-        for (i, cw) in w.iter().enumerate() {
-            cells[i] =
-                Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + *cw, rect.bottom()));
-            x += *cw + gap;
-        }
+        let mut cell = |width: f32| -> Option<Rect> {
+            if width <= 0.0 {
+                return None;
+            }
+            let cell =
+                Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + width, rect.bottom()));
+            x += width + gap;
+            Some(cell)
+        };
+        let size = cell(w[0]);
+        let progress = cell(w[1]);
+        let status = cell(w[2]);
+        let health = cell(w[3]);
+        let seeds = cell(w[4]);
+        let peers = cell(w[5]);
+        let down = cell(w[6]);
+        let up = cell(w[7]);
+        let eta = cell(w[8]);
+        let ratio = cell(w[9]);
         Self {
             name,
-            size: cells[0],
-            progress: cells[1],
-            status: cells[2],
-            seeds: cells[3],
-            peers: cells[4],
-            down: cells[5],
-            up: cells[6],
-            eta: cells[7],
-            ratio: cells[8],
+            size: size.expect("size column"),
+            progress: progress.expect("progress column"),
+            status: status.expect("status column"),
+            health,
+            seeds: seeds.expect("seeds column"),
+            peers: peers.expect("peers column"),
+            down: down.expect("down column"),
+            up: up.expect("up column"),
+            eta: eta.expect("eta column"),
+            ratio: ratio.expect("ratio column"),
         }
     }
 }
@@ -846,6 +1082,7 @@ fn filtered_sorted<'a>(model: &'a UiModel, state: &TransfersState) -> Vec<&'a To
             SortKey::Size => a.total_bytes.cmp(&b.total_bytes),
             SortKey::Progress => a.progress.total_cmp(&b.progress),
             SortKey::Status => state_rank(a.state).cmp(&state_rank(b.state)),
+            SortKey::Health => torrent_health(a).cmp(&torrent_health(b)),
             SortKey::Seeds => a.seeds.cmp(&b.seeds),
             SortKey::Peers => a.peers.cmp(&b.peers),
             SortKey::Down => a.download_bps.cmp(&b.download_bps),
@@ -876,7 +1113,7 @@ fn table_panel(
 
     // Header row.
     ui.painter().rect_filled(header_rect, CornerRadius::ZERO, PANEL);
-    let cols = Columns::new(header_rect);
+    let cols = Columns::new(header_rect, state.show_health_column);
     paint_table_header(ui, header_rect, &cols, state);
     let line_y = header_rect.bottom() - 0.5;
     ui.painter().line_segment(
@@ -939,7 +1176,7 @@ fn table_panel(
 }
 
 fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut TransfersState) {
-    let entries: [(&str, Rect, Align2, SortKey); 10] = [
+    let mut entries: Vec<(&str, Rect, Align2, SortKey)> = vec![
         ("Name", cols.name, Align2::LEFT_CENTER, SortKey::Name),
         ("Size", cols.size, Align2::RIGHT_CENTER, SortKey::Size),
         (
@@ -949,13 +1186,18 @@ fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut Trans
             SortKey::Progress,
         ),
         ("Status", cols.status, Align2::LEFT_CENTER, SortKey::Status),
+    ];
+    if let Some(health) = cols.health {
+        entries.push(("Health", health, Align2::LEFT_CENTER, SortKey::Health));
+    }
+    entries.extend([
         ("Seeds", cols.seeds, Align2::RIGHT_CENTER, SortKey::Seeds),
         ("Peers", cols.peers, Align2::RIGHT_CENTER, SortKey::Peers),
         ("Down Speed", cols.down, Align2::RIGHT_CENTER, SortKey::Down),
         ("Up Speed", cols.up, Align2::RIGHT_CENTER, SortKey::Up),
         ("ETA", cols.eta, Align2::RIGHT_CENTER, SortKey::Eta),
         ("Ratio", cols.ratio, Align2::RIGHT_CENTER, SortKey::Ratio),
-    ];
+    ]);
     let painter = ui.painter().clone();
     for (i, (label, r, align, key)) in entries.iter().enumerate() {
         let cell = r.shrink2(Vec2::new(0.0, 0.0));
@@ -968,6 +1210,11 @@ fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut Trans
             ui.scope_id().with(("ox_col_header", i)),
             Sense::click(),
         );
+        #[cfg(test)]
+        ui.ctx().memory_mut(|m| {
+            m.data
+                .insert_temp(Id::unique(("ox_test_col_header_rect", *label)), hit);
+        });
         let active = state.sort_key == *key;
         let hovered = resp.hovered();
         let color = if active || hovered { TEXT } else { MUTED };
@@ -1021,6 +1268,8 @@ fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut Trans
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
+        // Right-click on any header cell opens the column chooser too.
+        resp.context_menu(|ui| column_menu(ui, state));
     }
     for r in [
         cols.name,
@@ -1032,7 +1281,10 @@ fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut Trans
         cols.down,
         cols.up,
         cols.eta,
-    ] {
+    ]
+    .into_iter()
+    .chain(cols.health)
+    {
         let x = r.right() + 5.0;
         painter.line_segment(
             [
@@ -1207,7 +1459,7 @@ fn torrent_row(
         p.rect_filled(rect, CornerRadius::ZERO, ROW_HOVER);
     }
 
-    let cols = Columns::new(rect);
+    let cols = Columns::new(rect, state.show_health_column);
     let cy = rect.center().y;
     let sc = state_color(t.state);
 
@@ -1269,6 +1521,27 @@ fn torrent_row(
         f_semi(11.5),
         sc,
     );
+
+    // Health (optional column)
+    if let Some(health_rect) = cols.health {
+        let health = assess_health(t);
+        draw_fit(
+            &p,
+            health_rect,
+            Align2::LEFT_CENTER,
+            health.level.label(),
+            f_semi(11.0),
+            health.level.color(),
+        );
+        ui.interact(
+            health_rect,
+            Id::unique(("ox_torrent_health", t.id)),
+            Sense::hover(),
+        )
+        .on_hover_ui(|ui| {
+            ui.label(health_tooltip(t));
+        });
+    }
 
     // Seeds / Peers
     let seeds_color = if t.seeds > 0 { TEXT_SOFT } else { FAINT };
@@ -1836,7 +2109,7 @@ fn detail_panel(
         DetailTab::Pieces => detail_pieces(ui, content, t),
         DetailTab::Peers => detail_peers(ui, content, t, &mut state.flags),
         DetailTab::Trackers => detail_trackers(ui, content, t, actions),
-        DetailTab::Files => detail_files(ui, content, t),
+        DetailTab::Files => detail_files(ui, content, t, actions),
     }
 }
 
@@ -3355,7 +3628,29 @@ fn detail_trackers(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiA
     );
 }
 
-fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
+/// Status pill for a file row: text, foreground, background and optional border.
+/// Files that are not included always read as skipped.
+fn file_priority_pill(
+    priority: FilePriorityUi,
+    included: bool,
+) -> (&'static str, Color32, Color32, Option<Color32>) {
+    let priority = if included {
+        priority
+    } else {
+        FilePriorityUi::DoNotDownload
+    };
+    match priority {
+        FilePriorityUi::DoNotDownload => ("Skipped", FAINT, PANEL2, Some(BORDER)),
+        FilePriorityUi::VeryLow => ("Very Low", FAINT, PANEL2, Some(BORDER)),
+        FilePriorityUi::Low => ("Low", MUTED, PANEL2, Some(BORDER)),
+        FilePriorityUi::Normal => ("Normal", TEAL, TEAL_SOFT, Some(TEAL_DIM)),
+        FilePriorityUi::High => ("High", BLUE, BLUE_SOFT, Some(TEAL_DIM)),
+        FilePriorityUi::VeryHigh => ("Very High", YELLOW, YELLOW_SOFT, Some(YELLOW_BORDER)),
+        FilePriorityUi::Highest => ("Highest", GREEN, GREEN_SOFT, Some(GREEN_BORDER)),
+    }
+}
+
+fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAction>) {
     let p = ui.painter().clone();
     panel_bg(&p, rect, PANEL3, BORDER, 6);
     let inner = rect.shrink2(Vec2::new(14.0, 8.0));
@@ -3435,8 +3730,8 @@ fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
                 .show(ui, |ui| {
                     ui.set_width(list.width());
                     for f in &t.files {
-                        let (row, _) =
-                            ui.allocate_exact_size(Vec2::new(list.width(), 25.0), Sense::hover());
+                        let (row, row_resp) =
+                            ui.allocate_exact_size(Vec2::new(list.width(), 25.0), Sense::click());
                         let pr = ui.painter();
                         let cy = row.center().y;
                         pr.text(
@@ -3463,11 +3758,12 @@ fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
                             f_reg(11.0),
                             MUTED,
                         );
-                        let (txt, fg, bg, st) = if f.included {
-                            ("Included", TEAL, TEAL_SOFT, Some(TEAL_DIM))
+                        let priority = if f.included {
+                            f.priority
                         } else {
-                            ("Skipped", FAINT, PANEL2, Some(BORDER))
+                            FilePriorityUi::DoNotDownload
                         };
+                        let (txt, fg, bg, st) = file_priority_pill(priority, f.included);
                         paint_pill_at(
                             pr,
                             Pos2::new(row.right(), cy),
@@ -3485,6 +3781,56 @@ fn detail_files(ui: &mut Ui, rect: Rect, t: &TorrentUi) {
                             ],
                             Stroke::new(1.0, fade(BORDER, 90)),
                         );
+
+                        let mut chosen_priority: Option<FilePriorityUi> = None;
+                        row_resp.context_menu(|ui| {
+                            ui.set_min_width(188.0);
+                            for option in FilePriorityUi::ALL {
+                                let selected = option == priority;
+                                let item = button_sized(
+                                    ui,
+                                    option.label(),
+                                    selected.then_some(Icon::Check),
+                                    ButtonKind::Ghost,
+                                    true,
+                                    26.0,
+                                    12.0,
+                                    180.0,
+                                );
+                                #[cfg(test)]
+                                ui.ctx().memory_mut(|m| {
+                                    m.data.insert_temp(
+                                        Id::unique((
+                                            "ox_test_file_priority_item_rect",
+                                            option.label(),
+                                        )),
+                                        item.rect,
+                                    );
+                                });
+                                if item.clicked() {
+                                    chosen_priority = Some(option);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        #[cfg(test)]
+                        ui.ctx().memory_mut(|m| {
+                            m.data.insert_temp(
+                                Id::unique(("ox_test_file_row_rect", t.id, f.index)),
+                                row,
+                            );
+                        });
+                        row_resp.on_hover_text(format!(
+                            "Download priority: {}. Right-click to change.",
+                            priority.label()
+                        ));
+                        if let Some(priority) = chosen_priority {
+                            actions.push(UiAction::SetFilePriority {
+                                id: t.id,
+                                file_index: f.index,
+                                priority,
+                            });
+                        }
                     }
                     ui.add_space(2.0);
                 });
@@ -3559,5 +3905,425 @@ mod tracker_ui_tests {
         assert!(cols.peers.width() >= 40.0);
         assert!(cols.next.width() >= 70.0);
         assert!(cols.copy.width() >= 20.0);
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    fn tracker(seeds: Option<u32>, peers: Option<u32>, status: TrackerStatusUi) -> TrackerUi {
+        TrackerUi {
+            status,
+            seeds,
+            peers,
+            ..Default::default()
+        }
+    }
+
+    fn downloading(progress: f32) -> TorrentUi {
+        TorrentUi {
+            state: TorrentStateUi::Downloading,
+            progress,
+            ..Default::default()
+        }
+    }
+
+    fn peer(progress: Option<f32>, is_seed: Option<bool>) -> PeerUi {
+        PeerUi {
+            progress,
+            is_seed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn health_uses_tracker_seed_count() {
+        let mut t = downloading(0.2);
+        t.tracker_details = vec![tracker(Some(5), Some(20), TrackerStatusUi::Working)];
+        assert_eq!(torrent_health(&t), TorrentHealth::Healthy);
+
+        t.tracker_details = vec![tracker(Some(4), Some(20), TrackerStatusUi::Working)];
+        assert_eq!(torrent_health(&t), TorrentHealth::Good);
+
+        t.tracker_details = vec![tracker(Some(1), Some(0), TrackerStatusUi::Working)];
+        assert_eq!(torrent_health(&t), TorrentHealth::Good);
+
+        // The best tracker wins when several report different counts.
+        t.tracker_details = vec![
+            tracker(Some(0), Some(0), TrackerStatusUi::Working),
+            tracker(Some(7), Some(3), TrackerStatusUi::Working),
+        ];
+        assert_eq!(torrent_health(&t), TorrentHealth::Healthy);
+    }
+
+    #[test]
+    fn health_without_seeders_depends_on_availability() {
+        // Tracker reports 0 seeders; the connected peers hold enough pieces
+        // together with our own progress (0.4 + 0.4 + 0.3 = 1.1).
+        let mut t = downloading(0.4);
+        t.tracker_details = vec![tracker(Some(0), Some(2), TrackerStatusUi::Working)];
+        t.peers_detail = vec![peer(Some(0.4), Some(false)), peer(Some(0.3), Some(false))];
+        assert_eq!(torrent_health(&t), TorrentHealth::Low);
+
+        // Not enough pieces across the swarm: dead (0.4 + 0.2 = 0.6).
+        t.peers_detail = vec![peer(Some(0.2), Some(false))];
+        assert_eq!(torrent_health(&t), TorrentHealth::Dead);
+
+        // Unknown peer completion contributes nothing.
+        t.peers_detail = vec![peer(None, None), peer(Some(f32::NAN), Some(false))];
+        assert_eq!(torrent_health(&t), TorrentHealth::Dead);
+    }
+
+    #[test]
+    fn health_ignores_error_trackers_and_unknown_data() {
+        let mut t = downloading(0.5);
+        t.tracker_details = vec![tracker(Some(50), Some(80), TrackerStatusUi::Error)];
+        assert_eq!(
+            torrent_health(&t),
+            TorrentHealth::Unknown,
+            "an errored tracker's stale counts must not count"
+        );
+
+        // A working tracker that returned no counts yet leaves the health
+        // unknown until a peer connects or a seeder is seen.
+        t.tracker_details = vec![tracker(None, None, TrackerStatusUi::Working)];
+        assert_eq!(torrent_health(&t), TorrentHealth::Unknown);
+
+        // A tracker that reports leechers but no seeder count does not prove
+        // there are no seeders: still unknown, not dead.
+        t.tracker_details = vec![tracker(None, Some(20), TrackerStatusUi::Working)];
+        assert_eq!(torrent_health(&t), TorrentHealth::Unknown);
+
+        t.peers = 1;
+        t.peers_detail = vec![peer(Some(1.0), Some(true))];
+        assert_eq!(torrent_health(&t), TorrentHealth::Good);
+    }
+
+    #[test]
+    fn health_is_unknown_when_not_active() {
+        let mut t = downloading(0.5);
+        t.tracker_details = vec![tracker(Some(50), Some(80), TrackerStatusUi::Working)];
+        t.peers_detail = vec![peer(Some(1.0), Some(true))];
+        for state in [
+            TorrentStateUi::Paused,
+            TorrentStateUi::Completed,
+            TorrentStateUi::Error,
+        ] {
+            t.state = state;
+            assert_eq!(torrent_health(&t), TorrentHealth::Unknown, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn health_counts_yourself_when_seeding() {
+        let mut t = TorrentUi {
+            state: TorrentStateUi::Seeding,
+            progress: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            torrent_health(&t),
+            TorrentHealth::Good,
+            "a seeder with no peers can still share the torrent"
+        );
+        t.tracker_details = vec![tracker(Some(4), Some(3), TrackerStatusUi::Working)];
+        assert_eq!(torrent_health(&t), TorrentHealth::Good);
+        t.tracker_details = vec![tracker(Some(8), Some(3), TrackerStatusUi::Working)];
+        assert_eq!(torrent_health(&t), TorrentHealth::Healthy);
+    }
+
+    #[test]
+    fn health_tooltip_explains_the_level() {
+        let mut t = downloading(0.25);
+        t.tracker_details = vec![tracker(Some(6), Some(10), TrackerStatusUi::Working)];
+        let tip = health_tooltip(&t);
+        assert!(tip.contains("Torrent Health: Healthy"), "{tip}");
+        assert!(tip.contains("Seeders: 6"), "{tip}");
+        assert!(tip.contains("Availability: 0.25"), "{tip}");
+        let paused = TorrentUi {
+            state: TorrentStateUi::Paused,
+            ..t.clone()
+        };
+        let tip = health_tooltip(&paused);
+        assert!(tip.contains("Torrent Health: Unknown"), "{tip}");
+    }
+
+    #[test]
+    fn health_sort_puts_best_swarms_first() {
+        let mut healthy = downloading(0.1);
+        healthy.id = 1;
+        healthy.name = "healthy".into();
+        healthy.tracker_details = vec![tracker(Some(9), Some(2), TrackerStatusUi::Working)];
+        let mut dead = downloading(0.1);
+        dead.id = 2;
+        dead.name = "dead".into();
+        dead.tracker_details = vec![tracker(Some(0), Some(0), TrackerStatusUi::Working)];
+        let model = UiModel {
+            torrents: vec![dead, healthy],
+            ..Default::default()
+        };
+        let state = TransfersState {
+            sort_key: SortKey::Health,
+            sort_asc: false,
+            ..Default::default()
+        };
+        let rows = filtered_sorted(&model, &state);
+        let ids: Vec<usize> = rows.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![1, 2], "best health first when sorting descending");
+    }
+
+    #[test]
+    fn health_column_is_optional_and_fits_at_minimum_window_width() {
+        assert!(!TransfersState::default().show_health_column);
+        // 1180 px window minus the 248 px sidebar.
+        let table = Rect::from_min_size(Pos2::ZERO, Vec2::new(932.0, 30.0));
+        let hidden = Columns::new(table, false);
+        assert!(hidden.health.is_none());
+        let shown = Columns::new(table, true);
+        let health = shown.health.expect("health column");
+        assert!(
+            shown.name.width() >= 120.0,
+            "name width {}",
+            shown.name.width()
+        );
+        assert!(health.width() >= 56.0);
+        assert!(shown.status.right() <= health.left());
+        assert!(health.right() <= shown.seeds.left());
+        assert!(shown.seeds.right() <= shown.peers.left());
+        assert!(shown.eta.right() <= shown.ratio.left());
+        // The last column ends inside the right padding (one gap is reserved).
+        assert!(shown.ratio.right() <= table.right() - 12.0);
+        assert!(shown.ratio.right() >= table.right() - 23.0);
+    }
+}
+
+#[cfg(test)]
+mod file_priority_tests {
+    use super::*;
+
+    fn priority_model() -> UiModel {
+        let mut model = UiModel::default();
+        model.vpn.gate_open = true;
+        model.torrents = vec![TorrentUi {
+            id: 7,
+            name: "Priority Files".to_owned(),
+            state: TorrentStateUi::Downloading,
+            files: vec![
+                FileUi {
+                    index: 0,
+                    name: "first.bin".to_owned(),
+                    length: 10_000,
+                    included: true,
+                    priority: FilePriorityUi::Normal,
+                },
+                FileUi {
+                    index: 1,
+                    name: "second.bin".to_owned(),
+                    length: 5_000,
+                    included: false,
+                    priority: FilePriorityUi::DoNotDownload,
+                },
+            ],
+            ..Default::default()
+        }];
+        model
+    }
+
+    fn run_files_frame(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        actions: &mut Vec<UiAction>,
+        events: Vec<egui::Event>,
+    ) {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 520.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_pass(raw, |ctx| {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::unique("ox_file_priority_test"),
+                UiBuilder::new()
+                    .max_rect(screen)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            detail_panel(&mut ui, screen, model, state, actions);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    fn click_files(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        actions: &mut Vec<UiAction>,
+        pos: Pos2,
+        button: egui::PointerButton,
+    ) {
+        let modifiers = egui::Modifiers::default();
+        run_files_frame(
+            ctx,
+            model,
+            state,
+            actions,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+        );
+        run_files_frame(
+            ctx,
+            model,
+            state,
+            actions,
+            vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers,
+            }],
+        );
+    }
+
+    fn file_row_rect(ctx: &egui::Context, torrent: usize, file: usize) -> Rect {
+        ctx.memory(|m| {
+            m.data
+                .get_temp::<Rect>(Id::unique(("ox_test_file_row_rect", torrent, file)))
+        })
+        .expect("file row must be laid out")
+    }
+
+    fn priority_item_rect(ctx: &egui::Context, label: &str) -> Rect {
+        ctx.memory(|m| {
+            m.data
+                .get_temp::<Rect>(Id::unique(("ox_test_file_priority_item_rect", label)))
+        })
+        .unwrap_or_else(|| panic!("missing file priority menu item {label}"))
+    }
+
+    #[test]
+    fn file_priority_menu_labels_and_pills() {
+        assert_eq!(FilePriorityUi::default(), FilePriorityUi::Normal);
+        assert_eq!(
+            FilePriorityUi::ALL.map(FilePriorityUi::label),
+            [
+                "Do Not Download",
+                "Very Low",
+                "Low",
+                "Normal",
+                "High",
+                "Very High",
+                "Highest"
+            ]
+        );
+        assert_eq!(
+            file_priority_pill(FilePriorityUi::DoNotDownload, false).0,
+            "Skipped"
+        );
+        assert_eq!(file_priority_pill(FilePriorityUi::VeryLow, true).0, "Very Low");
+        assert_eq!(file_priority_pill(FilePriorityUi::Normal, true).0, "Normal");
+        assert_eq!(file_priority_pill(FilePriorityUi::Highest, true).0, "Highest");
+        // An excluded file always reads as skipped, whatever priority it carries.
+        assert_eq!(file_priority_pill(FilePriorityUi::High, false).0, "Skipped");
+    }
+
+    #[test]
+    fn files_tab_right_click_menu_sets_a_file_priority() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = priority_model();
+        let mut state = TransfersState::default();
+        state.selected_id = Some(7);
+        state.detail_tab = DetailTab::Files;
+        let mut actions = Vec::new();
+
+        run_files_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        let row0 = file_row_rect(&ctx, 7, 0);
+        click_files(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            row0.center(),
+            egui::PointerButton::Secondary,
+        );
+        // The open context menu lays out its items on the next passes.
+        run_files_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        run_files_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        let labels = FilePriorityUi::ALL.map(FilePriorityUi::label);
+        let rects: Vec<Rect> = labels
+            .iter()
+            .map(|label| priority_item_rect(&ctx, label))
+            .collect();
+        for pair in rects.windows(2) {
+            assert!(
+                pair[1].top() > pair[0].top(),
+                "priority menu items must be listed top to bottom in ALL order"
+            );
+        }
+        let highest = priority_item_rect(&ctx, "Highest");
+        click_files(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            highest.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::SetFilePriority {
+                    id: 7,
+                    file_index: 0,
+                    priority: FilePriorityUi::Highest
+                }
+            )),
+            "choosing Highest must emit SetFilePriority for file 0: {actions:?}"
+        );
+
+        // The second row's menu targets its own file index.
+        actions.clear();
+        run_files_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        let row1 = file_row_rect(&ctx, 7, 1);
+        click_files(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            row1.center(),
+            egui::PointerButton::Secondary,
+        );
+        run_files_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        run_files_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        let do_not_download = priority_item_rect(&ctx, "Do Not Download");
+        click_files(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            do_not_download.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                UiAction::SetFilePriority {
+                    id: 7,
+                    file_index: 1,
+                    priority: FilePriorityUi::DoNotDownload
+                }
+            )),
+            "choosing Do Not Download must emit SetFilePriority for file 1: {actions:?}"
+        );
     }
 }

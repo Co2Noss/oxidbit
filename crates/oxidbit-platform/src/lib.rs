@@ -1,24 +1,32 @@
-//! Windows platform integration for OxidBit.
+//! Platform integration for OxidBit (Windows, macOS and Linux).
 //!
 //! This crate keeps all operating-system specific glue in one place:
 //!
-//! * App paths (`%APPDATA%\OxidBit`, `%LOCALAPPDATA%\OxidBit`, downloads).
-//! * Current-user (`HKCU`) registration for `magnet:` links and `.torrent` files.
-//!   Registration is never automatic; the app or a script calls it explicitly.
-//! * Native file/folder pickers, Explorer and URL launching, NordVPN detection.
+//! * App paths: on Windows `%APPDATA%\OxidBit` and `%LOCALAPPDATA%\OxidBit`; on
+//!   macOS `~/Library/Application Support/OxidBit`; on Linux
+//!   `$XDG_CONFIG_HOME/oxidbit` and `$XDG_DATA_HOME/oxidbit` (with
+//!   `~/.config/oxidbit` and `~/.local/share/oxidbit` fallbacks). Downloads
+//!   default to `Downloads/OxidBit` in the user's home folder on every platform.
+//! * Shell registration for `magnet:` links and `.torrent` files: the current
+//!   user's registry on Windows (`HKCU\Software\Classes`), and an
+//!   `oxidbit.desktop` entry plus `xdg-mime default` on Linux. On macOS the app
+//!   bundle's `Info.plist` owns those handlers, so the register calls return an
+//!   error. Registration is never automatic; the app or a script calls it
+//!   explicitly.
+//! * Native file/folder pickers, folder and URL launching, NordVPN detection.
 //! * Small pure helpers: magnet argument extraction and human-readable
 //!   byte/speed/ETA/ratio formatting.
-//! * A single-instance guard: a Windows named mutex (`Global\OxidBit.SingleInstance`,
-//!   with a `Local\OxidBit.SingleInstance` fallback if the global name is denied)
-//!   guarantees one GUI copy, and a local forwarder on `127.0.0.1:47823` sends
+//! * A single-instance guard: a local forwarder on `127.0.0.1:47823` sends
 //!   `magnet:` links and existing `.torrent` file paths from later launches to the
-//!   primary process. New builds answer a short handshake; older builds without the
-//!   handshake are recognized by a running `oxidbit.exe` window. A second launch
-//!   also restores and focuses the primary window.
+//!   primary process. On Windows a named mutex (`Global\OxidBit.SingleInstance`,
+//!   with a `Local\OxidBit.SingleInstance` fallback) makes startup race-safe, new
+//!   builds answer a short handshake, and a second launch restores the primary
+//!   window. On other platforms the listener bind on that port is the lock.
 //!
 //! Registry helpers touch only `HKEY_CURRENT_USER\Software\Classes`. They mark
 //! the keys they create with `OxidBitOwned = "1"` so unregistering never removes
-//! a handler that belongs to another application.
+//! a handler that belongs to another application. The Linux desktop entry uses
+//! `X-OxidBit-Owned=true` for the same reason.
 
 use std::collections::VecDeque;
 use std::env;
@@ -40,9 +48,13 @@ use windows_sys::Win32::Foundation::{
     LPARAM, SetLastError,
 };
 #[cfg(windows)]
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -52,11 +64,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use thiserror::Error;
+#[cfg(windows)]
 use winreg::RegKey;
 #[cfg(windows)]
 use winreg::RegValue;
 #[cfg(windows)]
 use winreg::enums::RegType;
+#[cfg(windows)]
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 
 /// Local TCP port used to forward magnet links to an already running OxidBit.
@@ -68,13 +82,20 @@ const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47823";
 const SINGLE_INSTANCE_MUTEX: &str = "Global\\OxidBit.SingleInstance";
 /// Session-local fallback used only when Windows denies the global name
 /// (for example, a locked-down account without global-object access).
+#[cfg(windows)]
 const SINGLE_INSTANCE_MUTEX_SESSION: &str = "Local\\OxidBit.SingleInstance";
 
+#[cfg(windows)]
 const MAGNET_KEY: &str = r"Software\Classes\magnet";
+#[cfg(windows)]
 const TORRENT_EXT_KEY: &str = r"Software\Classes\.torrent";
+#[cfg(windows)]
 const TORRENT_PROGID: &str = "OxidBit.torrent";
+#[cfg(windows)]
 const TORRENT_PROGID_KEY: &str = r"Software\Classes\OxidBit.torrent";
+#[cfg(windows)]
 const OPEN_WITH_PROGIDS_SUBKEY: &str = "OpenWithProgids";
+#[cfg(windows)]
 const OWNED_VALUE: &str = "OxidBitOwned";
 
 const MAX_MAGNET_LEN: usize = 8 * 1024;
@@ -86,9 +107,6 @@ const MAX_FORWARD_BYTES: u64 = 64 * 1024;
 const FORWARD_HELLO_LINE: &str = "OXIDBIT-FORWARD/1";
 /// Reply from a new-build listener; older OxidBit builds send nothing.
 const FORWARD_READY_LINE: &str = "OXIDBIT-READY/1";
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Errors returned by the platform helpers.
 #[derive(Debug, Error)]
@@ -103,53 +121,111 @@ pub enum PlatformError {
     UnsupportedUrl,
     #[error("registry operation was rejected: {0}")]
     Registry(String),
+    #[error("not supported on this platform: {0}")]
+    Unsupported(String),
 }
 
 // ---------------------------------------------------------------------------
 // Paths and elevation
 // ---------------------------------------------------------------------------
 
-/// `%APPDATA%\OxidBit` (roaming config, settings, logs).
+/// Config folder (settings, trackers, logs). Not created by this function.
 ///
-/// The directory is not created by this function.
+/// * Windows: `%APPDATA%\OxidBit`
+/// * macOS: `~/Library/Application Support/OxidBit`
+/// * Linux and other Unix: `$XDG_CONFIG_HOME/oxidbit`, else
+///   `~/.config/oxidbit`
+/// * No home folder: `.oxidbit/config`
 pub fn config_dir() -> PathBuf {
-    if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        return PathBuf::from(appdata).join("OxidBit");
-    }
-    if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Roaming")
-            .join("OxidBit");
-    }
-    PathBuf::from(".oxidbit").join("config")
-}
-
-/// `%LOCALAPPDATA%\OxidBit` (runtime files, session state, extracted DLLs).
-///
-/// The directory is not created by this function.
-pub fn data_dir() -> PathBuf {
-    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        return PathBuf::from(local).join("OxidBit");
-    }
-    if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Local")
-            .join("OxidBit");
-    }
-    PathBuf::from(".oxidbit").join("data")
-}
-
-/// `%USERPROFILE%\Downloads\OxidBit` (default download folder).
-///
-/// The directory is not created by this function.
-pub fn default_download_dir() -> PathBuf {
-    if let Some(profile) = env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
+    #[cfg(windows)]
     {
-        return PathBuf::from(profile).join("Downloads").join("OxidBit");
+        if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(appdata).join("OxidBit");
+        }
+        if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("OxidBit");
+        }
+        PathBuf::from(".oxidbit").join("config")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("OxidBit");
+        }
+        PathBuf::from(".oxidbit").join("config")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("oxidbit");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".config").join("oxidbit");
+        }
+        PathBuf::from(".oxidbit").join("config")
+    }
+}
+
+/// Data folder (runtime files, session state). Not created by this function.
+///
+/// * Windows: `%LOCALAPPDATA%\OxidBit`
+/// * macOS: `~/Library/Application Support/OxidBit`
+/// * Linux and other Unix: `$XDG_DATA_HOME/oxidbit`, else
+///   `~/.local/share/oxidbit`
+/// * No home folder: `.oxidbit/data`
+pub fn data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("OxidBit");
+        }
+        if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("OxidBit");
+        }
+        PathBuf::from(".oxidbit").join("data")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("OxidBit");
+        }
+        PathBuf::from(".oxidbit").join("data")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("oxidbit");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("oxidbit");
+        }
+        PathBuf::from(".oxidbit").join("data")
+    }
+}
+
+/// Default download folder (`Downloads/OxidBit` in the user's home folder on
+/// every platform). Not created by this function.
+pub fn default_download_dir() -> PathBuf {
+    let home = env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()));
+    if let Some(home) = home {
+        return PathBuf::from(home).join("Downloads").join("OxidBit");
     }
     PathBuf::from("Downloads").join("OxidBit")
 }
@@ -163,29 +239,113 @@ pub fn ensure_dir(path: &Path) -> io::Result<()> {
 /// token. The result is cached after the first check.
 pub fn is_elevated() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        let script = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
-        let output = hidden_command("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .output();
-        match output {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .eq_ignore_ascii_case("true"),
-            _ => false,
+    *CACHE.get_or_init(is_elevated_native)
+}
+
+#[cfg(windows)]
+fn is_elevated_native() -> bool {
+    // Use the process token directly (TokenElevation); no PowerShell helper.
+    // SAFETY: handles and the output struct are valid for the duration of the calls.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
         }
-    })
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut TOKEN_ELEVATION as *mut std::ffi::c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(unix)]
+fn is_elevated_native() -> bool {
+    // SAFETY: geteuid has no preconditions and is always available on Unix.
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_elevated_native() -> bool {
+    false
+}
+
+/// Attach this process to the console of the process that started it.
+///
+/// The release Windows build uses the GUI subsystem, so it has no console of
+/// its own. CLI modes (`--help`, `--version`, `--smoke`, `--check-vpn`) call
+/// this first so their output goes to the terminal that launched them.
+/// Returns `true` when the process is attached to a console afterwards.
+#[cfg(windows)]
+pub fn attach_parent_console() -> bool {
+    #[cfg(not(debug_assertions))]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileType,
+            OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+            SetStdHandle,
+        };
+        const FILE_TYPE_UNKNOWN: u32 = 0;
+        // SAFETY: the handle checks only read process state. Closing the console
+        // handle is left to process exit.
+        unsafe {
+            // A redirected stdout (pipe or file, for example from CI) is already
+            // usable. Keep it instead of replacing it with the parent console.
+            let existing = GetStdHandle(STD_OUTPUT_HANDLE);
+            if !existing.is_null()
+                && existing != INVALID_HANDLE_VALUE
+                && GetFileType(existing) != FILE_TYPE_UNKNOWN
+            {
+                return true;
+            }
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                return false;
+            }
+            let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+            let handle = CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                SetStdHandle(STD_OUTPUT_HANDLE, handle);
+                SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+            true
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        // Debug builds keep the console subsystem and already have a console.
+        false
+    }
+}
+
+/// No-op on non-Windows platforms: GUI launch from a terminal keeps its console.
+#[cfg(not(windows))]
+pub fn attach_parent_console() -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------
-// Registry: magnet: protocol and .torrent files (HKCU only)
+// Shell integration: magnet: protocol and .torrent files
 // ---------------------------------------------------------------------------
 
 fn validate_exe(exe_path: &Path) -> Result<String, PlatformError> {
@@ -210,26 +370,31 @@ fn validate_exe(exe_path: &Path) -> Result<String, PlatformError> {
     Ok(exe)
 }
 
+#[cfg(windows)]
 fn open_command(exe: &str) -> String {
     format!("\"{exe}\" \"%1\"")
 }
 
+#[cfg(windows)]
 fn icon_command(exe: &str) -> String {
     format!("\"{exe}\",0")
 }
 
+#[cfg(windows)]
 fn read_reg_string(key_path: &str, value_name: &str) -> Option<String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu.open_subkey_with_flags(key_path, KEY_READ).ok()?;
     key.get_value::<String, _>(value_name).ok()
 }
 
+#[cfg(windows)]
 fn is_not_found(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(2)
 }
 
 /// Delete `key_path` only when it carries the `OxidBitOwned` marker.
 /// Returns `true` when a key was deleted.
+#[cfg(windows)]
 fn delete_owned_key(key_path: &str) -> Result<bool, PlatformError> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     match hkcu.open_subkey_with_flags(key_path, KEY_READ) {
@@ -266,10 +431,12 @@ fn command_contains_exe(command: &str, exe_path: Option<&Path>) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn read_progid_command(progid_key: &str) -> Option<String> {
     read_reg_string(&format!(r"{progid_key}\shell\open\command"), "")
 }
 
+#[cfg(windows)]
 fn register_progid(progid_key: &str, friendly_name: &str, exe: &str) -> Result<(), PlatformError> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu.create_subkey(progid_key)?;
@@ -286,6 +453,7 @@ fn register_progid(progid_key: &str, friendly_name: &str, exe: &str) -> Result<(
 ///
 /// Writes `HKCU\Software\Classes\magnet` and marks the key as OxidBit-owned.
 /// No administrator rights are needed and nothing is changed outside HKCU.
+#[cfg(windows)]
 pub fn register_magnet_protocol(exe_path: &Path) -> Result<(), PlatformError> {
     let exe = validate_exe(exe_path)?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -303,6 +471,7 @@ pub fn register_magnet_protocol(exe_path: &Path) -> Result<(), PlatformError> {
 /// Remove OxidBit's `magnet:` handler, but only if OxidBit registered it.
 ///
 /// If another application currently owns `magnet:`, this is a no-op.
+#[cfg(windows)]
 pub fn unregister_magnet_protocol() -> Result<(), PlatformError> {
     let _ = delete_owned_key(MAGNET_KEY)?;
     Ok(())
@@ -312,6 +481,7 @@ pub fn unregister_magnet_protocol() -> Result<(), PlatformError> {
 ///
 /// When `exe_path` is given, the registered command must point at that exact
 /// executable. When it is `None`, any command mentioning `oxidbit` counts.
+#[cfg(windows)]
 pub fn is_magnet_protocol_registered(exe_path: Option<&Path>) -> bool {
     match read_progid_command(MAGNET_KEY) {
         Some(command) => command_contains_exe(&command, exe_path),
@@ -319,11 +489,13 @@ pub fn is_magnet_protocol_registered(exe_path: Option<&Path>) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn is_our_torrent_progid(value: &str) -> bool {
     value.eq_ignore_ascii_case(TORRENT_PROGID)
 }
 
 /// Empty `REG_NONE` value that marks our ProgID in `OpenWithProgids`.
+#[cfg(windows)]
 fn open_with_progid_value() -> RegValue {
     RegValue {
         bytes: Vec::new(),
@@ -336,6 +508,7 @@ fn open_with_progid_value() -> RegValue {
 /// Writes `HKCU\Software\Classes\.torrent`, adds `OxidBit.torrent` to
 /// `.torrent\OpenWithProgids`, and writes the `OxidBit.torrent` ProgID.
 /// The caller should only do this after an explicit user choice.
+#[cfg(windows)]
 pub fn register_torrent_file(exe_path: &Path) -> Result<(), PlatformError> {
     let exe = validate_exe(exe_path)?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -349,6 +522,7 @@ pub fn register_torrent_file(exe_path: &Path) -> Result<(), PlatformError> {
 /// Remove OxidBit's `.torrent` ProgID, its `OpenWithProgids` entry, and clear
 /// the extension default only if it still points at OxidBit. Other
 /// applications' associations are untouched.
+#[cfg(windows)]
 pub fn unregister_torrent_file() -> Result<(), PlatformError> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     match hkcu.open_subkey_with_flags(TORRENT_EXT_KEY, KEY_READ | KEY_WRITE) {
@@ -376,6 +550,7 @@ pub fn unregister_torrent_file() -> Result<(), PlatformError> {
 }
 
 /// Check whether `.torrent` files are currently associated with OxidBit.
+#[cfg(windows)]
 pub fn is_torrent_file_registered(exe_path: Option<&Path>) -> bool {
     let ext_default = read_reg_string(TORRENT_EXT_KEY, "");
     if !ext_default
@@ -391,11 +566,271 @@ pub fn is_torrent_file_registered(exe_path: Option<&Path>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Shell integration on non-Windows platforms
+// ---------------------------------------------------------------------------
+
+/// Per-user XDG desktop entry helpers (Linux).
+///
+/// One `oxidbit.desktop` entry declares both the `magnet:` scheme and
+/// `.torrent` MIME type. It is written under `$XDG_DATA_HOME/applications`
+/// (default `~/.local/share/applications`) and carries `X-OxidBit-Owned=true`
+/// so unregistering never removes a desktop file that OxidBit did not write.
+/// Because both handlers share the entry, unregistering either one removes
+/// the shared entry.
+#[cfg(target_os = "linux")]
+mod xdg {
+    use super::*;
+
+    const DESKTOP_FILE_NAME: &str = "oxidbit.desktop";
+    const OWNED_MARKER: &str = "X-OxidBit-Owned=true";
+    pub(super) const MAGNET_MIME: &str = "x-scheme-handler/magnet";
+    pub(super) const TORRENT_MIME: &str = "application/x-bittorrent";
+
+    pub(super) fn desktop_path() -> PathBuf {
+        let data = if let Some(dir) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(dir)
+        } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(home).join(".local").join("share")
+        } else {
+            PathBuf::from(".local").join("share")
+        };
+        data.join("applications").join(DESKTOP_FILE_NAME)
+    }
+
+    /// Quote an executable path for a desktop entry `Exec=` line.
+    fn exec_quote(exe: &str) -> String {
+        // Desktop Entry spec: inside double quotes escape `"`, `` ` ``, `$` and
+        // `\`. Field codes start with `%`, so a literal percent sign is doubled.
+        let escaped = exe
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('`', "\\`")
+            .replace('$', "\\$")
+            .replace('%', "%%");
+        format!("\"{escaped}\"")
+    }
+
+    fn desktop_entry(exe: &str) -> String {
+        format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Version=1.0\n\
+             Name=OxidBit\n\
+             Comment=Fast Rust BitTorrent client\n\
+             Exec={} %U\n\
+             Terminal=false\n\
+             Categories=Network;FileTransfer;P2P;\n\
+             MimeType={MAGNET_MIME};{TORRENT_MIME};\n\
+             {OWNED_MARKER}\n",
+            exec_quote(exe)
+        )
+    }
+
+    fn is_owned(content: &str) -> bool {
+        content.lines().any(|line| line.trim() == OWNED_MARKER)
+    }
+
+    /// Write the per-user desktop entry for OxidBit.
+    pub(super) fn write_desktop_entry(exe_path: &Path) -> Result<(), PlatformError> {
+        let exe = validate_exe(exe_path)?;
+        let path = desktop_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, desktop_entry(&exe))?;
+        Ok(())
+    }
+
+    /// Ask `xdg-mime` to make `oxidbit.desktop` the default handler for `mime`.
+    pub(super) fn set_default(mime: &str) -> Result<(), PlatformError> {
+        match Command::new("xdg-mime")
+            .args(["default", DESKTOP_FILE_NAME, mime])
+            .output()
+        {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(PlatformError::Unsupported(format!(
+                "xdg-mime could not set the {mime} handler: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+            Err(err) => Err(PlatformError::Unsupported(format!(
+                "xdg-mime is needed to register file handlers on Linux: {err}"
+            ))),
+        }
+    }
+
+    /// Remove the desktop entry only when OxidBit wrote it.
+    pub(super) fn remove_owned_desktop_entry() -> Result<(), PlatformError> {
+        let path = desktop_path();
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                if is_owned(&content) {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// True when the desktop entry is ours and `xdg-mime` selects it for `mime`.
+    pub(super) fn is_registered(mime: &str, exe_path: Option<&Path>) -> bool {
+        let Ok(content) = fs::read_to_string(desktop_path()) else {
+            return false;
+        };
+        if !is_owned(&content) {
+            return false;
+        }
+        let Some(exec) = content.lines().find_map(|line| line.strip_prefix("Exec=")) else {
+            return false;
+        };
+        let exe_ok = match exe_path {
+            Some(path) => {
+                let exe = path.to_string_lossy();
+                let escaped = exe
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('`', "\\`")
+                    .replace('$', "\\$")
+                    .replace('%', "%%");
+                exec.contains(&format!("\"{escaped}\""))
+            }
+            None => exec.to_ascii_lowercase().contains("oxidbit"),
+        };
+        if !exe_ok {
+            return false;
+        }
+        match Command::new("xdg-mime")
+            .args(["query", "default", mime])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim() == DESKTOP_FILE_NAME
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handlers_not_supported() -> PlatformError {
+    PlatformError::Unsupported(
+        "magnet: and .torrent handlers are set by the app bundle Info.plist on macOS; \
+         the app cannot register them at runtime"
+            .to_string(),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn handlers_not_supported() -> PlatformError {
+    PlatformError::Unsupported("file handler registration is not available on this platform".to_string())
+}
+
+/// Register OxidBit as the current user's handler for `magnet:` links.
+///
+/// Linux: writes `~/.local/share/applications/oxidbit.desktop` (or under
+/// `$XDG_DATA_HOME`), marked `X-OxidBit-Owned=true`, and runs
+/// `xdg-mime default`. macOS and other platforms return an `Unsupported`
+/// error because the app cannot change the handler at runtime.
+#[cfg(not(windows))]
+pub fn register_magnet_protocol(exe_path: &Path) -> Result<(), PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        xdg::write_desktop_entry(exe_path)?;
+        xdg::set_default(xdg::MAGNET_MIME)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        validate_exe(exe_path)?;
+        Err(handlers_not_supported())
+    }
+}
+
+/// Remove OxidBit's `magnet:` handler, but only if OxidBit registered it.
+///
+/// Linux: removes the owned `oxidbit.desktop` entry (never a foreign file).
+/// Other non-Windows platforms have nothing to remove and return `Ok(())`.
+#[cfg(not(windows))]
+pub fn unregister_magnet_protocol() -> Result<(), PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        xdg::remove_owned_desktop_entry()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+/// Check whether `magnet:` links are currently handled by OxidBit.
+/// Non-Windows platforms only report `true` on Linux.
+#[cfg(not(windows))]
+pub fn is_magnet_protocol_registered(exe_path: Option<&Path>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        xdg::is_registered(xdg::MAGNET_MIME, exe_path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = exe_path;
+        false
+    }
+}
+
+/// Register OxidBit as the current user's handler for `.torrent` files.
+/// See [`register_magnet_protocol`] for the Linux desktop entry details.
+#[cfg(not(windows))]
+pub fn register_torrent_file(exe_path: &Path) -> Result<(), PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        xdg::write_desktop_entry(exe_path)?;
+        xdg::set_default(xdg::TORRENT_MIME)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        validate_exe(exe_path)?;
+        Err(handlers_not_supported())
+    }
+}
+
+/// Remove OxidBit's `.torrent` handler, but only if OxidBit registered it.
+#[cfg(not(windows))]
+pub fn unregister_torrent_file() -> Result<(), PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        xdg::remove_owned_desktop_entry()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+/// Check whether `.torrent` files are currently associated with OxidBit.
+/// Non-Windows platforms only report `true` on Linux.
+#[cfg(not(windows))]
+pub fn is_torrent_file_registered(exe_path: Option<&Path>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        xdg::is_registered(xdg::TORRENT_MIME, exe_path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = exe_path;
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Native dialogs and shell launching
 // ---------------------------------------------------------------------------
 
-/// Show a native Windows open-file dialog. Blocks until the user chooses a file
-/// or cancels. Call it from a blocking task, not from the UI thread.
+/// Show a native open-file dialog. Blocks until the user chooses a file or
+/// cancels. Call it from a blocking task, not from the UI thread.
 pub fn pick_file(patterns: &[(&str, &[&str])], title: &str) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
     for (label, extensions) in patterns {
@@ -404,14 +839,14 @@ pub fn pick_file(patterns: &[(&str, &[&str])], title: &str) -> Option<PathBuf> {
     dialog.pick_file()
 }
 
-/// Show a native Windows folder picker. Blocks until the user chooses a folder
-/// or cancels. Call it from a blocking task, not from the UI thread.
+/// Show a native folder picker. Blocks until the user chooses a folder or
+/// cancels. Call it from a blocking task, not from the UI thread.
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
-/// Open a folder in File Explorer. When `path` is a file, open its parent folder
-/// with the file selected.
+/// Open a folder in the system file manager. When `path` is a file, open its
+/// parent folder (Windows also selects the file in Explorer).
 pub fn open_in_explorer(path: &Path) -> Result<(), PlatformError> {
     if !path.exists() {
         return Err(PlatformError::InvalidPath(format!(
@@ -419,26 +854,39 @@ pub fn open_in_explorer(path: &Path) -> Result<(), PlatformError> {
             path.display()
         )));
     }
-    let mut command = Command::new("explorer.exe");
     #[cfg(windows)]
     {
+        let mut command = Command::new("explorer.exe");
         if path.is_dir() {
             command.raw_arg(format!("\"{}\"", path.display()));
         } else {
             command.raw_arg(format!("/select,\"{}\"", path.display()));
         }
         command.spawn()?;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = &mut command;
-        return Err(PlatformError::InvalidPath(
-            "Explorer integration is only available on Windows".to_string(),
-        ));
-    }
-    #[cfg(windows)]
-    {
         Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let target = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.to_path_buf())
+        };
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Command::new(opener).arg(target).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Err(PlatformError::Unsupported(
+            "opening folders is not available on this platform".to_string(),
+        ))
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err(PlatformError::Unsupported(
+            "opening folders is not available on Android".to_string(),
+        ))
     }
 }
 
@@ -468,43 +916,118 @@ pub fn open_url(url: &str) -> Result<(), PlatformError> {
     if host.is_empty() {
         return Err(PlatformError::UnsupportedUrl);
     }
-    // FileProtocolHandler hands http/https URLs to the user's default browser.
-    Command::new("rundll32.exe")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(trimmed)
-        .spawn()?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        // FileProtocolHandler hands http/https URLs to the user's default browser.
+        Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(trimmed)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Command::new(opener).arg(trimmed).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Err(PlatformError::Unsupported(
+            "opening URLs is not available on this platform".to_string(),
+        ))
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err(PlatformError::Unsupported(
+            "opening URLs is not available on Android".to_string(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // NordVPN app helpers
 // ---------------------------------------------------------------------------
 
-/// Locate the installed NordVPN Windows app, if present.
+/// Locate the installed NordVPN app, if present.
+///
+/// * Windows: `%ProgramFiles%\NordVPN\NordVPN.exe` and the per-user install.
+/// * macOS: `/Applications/NordVPN.app` or `~/Applications/NordVPN.app`.
+/// * Linux: the official `nordvpn` CLI in `/usr/bin`, `/snap/bin` or
+///   `/usr/local/bin` (NordVPN for Linux has no GUI executable).
 pub fn detect_nordvpn_app() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(base) = env::var_os(var).filter(|v| !v.is_empty()) {
-            candidates.push(PathBuf::from(base).join("NordVPN").join("NordVPN.exe"));
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = env::var_os(var).filter(|v| !v.is_empty()) {
+                candidates.push(PathBuf::from(base).join("NordVPN").join("NordVPN.exe"));
+            }
         }
+        if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("NordVPN")
+                    .join("NordVPN.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\NordVPN\NordVPN.exe"));
+        candidates.into_iter().find(|path| path.is_file())
     }
-    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        candidates.push(
-            PathBuf::from(local)
-                .join("Programs")
-                .join("NordVPN")
-                .join("NordVPN.exe"),
-        );
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates = vec![PathBuf::from("/Applications/NordVPN.app")];
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(home).join("Applications").join("NordVPN.app"));
+        }
+        candidates.into_iter().find(|path| path.is_dir())
     }
-    candidates.push(PathBuf::from(r"C:\Program Files\NordVPN\NordVPN.exe"));
-    candidates.into_iter().find(|path| path.is_file())
+    #[cfg(target_os = "linux")]
+    {
+        ["/usr/bin/nordvpn", "/snap/bin/nordvpn", "/usr/local/bin/nordvpn"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Start the installed NordVPN app. Does not connect or disconnect the VPN.
+///
+/// * Windows: launches `NordVPN.exe`.
+/// * macOS: opens the `NordVPN` application.
+/// * Linux: returns an error that explains NordVPN for Linux is a CLI app, so
+///   the user must start it from their app menu or run `nordvpn connect`.
 pub fn launch_nordvpn_app() -> Result<(), PlatformError> {
     let path = detect_nordvpn_app().ok_or(PlatformError::NordVpnNotFound)?;
-    Command::new(path).spawn()?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        Command::new(path).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(path).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = path;
+        Err(PlatformError::Unsupported(
+            "NordVPN for Linux is a command-line app; start it from your app menu or run 'nordvpn connect' in a terminal".to_string(),
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err(PlatformError::Unsupported(
+            "launching NordVPN is not available on this platform".to_string(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -760,40 +1283,33 @@ impl Drop for NamedMutex {
     }
 }
 
+#[cfg(windows)]
 fn acquire_named_mutex_named(name: &str) -> io::Result<Option<NamedMutex>> {
-    #[cfg(windows)]
-    {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // Windows does not clear the thread's last error on success. Reset it
-        // before CreateMutexW so a stale ERROR_ALREADY_EXISTS cannot make a
-        // freshly created mutex look like an existing one.
-        // SAFETY: SetLastError has no preconditions and affects only this thread.
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // Windows does not clear the thread's last error on success. Reset it
+    // before CreateMutexW so a stale ERROR_ALREADY_EXISTS cannot make a
+    // freshly created mutex look like an existing one.
+    // SAFETY: SetLastError has no preconditions and affects only this thread.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string for this call.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    if handle.is_null() {
+        // Keep the OS error (access denied or privilege not held) so the
+        // caller can decide whether to forward or try the local fallback.
+        return Err(io::Error::last_os_error());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
         unsafe {
-            SetLastError(0);
+            CloseHandle(handle);
         }
-        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string for this call.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
-        if handle.is_null() {
-            // Keep the OS error (access denied or privilege not held) so the
-            // caller can decide whether to forward or try the local fallback.
-            return Err(io::Error::last_os_error());
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
-            unsafe {
-                CloseHandle(handle);
-            }
-            return Ok(None);
-        }
-        Ok(Some(NamedMutex {
-            handle: handle as isize,
-        }))
+        return Ok(None);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = name;
-        Ok(None)
-    }
+    Ok(Some(NamedMutex {
+        handle: handle as isize,
+    }))
 }
 
 #[cfg(windows)]
@@ -941,11 +1457,6 @@ fn has_running_oxidbit_window() -> bool {
         );
     }
     search.found
-}
-
-#[cfg(not(windows))]
-fn has_running_oxidbit_window() -> bool {
-    false
 }
 
 /// A running single-instance listener. Incoming magnet links are queued until
@@ -1113,7 +1624,10 @@ impl SingleInstance {
                 listener.set_nonblocking(true)?;
                 Ok(InstanceRole::Primary(Self::start_listener(listener, None)?))
             }
-            Err(bind_err) => match forward_to(addr, args) {
+            // The listener bind is the lock on non-Windows platforms. If the
+            // bind failed, another instance may still be starting its listener,
+            // so retry briefly before giving up.
+            Err(bind_err) => match forward_with_retry(addr, args) {
                 Ok(()) => Ok(InstanceRole::Forwarded),
                 Err(forward_err) => Err(io::Error::new(
                     forward_err.kind(),
@@ -1157,6 +1671,7 @@ impl SingleInstance {
         })
     }
 
+    #[cfg(windows)]
     fn without_listener(mutex: Option<NamedMutex>) -> Self {
         Self {
             queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -1333,19 +1848,6 @@ fn forward_to(addr: SocketAddr, args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Misc helpers
-// ---------------------------------------------------------------------------
-
-fn hidden_command(program: &str) -> Command {
-    let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,29 +2012,68 @@ mod tests {
     #[test]
     fn app_paths_are_under_oxidbit() {
         let config = config_dir();
-        assert_eq!(config.file_name().and_then(|n| n.to_str()), Some("OxidBit"));
-        if env::var_os("APPDATA").is_some() {
-            assert_eq!(
-                config
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str()),
-                Some("Roaming")
-            );
-        }
-
         let data = data_dir();
-        assert_eq!(data.file_name().and_then(|n| n.to_str()), Some("OxidBit"));
-        if env::var_os("LOCALAPPDATA").is_some() {
-            assert_eq!(
-                data.parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str()),
-                Some("Local")
-            );
-        }
-
         let downloads = default_download_dir();
+        #[cfg(windows)]
+        {
+            assert_eq!(config.file_name().and_then(|n| n.to_str()), Some("OxidBit"));
+            if env::var_os("APPDATA").is_some() {
+                assert_eq!(
+                    config
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str()),
+                    Some("Roaming")
+                );
+            }
+            assert_eq!(data.file_name().and_then(|n| n.to_str()), Some("OxidBit"));
+            if env::var_os("LOCALAPPDATA").is_some() {
+                assert_eq!(
+                    data.parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str()),
+                    Some("Local")
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(config.file_name().and_then(|n| n.to_str()), Some("OxidBit"));
+            assert_eq!(data.file_name().and_then(|n| n.to_str()), Some("OxidBit"));
+            if env::var_os("HOME").is_some() {
+                assert_eq!(
+                    config
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str()),
+                    Some("Application Support")
+                );
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert_eq!(config.file_name().and_then(|n| n.to_str()), Some("oxidbit"));
+            assert_eq!(data.file_name().and_then(|n| n.to_str()), Some("oxidbit"));
+            if env::var_os("HOME").is_some() && env::var_os("XDG_CONFIG_HOME").is_none() {
+                assert_eq!(
+                    config
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str()),
+                    Some(".config")
+                );
+            }
+            if env::var_os("HOME").is_some() && env::var_os("XDG_DATA_HOME").is_none() {
+                assert_eq!(
+                    data.parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str()),
+                    Some(".local")
+                );
+            }
+        }
+        let _ = (&config, &data);
         assert_eq!(
             downloads.file_name().and_then(|n| n.to_str()),
             Some("OxidBit")
@@ -1544,6 +2085,13 @@ mod tests {
                 .and_then(|n| n.to_str()),
             Some("Downloads")
         );
+    }
+
+    #[test]
+    fn unsupported_error_names_the_platform_limit() {
+        let message = PlatformError::Unsupported("feature X".to_string()).to_string();
+        assert!(message.contains("not supported on this platform"), "{message}");
+        assert!(message.contains("feature X"), "{message}");
     }
 
     #[test]
@@ -1598,6 +2146,7 @@ mod tests {
         assert!(!is_torrent_file_registered(Some(&missing)));
     }
 
+    #[cfg(windows)]
     #[test]
     fn torrent_progid_helpers_match_only_our_progid() {
         assert_eq!(OPEN_WITH_PROGIDS_SUBKEY, "OpenWithProgids");

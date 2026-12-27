@@ -42,7 +42,19 @@ reannounce request.
   finishes cancelling.
 - UDP tracker URLs without an explicit host and port are skipped before status
   registration.
-- Added unit tests for the monitor, the announce-event state machine and
-  optional response counts (10 pass, 1 ignored). Run them with
+- HTTP tracker responses treat a missing `peers` list (and a missing
+  `interval`) as empty/default instead of failing the announce. Trackers such
+  as `open.tracker.cl` leave out `peers` when they have no IPv4 peers, which
+  previously reported `missing field 'peers'` as a tracker error.
+- UDP tracker requests resend the same packet and transaction id every 4
+  seconds for up to 15 seconds (4 tries), so one lost UDP datagram no longer
+  fails an announce. The error now names the tracker address, the request kind
+  (`connect` or `announce`) and the try count.
+- When a UDP tracker resolves to both IPv4 and IPv6, the two announces race:
+  the first success is used at once and only a failure waits for the other
+  address family, so a dead family does not delay a working announce.
+- Added unit tests for the monitor, the announce-event state machine,
+  optional response counts/lists, UDP retry, UDP timeout messages and the
+  dual-stack address-family race (16 pass, 1 ignored). Run them with
   `cargo test --manifest-path vendor/librqbit-tracker-comms/Cargo.toml --lib`.
   Delete `Cargo.lock` and `target/` afterwards if needed.

@@ -880,17 +880,22 @@ impl OxidBitApp {
         );
 
         let pad_x = 8.0;
-        let header_h = 72.0_f32;
+        // Space between the drop button and the divider under the header.
+        let header_gap = 8.0_f32;
         let bottom_h = 155.0_f32;
         let inner_w = (rect.width() - pad_x * 2.0).max(80.0);
 
         // Quick actions: sidebar search and the dashed Add / drop target.
+        // The header is laid out first without a fixed height; the divider and
+        // the scrolling rail start below the real bottom of the drop button,
+        // so different font metrics or DPI scaling cannot cut or cover it.
         let mut open_add = false;
+        let mut header_bottom = rect.top();
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(Rect::from_min_max(
                     Pos2::new(rect.left() + pad_x, rect.top()),
-                    Pos2::new(rect.right() - pad_x, rect.top() + header_h),
+                    Pos2::new(rect.right() - pad_x, rect.bottom()),
                 ))
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
@@ -898,11 +903,16 @@ impl OxidBitApp {
                 ui.add_space(6.0);
                 sidebar_search_field(ui, &mut self.transfers.sidebar_search, inner_w);
                 ui.add_space(5.0);
-                if sidebar_drop_button(ui, inner_w).clicked() {
+                let drop = sidebar_drop_button(ui, inner_w);
+                header_bottom = drop.rect.bottom();
+                if drop.clicked() {
                     open_add = true;
                 }
             },
         );
+        let header_h = (header_bottom - rect.top() + header_gap)
+            .clamp(56.0, (rect.height() - bottom_h - 80.0).max(56.0))
+            .round();
         if open_add {
             self.transfers.open_add_modal = true;
         }
@@ -1656,6 +1666,11 @@ fn sidebar_search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response
 
 fn sidebar_drop_button(ui: &mut Ui, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    #[cfg(test)]
+    ui.ctx().memory_mut(|m| {
+        m.data
+            .insert_temp(Id::unique("ox_test_sidebar_drop_rect"), rect);
+    });
     let hovered = resp.hovered();
     let p = ui.painter();
     p.rect_filled(
@@ -1974,6 +1989,11 @@ fn tracker_health_row(ui: &mut Ui, width: f32, host: &str, dot: Color32, right: 
 
 fn sidebar_throughput(ui: &mut Ui, width: f32, model: &UiModel) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 68.0), Sense::hover());
+    #[cfg(test)]
+    ui.ctx().memory_mut(|m| {
+        m.data
+            .insert_temp(Id::unique("ox_test_sidebar_throughput_rect"), rect);
+    });
     let p = ui.painter();
     panel_bg(p, rect, BG_MAIN, BORDER, 6);
     let inner = rect.shrink2(Vec2::new(8.0, 5.0));
@@ -3870,6 +3890,94 @@ mod tests {
         assert!(settings_hit, "Settings button must request the Settings view");
     }
 
+    #[test]
+    fn columns_toolbar_menu_toggles_the_health_column() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = toolbar_test_model();
+        let mut state = TransfersState::default();
+        let mut actions = Vec::new();
+        assert!(!state.show_health_column, "health column starts off");
+
+        // First frame lays out the toolbar and records the Columns button.
+        let _ = run_toolbar_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        let button: Rect = ctx
+            .memory(|m| {
+                m.data
+                    .get_temp(Id::unique("ox_test_columns_button_rect"))
+            })
+            .expect("Columns toolbar button must be laid out");
+        assert!(button.width() >= 40.0, "Columns button rect: {button:?}");
+        click_toolbar_at(&ctx, &model, &mut state, &mut actions, button.center());
+
+        // With the menu open, the next pass lays out its item.
+        let _ = run_toolbar_frame(&ctx, &model, &mut state, &mut actions, Vec::new());
+        let item: Rect = ctx
+            .memory(|m| {
+                m.data
+                    .get_temp(Id::unique("ox_test_column_menu_item_rect"))
+            })
+            .expect("Columns menu must list the Torrent Health column");
+        assert!(item.width() >= 100.0, "menu item rect: {item:?}");
+        click_toolbar_at(&ctx, &model, &mut state, &mut actions, item.center());
+        assert!(
+            state.show_health_column,
+            "clicking the menu item must turn on the Torrent Health column"
+        );
+    }
+
+    #[test]
+    fn health_header_right_click_menu_turns_the_column_off() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = toolbar_test_model();
+        let mut state = TransfersState::default();
+        state.show_health_column = true;
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(932.0, 600.0));
+
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+        let header: Rect = ctx
+            .memory(|m| {
+                m.data
+                    .get_temp(Id::unique(("ox_test_col_header_rect", "Health")))
+            })
+            .expect("Health header must exist while the column is shown");
+        assert!(header.width() >= 50.0, "Health header rect: {header:?}");
+
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            header.center(),
+            egui::PointerButton::Secondary,
+        );
+        // The open context menu lays out its item on the next pass.
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+        let item: Rect = ctx
+            .memory(|m| {
+                m.data
+                    .get_temp(Id::unique("ox_test_column_menu_item_rect"))
+            })
+            .expect("header context menu must list the Torrent Health column");
+
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            item.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            !state.show_health_column,
+            "the header context menu must turn off the Torrent Health column"
+        );
+    }
+
     fn sidebar_test_rect() -> Rect {
         Rect::from_min_size(Pos2::ZERO, Vec2::new(SIDEBAR_W, 720.0))
     }
@@ -3917,13 +4025,53 @@ mod tests {
         let _ = run_sidebar_frame(ctx, app, vec![release]);
     }
 
+    fn sidebar_test_rects(ctx: &egui::Context) -> (Rect, Rect) {
+        ctx.memory(|m| {
+            (
+                m.data
+                    .get_temp::<Rect>(Id::unique("ox_test_sidebar_drop_rect"))
+                    .expect("sidebar drop button rect"),
+                m.data
+                    .get_temp::<Rect>(Id::unique("ox_test_sidebar_throughput_rect"))
+                    .expect("sidebar throughput rect"),
+            )
+        })
+    }
+
+    #[test]
+    fn sidebar_quick_actions_clear_the_scroll_rail_divider() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let mut app = test_app(tracker_menu_model());
+        let _ = run_sidebar_frame(&ctx, &mut app, Vec::new());
+        let (drop, throughput) = sidebar_test_rects(&ctx);
+        assert!(
+            drop.height() >= 28.0,
+            "drop button must not be clipped: {drop:?}"
+        );
+        // The divider sits between the two, 8 px below the drop button.
+        assert!(
+            throughput.top() >= drop.bottom() + 10.0,
+            "throughput card must start below the drop button with the header divider between them: drop={drop:?} throughput={throughput:?}"
+        );
+    }
+
     #[test]
     fn sidebar_pointer_clicks_trigger_navigation_and_filters() {
         let ctx = egui::Context::default();
         install_theme(&ctx);
 
+        // Rows inside the scroll rail shift with the measured header height;
+        // the bottom pinned gear and VPN strip do not.
+        let mut probe = test_app(tracker_menu_model());
+        let _ = run_sidebar_frame(&ctx, &mut probe, Vec::new());
+        let (drop, throughput) = sidebar_test_rects(&ctx);
+        let header_h = throughput.top() - 4.0;
+        let old_header_h = 72.0;
+        let rail_shift = header_h - old_header_h;
+
         let mut app = test_app(tracker_menu_model());
-        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 50.0));
+        click_sidebar_at(&ctx, &mut app, drop.center());
         assert!(
             app.transfers.open_add_modal,
             "sidebar drop/Add button must open the Add modal"
@@ -3931,7 +4079,7 @@ mod tests {
 
         let mut app = test_app(tracker_menu_model());
         app.transfers.status_filter = StatusFilter::Paused;
-        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 179.5));
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 179.5 + rail_shift));
         assert_eq!(
             app.transfers.status_filter,
             StatusFilter::All,
@@ -3939,7 +4087,7 @@ mod tests {
         );
 
         let mut app = test_app(tracker_menu_model());
-        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 391.0));
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 391.0 + rail_shift));
         assert_eq!(
             app.transfers.category_filter,
             CategoryFilter::Category(CategoryUi::Software),
@@ -3948,7 +4096,7 @@ mod tests {
 
         let mut app = test_app(tracker_menu_model());
         app.select_torrent(7);
-        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 502.5));
+        click_sidebar_at(&ctx, &mut app, Pos2::new(100.0, 502.5 + rail_shift));
         assert_eq!(app.view, View::Transfers);
         assert_eq!(
             app.transfers.detail_tab,

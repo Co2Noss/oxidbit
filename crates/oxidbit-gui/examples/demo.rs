@@ -414,6 +414,7 @@ fn torrent(
                 name: n.to_owned(),
                 length: l,
                 included: true,
+                priority: FilePriorityUi::Normal,
             })
             .collect(),
         self_peer: Some(PeerUi {

@@ -250,7 +250,7 @@ pub(crate) fn settings_view(
                     page_header(
                         ui,
                         "Settings",
-                        "Tune downloads, engine behavior and Windows integration.",
+                        "Tune downloads, engine behavior and system integration.",
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -618,20 +618,50 @@ fn windows_card(
     state: &mut SettingsState,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, Icon::Gear, BLUE, "Windows integration", |ui| {
+    let card_title = if cfg!(windows) {
+        "Windows integration"
+    } else if cfg!(target_os = "linux") {
+        "Desktop integration"
+    } else {
+        "System integration"
+    };
+    let card_desc = if cfg!(windows) {
+        "Register OxidBit for magnet: links and .torrent files in Windows."
+    } else if cfg!(target_os = "linux") {
+        "Register OxidBit for magnet: links and .torrent files with a desktop entry and xdg-mime."
+    } else if cfg!(target_os = "macos") {
+        "Registering OxidBit for magnet: links and .torrent files is not available on macOS in this version (it needs an app bundle Info.plist)."
+    } else {
+        "Registering OxidBit for magnet: links and .torrent files is not available on this platform yet."
+    };
+    let card_note = if cfg!(windows) {
+        "Stored in your user profile (HKCU). No administrator rights needed. Adds OxidBit to the .torrent \"Open with\" list too."
+    } else if cfg!(target_os = "linux") {
+        "Writes ~/.local/share/applications/oxidbit.desktop and makes it the default handler with xdg-mime. No administrator rights needed."
+    } else if cfg!(target_os = "macos") {
+        "macOS sets file handlers from the app bundle Info.plist; runtime registration is not available in this version."
+    } else {
+        "File handler registration is not available on this platform."
+    };
+    settings_card(ui, Icon::Gear, BLUE, card_title, |ui| {
         let w = ui.available_width();
-        let mut handler = state.draft.magnet_handler_registered;
-        let before = handler;
-        switch_row(
-            ui,
-            w,
-            "Open magnets and .torrent files with OxidBit",
-            "Register OxidBit for magnet: links and .torrent files in Windows.",
-            &mut handler,
-        );
-        if handler != before {
-            state.draft.magnet_handler_registered = handler;
-            actions.push(UiAction::SetMagnetHandler(handler));
+        if cfg!(any(windows, target_os = "linux")) {
+            let mut handler = state.draft.magnet_handler_registered;
+            let before = handler;
+            switch_row(
+                ui,
+                w,
+                "Open magnets and .torrent files with OxidBit",
+                card_desc,
+                &mut handler,
+            );
+            if handler != before {
+                state.draft.magnet_handler_registered = handler;
+                actions.push(UiAction::SetMagnetHandler(handler));
+            }
+        } else {
+            // No runtime registration exists here, so do not show a dead switch.
+            ui.label(RichText::new(card_desc).font(f_reg(10.5)).color(MUTED));
         }
         ui.horizontal_wrapped(|ui| {
             for (label, registered) in [
@@ -661,7 +691,7 @@ fn windows_card(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Stored in your user profile (HKCU). No administrator rights needed. Adds OxidBit to the .torrent \"Open with\" list too.")
+            RichText::new(card_note)
                 .font(f_reg(10.5))
                 .color(FAINT),
         );
@@ -724,7 +754,7 @@ fn about_card(ui: &mut Ui, version: &str, model: &UiModel) {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "A native Rust torrent client for Windows with a direct connection mode, an optional VPN gate (NordVPN app or built-in WireGuard using official NordVPN configs), and automatic GitHub tracker lists.",
+                        "A native Rust torrent client for Windows, Linux, and macOS with a direct connection mode, an optional VPN gate on Windows (NordVPN app or built-in WireGuard using official NordVPN configs), and automatic GitHub tracker lists.",
                     )
                     .font(f_reg(11.5))
                     .color(TEXT_SOFT),
@@ -734,7 +764,14 @@ fn about_card(ui: &mut Ui, version: &str, model: &UiModel) {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                for tag in ["Rust engine", "BoringTun + Wintun", "egui", "Windows"] {
+                let tags: &[&str] = if cfg!(windows) {
+                    &["Rust engine", "BoringTun + Wintun", "egui", "Windows"]
+                } else if cfg!(target_os = "macos") {
+                    &["Rust engine", "egui", "macOS"]
+                } else {
+                    &["Rust engine", "egui", "Linux"]
+                };
+                for tag in tags {
                     pill(ui, tag, MUTED, PANEL2, Some(BORDER));
                 }
             });

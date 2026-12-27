@@ -27,22 +27,22 @@
 //!   the torrent's own announce list. [`TorrentView::trackers`] always shows
 //!   the trackers the live engine actually holds for that torrent.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, ListenerMode,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStats, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, FilePriority as EngineFilePriority,
+    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStats, TorrentStatsState,
 };
 pub use librqbit::MseMode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 mod geoip;
 mod magnet;
@@ -137,12 +137,127 @@ pub enum TorrentCategory {
     Uncategorized,
 }
 
+/// Per-file download priority shown in the Files tab.
+///
+/// `DoNotDownload` excludes the file from the download (`only_files`). Every
+/// other level selects the file; higher levels are fetched first and ties keep
+/// file index order. `Normal` is the default for every file.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePriority {
+    DoNotDownload,
+    VeryLow,
+    Low,
+    #[default]
+    Normal,
+    High,
+    VeryHigh,
+    Highest,
+}
+
+impl FilePriority {
+    /// Menu order used by the UI: Do Not Download first, then lowest to highest.
+    pub const ALL: [FilePriority; 7] = [
+        FilePriority::DoNotDownload,
+        FilePriority::VeryLow,
+        FilePriority::Low,
+        FilePriority::Normal,
+        FilePriority::High,
+        FilePriority::VeryHigh,
+        FilePriority::Highest,
+    ];
+
+    /// Human-readable name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DoNotDownload => "Do Not Download",
+            Self::VeryLow => "Very Low",
+            Self::Low => "Low",
+            Self::Normal => "Normal",
+            Self::High => "High",
+            Self::VeryHigh => "Very High",
+            Self::Highest => "Highest",
+        }
+    }
+
+    /// True when the file is selected for download.
+    pub fn is_download(self) -> bool {
+        self != Self::DoNotDownload
+    }
+
+    fn to_engine(self) -> EngineFilePriority {
+        match self {
+            Self::DoNotDownload => EngineFilePriority::DoNotDownload,
+            Self::VeryLow => EngineFilePriority::VeryLow,
+            Self::Low => EngineFilePriority::Low,
+            Self::Normal => EngineFilePriority::Normal,
+            Self::High => EngineFilePriority::High,
+            Self::VeryHigh => EngineFilePriority::VeryHigh,
+            Self::Highest => EngineFilePriority::Highest,
+        }
+    }
+
+    fn from_engine(priority: EngineFilePriority) -> Self {
+        match priority {
+            EngineFilePriority::DoNotDownload => Self::DoNotDownload,
+            EngineFilePriority::VeryLow => Self::VeryLow,
+            EngineFilePriority::Low => Self::Low,
+            EngineFilePriority::Normal => Self::Normal,
+            EngineFilePriority::High => Self::High,
+            EngineFilePriority::VeryHigh => Self::VeryHigh,
+            EngineFilePriority::Highest => Self::Highest,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TorrentFileView {
     pub index: usize,
     pub name: String,
     pub length: u64,
+    /// True when the file is selected for download (`priority != DoNotDownload`).
     pub included: bool,
+    /// Download priority selected by the user.
+    pub priority: FilePriority,
+}
+
+/// Current priority levels for a torrent handle. An engine that never received
+/// explicit levels derives them from `only_files`.
+fn handle_file_priorities(handle: &ManagedTorrent, file_count: usize) -> Vec<FilePriority> {
+    if let Some(levels) = handle.file_priorities() {
+        if levels.len() == file_count {
+            return levels.into_iter().map(FilePriority::from_engine).collect();
+        }
+    }
+    let only_files = handle.only_files();
+    (0..file_count)
+        .map(|index| {
+            let included = only_files
+                .as_ref()
+                .is_none_or(|selected| selected.contains(&index));
+            if included {
+                FilePriority::Normal
+            } else {
+                FilePriority::DoNotDownload
+            }
+        })
+        .collect()
+}
+
+fn apply_file_priorities(
+    handle: &ManagedTorrent,
+    priorities: &[FilePriority],
+) -> Result<(), TorrentError> {
+    let levels: Vec<EngineFilePriority> = priorities
+        .iter()
+        .copied()
+        .map(FilePriority::to_engine)
+        .collect();
+    handle
+        .update_file_priorities(&levels)
+        .map_err(|e| TorrentError::Engine(format!("{e:#}")))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -280,12 +395,118 @@ pub enum TorrentError {
     Io(#[from] std::io::Error),
 }
 
+/// Sliding-window data rate built from a monotonically increasing byte
+/// counter. Rates are averaged over up to [`RateWindow::WINDOW`] so one engine
+/// sample without new bytes decays the rate instead of making the UI speed
+/// blink off and on.
+#[derive(Debug, Default)]
+struct RateWindow {
+    samples: VecDeque<(Instant, u64)>,
+    rate_bps: u64,
+}
+
+impl RateWindow {
+    /// Samples older than this are dropped when newer ones exist.
+    const WINDOW: Duration = Duration::from_secs(3);
+    /// Do not compute a rate before this much time has passed.
+    const MIN_ELAPSED: Duration = Duration::from_millis(250);
+    /// New samples closer than this only refresh the newest counter value.
+    /// This keeps the sample count bounded even if callers poll rapidly.
+    const MIN_SAMPLE_GAP: Duration = Duration::from_millis(100);
+    /// Hard cap on retained samples.
+    const MAX_SAMPLES: usize = 64;
+
+    /// Record `counter` at `now` and return the rate in bytes per second.
+    /// A counter that goes backwards (engine restart, or a new peer that reuses
+    /// an old address) restarts the window instead of reporting a huge spike.
+    fn sample(&mut self, now: Instant, counter: u64) -> u64 {
+        if let Some((_, last)) = self.samples.back() {
+            if counter < *last {
+                self.reset();
+            }
+        }
+        match self.samples.back_mut() {
+            Some((last_t, last_c)) => {
+                if now.saturating_duration_since(*last_t) < Self::MIN_SAMPLE_GAP {
+                    // Keep the newest counter value but keep the sample's
+                    // original timestamp, so the window still spans time.
+                    *last_c = counter;
+                } else {
+                    self.samples.push_back((now, counter));
+                }
+            }
+            None => self.samples.push_back((now, counter)),
+        }
+        while self.samples.len() > 2 {
+            let Some((oldest_t, _)) = self.samples.front() else {
+                break;
+            };
+            if now.saturating_duration_since(*oldest_t) > Self::WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        while self.samples.len() > Self::MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        let Some((oldest_t, oldest_c)) = self.samples.front().copied() else {
+            self.rate_bps = 0;
+            return 0;
+        };
+        let elapsed = now.saturating_duration_since(oldest_t);
+        if self.samples.len() < 2 || elapsed < Self::MIN_ELAPSED {
+            return self.rate_bps;
+        }
+        let delta = counter.saturating_sub(oldest_c) as u128;
+        let micros = elapsed.as_micros().max(1);
+        self.rate_bps = ((delta * 1_000_000) / micros).min(u64::MAX as u128) as u64;
+        self.rate_bps
+    }
+
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.rate_bps = 0;
+    }
+}
+
+/// Rate windows for the session, each torrent, and each peer. librqbit exposes
+/// cumulative byte counters only, and its built-in estimators use very short
+/// windows (about 0.4 s per torrent), which makes speeds flicker.
+#[derive(Debug, Default)]
+struct SpeedTracker {
+    session_down: RateWindow,
+    session_up: RateWindow,
+    torrents: HashMap<usize, TorrentRates>,
+}
+
+#[derive(Debug, Default)]
+struct TorrentRates {
+    down: RateWindow,
+    up: RateWindow,
+    peers: HashMap<String, PeerRates>,
+}
+
+#[derive(Debug, Default)]
+struct PeerRates {
+    down: RateWindow,
+    up: RateWindow,
+}
+
+impl SpeedTracker {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct Inner {
     config: RwLock<TorrentConfig>,
     session: RwLock<Option<Arc<Session>>>,
     /// Serializes start/stop so a VPN loss and reconnect cannot race.
     lifecycle: tokio::sync::Mutex<()>,
     added: Mutex<HashMap<String, u64>>,
+    /// Smoothed rates derived from the engine's cumulative counters.
+    speeds: Mutex<SpeedTracker>,
 }
 
 /// Result of one add request.
@@ -351,6 +572,7 @@ impl TorrentManager {
                 session: RwLock::new(None),
                 lifecycle: tokio::sync::Mutex::new(()),
                 added: Mutex::new(HashMap::new()),
+                speeds: Mutex::new(SpeedTracker::default()),
             }),
         }
     }
@@ -632,6 +854,8 @@ impl TorrentManager {
     pub async fn snapshot(&self) -> EngineSnapshot {
         let config = self.config();
         let Some(session) = self.session() else {
+            // Engine stopped: drop all windows so a restart starts from zero.
+            self.inner.speeds.lock().expect("speeds lock").clear();
             return EngineSnapshot {
                 session: SessionView {
                     running: false,
@@ -663,17 +887,31 @@ impl TorrentManager {
         let handles: Vec<Arc<ManagedTorrent>> =
             session.with_torrents(|torrents| torrents.map(|(_, h)| h.clone()).collect());
         let api = Api::new(session.clone(), None);
+        let now = Instant::now();
+        let mut speeds = self.inner.speeds.lock().expect("speeds lock");
+        let session_download_bps = speeds
+            .session_down
+            .sample(now, session_stats.counters.fetched_bytes);
+        let session_upload_bps = speeds
+            .session_up
+            .sample(now, session_stats.counters.uploaded_bytes);
         let mut torrents: Vec<TorrentView> = handles
             .iter()
-            .map(|handle| self.build_torrent_view(&api, handle))
+            .map(|handle| {
+                let rates = speeds.torrents.entry(handle.id()).or_default();
+                self.build_torrent_view(&api, handle, rates)
+            })
             .collect();
+        let live_ids: HashSet<usize> = handles.iter().map(|h| h.id()).collect();
+        speeds.torrents.retain(|id, _| live_ids.contains(id));
+        drop(speeds);
         torrents.sort_by_key(|t| t.id);
 
         EngineSnapshot {
             session: SessionView {
                 running: true,
-                download_bps: session_stats.download_speed.as_bytes(),
-                upload_bps: session_stats.upload_speed.as_bytes(),
+                download_bps: session_download_bps,
+                upload_bps: session_upload_bps,
                 total_downloaded: session_stats.counters.fetched_bytes,
                 total_uploaded: session_stats.counters.uploaded_bytes,
                 dht_nodes,
@@ -687,7 +925,12 @@ impl TorrentManager {
         }
     }
 
-    fn build_torrent_view(&self, api: &Api, handle: &Arc<ManagedTorrent>) -> TorrentView {
+    fn build_torrent_view(
+        &self,
+        api: &Api,
+        handle: &Arc<ManagedTorrent>,
+        rates: &mut TorrentRates,
+    ) -> TorrentView {
         let stats: TorrentStats = handle.stats();
         let id = handle.id();
         let info_hash = handle.info_hash().as_string();
@@ -697,7 +940,6 @@ impl TorrentManager {
             .unwrap_or_else(|| format!("Torrent {}", &info_hash[..info_hash.len().min(12)]));
 
         let metadata = handle.metadata.load_full();
-        let only_files = handle.only_files();
         let mut files: Vec<TorrentFileView> = Vec::new();
         let mut piece_size: u64 = 0;
         let mut total_pieces_from_meta: u32 = 0;
@@ -705,16 +947,15 @@ impl TorrentManager {
             let info = meta.info.info();
             piece_size = info.piece_length as u64;
             total_pieces_from_meta = meta.info.lengths().total_pieces();
+            let priorities = handle_file_priorities(handle, meta.file_infos.len());
             for (index, fd) in meta.info.iter_file_details().enumerate() {
-                let included = only_files
-                    .as_ref()
-                    .map(|selected| selected.contains(&index))
-                    .unwrap_or(true);
+                let priority = priorities.get(index).copied().unwrap_or_default();
                 files.push(TorrentFileView {
                     index,
                     name: fd.filename.to_string(),
                     length: fd.len,
-                    included,
+                    included: priority.is_download(),
+                    priority,
                 });
             }
         }
@@ -739,14 +980,27 @@ impl TorrentManager {
             Vec::new()
         };
         let tracker_details = build_tracker_details(&trackers, &tracker_statuses, live.is_some());
-        let download_bps = live.map(|l| l.download_speed.as_bytes()).unwrap_or(0);
-        let upload_bps = live.map(|l| l.upload_speed.as_bytes()).unwrap_or(0);
+        let (download_bps, upload_bps) = match live {
+            Some(l) => {
+                let now = Instant::now();
+                (
+                    rates.down.sample(now, l.snapshot.fetched_bytes),
+                    rates.up.sample(now, l.snapshot.uploaded_bytes),
+                )
+            }
+            None => {
+                // Paused or not live yet: no speed, and start fresh on resume.
+                rates.down.reset();
+                rates.up.reset();
+                (0, 0)
+            }
+        };
         let mut peers = live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
         let seeds = live
             .map(|l| l.snapshot.peer_stats.live_seeders)
             .unwrap_or(0);
 
-        let mut peers_detail = collect_peer_details(handle);
+        let mut peers_detail = collect_peer_details(handle, &mut rates.peers);
         if peers == 0 && !peers_detail.is_empty() {
             peers = peers_detail.len().min(u32::MAX as usize) as u32;
         }
@@ -835,6 +1089,60 @@ impl TorrentManager {
         let session = self.session().ok_or(TorrentError::NotRunning)?;
         let handle = self.handle(&session, id)?;
         Ok(handle.reannounce_trackers(tracker))
+    }
+
+    /// Set the download priority of one file of a torrent.
+    ///
+    /// `DoNotDownload` removes the file from `only_files`; every other level
+    /// selects it and orders downloads from highest to lowest priority. Works
+    /// for live, paused and initializing torrents.
+    pub fn set_file_priority(
+        &self,
+        id: usize,
+        file_index: usize,
+        priority: FilePriority,
+    ) -> Result<(), TorrentError> {
+        let session = self.session().ok_or(TorrentError::NotRunning)?;
+        let handle = self.handle(&session, id)?;
+        let metadata = handle
+            .metadata
+            .load_full()
+            .ok_or_else(|| TorrentError::Engine("torrent metadata is not available yet".into()))?;
+        let file_count = metadata.file_infos.len();
+        if file_index >= file_count {
+            return Err(TorrentError::InvalidInput(format!(
+                "file index {file_index} is out of range for torrent {id} ({file_count} files)"
+            )));
+        }
+        let mut levels = handle_file_priorities(&handle, file_count);
+        if levels[file_index] == priority {
+            return Ok(());
+        }
+        levels[file_index] = priority;
+        apply_file_priorities(&handle, &levels)
+    }
+
+    /// Replace every file priority of a torrent. `priorities.len()` must match
+    /// the torrent's file count. Used to restore priorities saved by the backend.
+    pub fn set_file_priorities(
+        &self,
+        id: usize,
+        priorities: &[FilePriority],
+    ) -> Result<(), TorrentError> {
+        let session = self.session().ok_or(TorrentError::NotRunning)?;
+        let handle = self.handle(&session, id)?;
+        let metadata = handle
+            .metadata
+            .load_full()
+            .ok_or_else(|| TorrentError::Engine("torrent metadata is not available yet".into()))?;
+        let file_count = metadata.file_infos.len();
+        if priorities.len() != file_count {
+            return Err(TorrentError::InvalidInput(format!(
+                "expected {file_count} file priorities for torrent {id}, got {}",
+                priorities.len()
+            )));
+        }
+        apply_file_priorities(&handle, priorities)
     }
 
     pub async fn pause(&self, id: usize) -> Result<(), TorrentError> {
@@ -1065,6 +1373,8 @@ fn estimate_eta(total_bytes: u64, downloaded_bytes: u64, down_bps: u64) -> Optio
 fn build_peer_view(
     address: String,
     client: Option<String>,
+    download_bps: u64,
+    upload_bps: u64,
     downloaded: u64,
     uploaded: u64,
     progress: Option<f32>,
@@ -1075,10 +1385,8 @@ fn build_peer_view(
         address,
         client,
         country,
-        // librqbit 9.1 exposes per-peer cumulative counters, not per-peer
-        // instantaneous rates.
-        download_bps: 0,
-        upload_bps: 0,
+        download_bps,
+        upload_bps,
         downloaded,
         uploaded,
         progress: progress.map(|p| p.clamp(0.0, 1.0)),
@@ -1135,18 +1443,30 @@ fn build_tracker_details(
         .collect()
 }
 
-fn collect_peer_details(handle: &Arc<ManagedTorrent>) -> Vec<PeerView> {
+fn collect_peer_details(
+    handle: &Arc<ManagedTorrent>,
+    rates: &mut HashMap<String, PeerRates>,
+) -> Vec<PeerView> {
     let Some(live) = handle.live() else {
+        rates.clear();
         return Vec::new();
     };
     let snapshot = live.per_peer_stats_snapshot(Default::default());
+    let now = Instant::now();
+    let mut listed = HashSet::with_capacity(snapshot.peers.len());
     let mut peers: Vec<PeerView> = snapshot
         .peers
         .into_iter()
         .map(|(address, stats)| {
+            let peer_rates = rates.entry(address.clone()).or_default();
+            let download_bps = peer_rates.down.sample(now, stats.counters.fetched_bytes);
+            let upload_bps = peer_rates.up.sample(now, stats.counters.uploaded_bytes);
+            listed.insert(address.clone());
             build_peer_view(
                 address,
                 stats.client_name,
+                download_bps,
+                upload_bps,
                 stats.counters.fetched_bytes,
                 stats.counters.uploaded_bytes,
                 stats.progress,
@@ -1154,9 +1474,16 @@ fn collect_peer_details(handle: &Arc<ManagedTorrent>) -> Vec<PeerView> {
             )
         })
         .collect();
+    // Forget peers that disconnected so a later peer with the same address
+    // starts from a clean window.
+    rates.retain(|address, _| listed.contains(address));
+    // Peers that moved bytes in either direction sort first, so the peer we
+    // are uploading to is at the top (and inside the 100-row UI cap).
     peers.sort_by(|a, b| {
-        b.downloaded
-            .cmp(&a.downloaded)
+        let a_total = a.downloaded.saturating_add(a.uploaded);
+        let b_total = b.downloaded.saturating_add(b.uploaded);
+        b_total
+            .cmp(&a_total)
             .then_with(|| a.address.cmp(&b.address))
     });
     peers
@@ -1547,6 +1874,7 @@ mod tests {
             name: name.to_string(),
             length,
             included: true,
+            priority: FilePriority::Normal,
         }
     }
 
@@ -1731,18 +2059,73 @@ mod tests {
 
     #[test]
     fn peer_view_resolves_country_from_address() {
-        let us = build_peer_view("8.8.8.8:51413".into(), None, 10, 20, Some(0.42), Some(false));
+        let us = build_peer_view("8.8.8.8:51413".into(), None, 0, 0, 10, 20, Some(0.42), Some(false));
         let country = us.country.expect("public IPv4 peer must resolve");
         assert_eq!(country.code, "US");
         assert_eq!(country.name, "United States");
 
-        let ca = build_peer_view("[2001:4860:4860::8888]:6881".into(), None, 0, 0, Some(1.0), Some(true));
+        let ca = build_peer_view("[2001:4860:4860::8888]:6881".into(), None, 0, 0, 0, 0, Some(1.0), Some(true));
         let country = ca.country.expect("public IPv6 peer must resolve");
         assert_eq!(country.code, "CA");
         assert_eq!(country.name, "Canada");
 
-        assert!(build_peer_view("127.0.0.1:51413".into(), None, 0, 0, None, None).country.is_none());
-        assert!(build_peer_view("192.0.2.88:52114".into(), None, 0, 0, Some(0.5), Some(false)).country.is_none());
+        assert!(build_peer_view("127.0.0.1:51413".into(), None, 0, 0, 0, 0, None, None).country.is_none());
+        assert!(build_peer_view("192.0.2.88:52114".into(), None, 0, 0, 0, 0, Some(0.5), Some(false)).country.is_none());
+    }
+
+    #[test]
+    fn rate_window_smooths_single_empty_samples() {
+        let t0 = Instant::now();
+        let mut rate = RateWindow::default();
+        assert_eq!(rate.sample(t0, 0), 0);
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(250), 250_000),
+            1_000_000
+        );
+        // One sample without new bytes: the rate decays, it does not drop to 0.
+        let held = rate.sample(t0 + Duration::from_millis(500), 250_000);
+        assert!(held > 0 && held < 1_000_000, "held rate: {held}");
+        // A full window without new bytes decays to zero.
+        assert_eq!(rate.sample(t0 + Duration::from_millis(3_500), 250_000), 0);
+    }
+
+    #[test]
+    fn rate_window_restarts_when_counter_decreases() {
+        let t0 = Instant::now();
+        let mut rate = RateWindow::default();
+        assert_eq!(rate.sample(t0, 1_000_000), 0);
+        assert_eq!(
+            rate.sample(t0 + Duration::from_secs(1), 3_000_000),
+            2_000_000
+        );
+        // Counter reset: the window starts again, no negative or huge spike.
+        assert_eq!(rate.sample(t0 + Duration::from_millis(1_250), 10), 0);
+        assert_eq!(
+            rate.sample(t0 + Duration::from_millis(1_500), 250_010),
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn rate_window_caps_rapid_samples_and_keeps_the_window() {
+        let t0 = Instant::now();
+        let mut rate = RateWindow::default();
+        let mut bps = 0;
+        // Poll every 1 ms for 1 s at 1 MB/s: the window must still measure
+        // about 1 MB/s and must not grow without bound.
+        for ms in 0..=1_000u64 {
+            bps = rate.sample(t0 + Duration::from_millis(ms), ms * 1_000);
+        }
+        assert!(bps > 900_000 && bps < 1_100_000, "rate: {bps}");
+        assert!(rate.samples.len() <= RateWindow::MAX_SAMPLES);
+        assert!(rate.samples.len() > 2);
+        // A long run at 2 MB/s stays near 2 MB/s with a full window.
+        for ms in 1_001..=10_000u64 {
+            let counter = 1_000_000 + (ms - 1_000) * 2_000;
+            bps = rate.sample(t0 + Duration::from_millis(ms), counter);
+        }
+        assert!(bps > 1_800_000 && bps < 2_200_000, "rate: {bps}");
+        assert!(rate.samples.len() <= RateWindow::MAX_SAMPLES);
     }
 
     #[test]
@@ -2111,6 +2494,193 @@ mod tests {
                 .await,
             Err(TorrentError::NotRunning)
         ));
+    }
+
+    #[test]
+    fn file_priority_labels_and_serde() {
+        assert_eq!(
+            FilePriority::ALL.map(FilePriority::label),
+            [
+                "Do Not Download",
+                "Very Low",
+                "Low",
+                "Normal",
+                "High",
+                "Very High",
+                "Highest"
+            ]
+        );
+        assert_eq!(FilePriority::default(), FilePriority::Normal);
+        assert!(!FilePriority::DoNotDownload.is_download());
+        assert!(FilePriority::VeryLow.is_download());
+        // Stable JSON names for the persisted priority store.
+        let json = serde_json::to_string(&FilePriority::DoNotDownload).unwrap();
+        assert_eq!(json, "\"do_not_download\"");
+        assert_eq!(
+            serde_json::from_str::<FilePriority>("\"very_high\"").unwrap(),
+            FilePriority::VeryHigh
+        );
+        assert_eq!(
+            serde_json::from_str::<FilePriority>("\"normal\"").unwrap(),
+            FilePriority::Normal
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_priorities_change_selection_order_and_survive_pause_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let a: Vec<u8> = (0..32_768u32).map(|i| (i % 251) as u8).collect();
+        let b: Vec<u8> = (0..49_152u32).map(|i| (i % 241) as u8).collect();
+        let c: Vec<u8> = (0..16_384u32).map(|i| (i % 239) as u8).collect();
+        std::fs::write(source.join("a.bin"), &a).unwrap();
+        std::fs::write(source.join("b.bin"), &b).unwrap();
+        std::fs::write(source.join("c.bin"), &c).unwrap();
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some("Priority Test"),
+                trackers: Vec::new(),
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("downloads"),
+            state_dir: root.path().join("state"),
+            listen_port: port,
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            ..Default::default()
+        });
+        manager.start().await.unwrap();
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions {
+                    paused: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = added.id;
+
+        // Wait for the paused torrent to expose all three files.
+        let mut view = None;
+        for _ in 0..80 {
+            let snap = manager.snapshot().await;
+            if let Some(t) = snap.torrents.into_iter().find(|t| t.id == id) {
+                if t.files.len() == 3
+                    && matches!(t.state, TorrentState::Paused | TorrentState::Completed)
+                {
+                    view = Some(t);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let view = view.expect("torrent did not settle paused with 3 files");
+        let file_index = |name: &str| {
+            view.files
+                .iter()
+                .position(|f| f.name.ends_with(name))
+                .unwrap_or_else(|| panic!("missing file {name}: {:?}", view.files))
+        };
+        let (ia, ib, ic) = (file_index("a.bin"), file_index("b.bin"), file_index("c.bin"));
+        assert!(view.files.iter().all(|f| f.included));
+        assert!(view.files.iter().all(|f| f.priority == FilePriority::Normal));
+
+        // Unknown file indices and wrong level counts are errors and change nothing.
+        assert!(matches!(
+            manager.set_file_priority(id, 9, FilePriority::High),
+            Err(TorrentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            manager.set_file_priorities(id, &[FilePriority::Normal]),
+            Err(TorrentError::InvalidInput(_))
+        ));
+        let snap = manager.snapshot().await;
+        let t = snap.torrents.iter().find(|t| t.id == id).unwrap();
+        assert!(t.files.iter().all(|f| f.priority == FilePriority::Normal));
+        let all_bytes = (a.len() + b.len() + c.len()) as u64;
+        assert_eq!(t.total_bytes, all_bytes);
+
+        // Set priorities while paused: a.bin is excluded, b.bin highest, c.bin low.
+        manager
+            .set_file_priority(id, ia, FilePriority::DoNotDownload)
+            .unwrap();
+        manager
+            .set_file_priority(id, ib, FilePriority::Highest)
+            .unwrap();
+        manager
+            .set_file_priority(id, ic, FilePriority::Low)
+            .unwrap();
+        let snap = manager.snapshot().await;
+        let t = snap.torrents.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(t.files[ia].priority, FilePriority::DoNotDownload);
+        assert!(!t.files[ia].included);
+        assert_eq!(t.files[ib].priority, FilePriority::Highest);
+        assert_eq!(t.files[ic].priority, FilePriority::Low);
+        assert!(t.files[ib].included && t.files[ic].included);
+        // Selected bytes only count the files that are downloaded.
+        assert_eq!(t.total_bytes, (b.len() + c.len()) as u64);
+
+        // Resume: the paused-to-live transition keeps the chosen levels and selection.
+        manager.resume(id).await.unwrap();
+        let mut live = None;
+        for _ in 0..80 {
+            let snap = manager.snapshot().await;
+            if let Some(t) = snap.torrents.into_iter().find(|t| t.id == id) {
+                if matches!(t.state, TorrentState::Downloading | TorrentState::Seeding) {
+                    live = Some(t);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let live = live.expect("torrent did not go live after resume");
+        assert_eq!(live.files[ia].priority, FilePriority::DoNotDownload);
+        assert!(!live.files[ia].included);
+        assert_eq!(live.files[ib].priority, FilePriority::Highest);
+        assert_eq!(live.files[ic].priority, FilePriority::Low);
+        assert_eq!(live.total_bytes, (b.len() + c.len()) as u64);
+
+        // Changing a file while the torrent is live selects it again.
+        manager
+            .set_file_priority(id, ia, FilePriority::High)
+            .unwrap();
+        let snap = manager.snapshot().await;
+        let t = snap.torrents.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(t.files[ia].priority, FilePriority::High);
+        assert!(t.files[ia].included);
+        assert_eq!(t.total_bytes, all_bytes);
+
+        // Pause, then restore a full level set the way the backend does on restart.
+        manager.pause(id).await.unwrap();
+        let restored = [
+            FilePriority::VeryLow,
+            FilePriority::Normal,
+            FilePriority::VeryHigh,
+        ];
+        manager.set_file_priorities(id, &restored).unwrap();
+        let snap = manager.snapshot().await;
+        let t = snap.torrents.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(t.files[ia].priority, FilePriority::VeryLow);
+        assert_eq!(t.files[ib].priority, FilePriority::Normal);
+        assert_eq!(t.files[ic].priority, FilePriority::VeryHigh);
+        assert!(t.files.iter().all(|f| f.included));
+        assert_eq!(t.total_bytes, all_bytes);
+        manager.stop().await;
     }
 
     #[test]
@@ -4169,6 +4739,144 @@ mod tests {
         manager.stop().await;
         fake_task.abort();
         tracker_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seeder_snapshot_lists_uploading_peer_with_live_speed() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "OxidBit Upload Visibility Test";
+        let seed_root = root.path().join("seed");
+        std::fs::create_dir_all(&seed_root).unwrap();
+        // 256 KiB at a 64 KiB/s upload limit keeps the seeder uploading for
+        // about four seconds, long enough to sample many snapshots.
+        let payload: Vec<u8> = (0..262_144u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(seed_root.join("payload.bin"), &payload).unwrap();
+        let created = create_torrent(
+            &seed_root,
+            CreateTorrentOptions {
+                name: Some(name),
+                trackers: Vec::new(),
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let free_port = || {
+            let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let seed_port = free_port();
+        let mut leech_port = free_port();
+        while leech_port == seed_port {
+            leech_port = free_port();
+        }
+
+        let seeder = TorrentManager::new(TorrentConfig {
+            download_dir: seed_root.clone(),
+            state_dir: root.path().join("seed-state"),
+            listen_port: seed_port,
+            download_limit_kib: 0,
+            upload_limit_kib: 64,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        seeder.start().await.unwrap();
+        let seeded = seeder
+            .add(
+                AddSource::TorrentBytes(torrent_bytes.clone()),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut seeder_ready = false;
+        let mut seeder_last = String::from("no snapshot");
+        for _ in 0..120 {
+            let snap = seeder.snapshot().await;
+            if let Some(t) = snap.torrents.iter().find(|t| t.id == seeded.id) {
+                seeder_last = format!(
+                    "state={:?} progress={} pieces={}/{}",
+                    t.state, t.progress, t.pieces_have, t.total_pieces
+                );
+                if t.state == TorrentState::Seeding {
+                    seeder_ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            seeder_ready,
+            "seeder did not finish checking seed files: {seeder_last}"
+        );
+
+        let leecher = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("leech"),
+            state_dir: root.path().join("leech-state"),
+            listen_port: leech_port,
+            download_limit_kib: 0,
+            upload_limit_kib: 0,
+            max_peers: Some(20),
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            blocklist_file: None,
+            mse_mode: MseMode::Disabled,
+        });
+        leecher.start().await.unwrap();
+        let session = leecher.session().unwrap();
+        let seeder_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), seed_port);
+        let response = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    initial_peers: Some(vec![seeder_addr]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let _leecher_handle = response.into_handle().unwrap();
+
+        let mut uploading_peer: Option<(String, u64, u64)> = None;
+        let mut saw_torrent_upload_bps = false;
+        let mut last_seen = String::from("no snapshot");
+        for _ in 0..600 {
+            let snap = seeder.snapshot().await;
+            if let Some(t) = snap.torrents.iter().find(|t| t.id == seeded.id) {
+                last_seen = format!(
+                    "state={:?} upload_bps={} uploaded={} peers={:?}",
+                    t.state, t.upload_bps, t.uploaded_bytes, t.peers_detail
+                );
+                saw_torrent_upload_bps |= t.upload_bps > 0;
+                if let Some(peer) = t
+                    .peers_detail
+                    .iter()
+                    .find(|p| p.uploaded > 0 && p.upload_bps > 0)
+                {
+                    uploading_peer = Some((peer.address.clone(), peer.uploaded, peer.upload_bps));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        leecher.stop().await;
+        seeder.stop().await;
+        assert!(
+            uploading_peer.is_some(),
+            "seeder snapshot never listed an uploading peer with a live upload speed; last: {last_seen}"
+        );
+        assert!(
+            saw_torrent_upload_bps,
+            "seeder torrent never reported a positive upload speed; last: {last_seen}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

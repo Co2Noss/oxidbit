@@ -1,7 +1,8 @@
 //! # oxidbit-wireguard
 //!
 //! A small, native Windows userspace WireGuard client built for OxidBit from
-//! two proven pieces:
+//! two proven pieces (tunnel setup is Windows-only; on other platforms config
+//! parsing and key generation work, and `connect` returns `WgError::Unsupported`):
 //!
 //! * **[BoringTun](https://github.com/cloudflare/boringtun)** — the WireGuard
 //!   protocol state machine (Noise handshake, encryption, timers, rekeying).
@@ -66,7 +67,11 @@
 //! ```
 
 mod config;
+#[cfg(windows)]
 mod network;
+#[cfg(not(windows))]
+mod stub;
+#[cfg(windows)]
 mod tunnel;
 
 use thiserror::Error;
@@ -75,8 +80,12 @@ pub use config::{
     WgConfig, WgInterfaceConfig, WgPeerConfig, WgSummary, generate_keypair, parse_endpoint,
     sample_config_text,
 };
+#[cfg(windows)]
 pub use network::wintun_dll_path;
+#[cfg(windows)]
 pub use tunnel::{DEFAULT_MTU, TunnelHandle, TunnelState, TunnelStatus, connect};
+#[cfg(not(windows))]
+pub use stub::{DEFAULT_MTU, TunnelHandle, TunnelState, TunnelStatus, connect, wintun_dll_path};
 
 /// Friendly name of the Wintun adapter created by this crate.
 pub const ADAPTER_NAME: &str = "OxidBit VPN";
@@ -84,9 +93,17 @@ pub const ADAPTER_NAME: &str = "OxidBit VPN";
 /// Tunnel type / description of the Wintun adapter.
 pub const ADAPTER_DESCRIPTION: &str = "OxidBit WireGuard";
 
-/// Returns true when OxidBit is running with Administrator rights.
+/// Returns true when OxidBit is running with Administrator rights (Windows) or
+/// as root (Unix).
 pub fn is_elevated() -> bool {
-    network::is_elevated()
+    #[cfg(windows)]
+    {
+        network::is_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        stub::is_elevated()
+    }
 }
 
 /// Errors from configuration parsing, tunnel setup or cleanup.
@@ -143,4 +160,8 @@ pub enum WgError {
     /// Unexpected JSON from a Windows networking command.
     #[error("Network data parse error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// The feature is not available on this operating system.
+    #[error("not supported on this platform: {0}")]
+    Unsupported(String),
 }

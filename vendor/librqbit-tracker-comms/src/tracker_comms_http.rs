@@ -139,6 +139,9 @@ pub struct TrackerResponse<'a> {
     pub warning_message: Option<ByteBuf<'a>>,
     /// Optional tracker-reported seeder count (absent in some replies).
     pub complete: Option<u64>,
+    /// Announce interval. Some trackers omit it; zero makes the announce loop
+    /// fall back to its default interval.
+    #[serde(default)]
     pub interval: u64,
     #[serde(rename = "min interval")]
     pub min_interval: Option<u64>,
@@ -149,7 +152,10 @@ pub struct TrackerResponse<'a> {
     /// Optional tracker-reported completed download count.
     #[serde(default)]
     pub downloaded: Option<u64>,
-    #[serde(borrow)]
+    /// IPv4 peer list. Trackers omit `peers` (or send only `peers6`) when
+    /// they have no IPv4 peers for the swarm; treat that as an empty list
+    /// instead of rejecting the whole announce.
+    #[serde(default, borrow)]
     pub peers: Peers<'a, SocketAddrV4>,
     #[serde(default, borrow)]
     pub peers6: Peers<'a, SocketAddrV6>,
@@ -254,6 +260,29 @@ mod tests {
         assert_eq!(response.complete, Some(12));
         assert_eq!(response.downloaded, Some(77));
         assert_eq!(response.incomplete, Some(3));
+    }
+
+    #[test]
+    fn parse_response_without_peers_or_interval() {
+        // Trackers with an empty IPv4 peer list often leave out `peers`.
+        let data = b"d8:completei0e10:incompletei0e8:intervali1800ee";
+        let response = bencode::from_bytes::<TrackerResponse>(data).unwrap();
+        assert_eq!(response.iter_peers().count(), 0);
+        assert_eq!(response.complete, Some(0));
+        assert_eq!(response.interval, 1800);
+
+        // Only IPv6 peers present: still a valid announce with zero IPv4 peers.
+        let data = b"d8:intervali60e6:peers618:iiiiiiiiiiiiiiiippe";
+        let response = bencode::from_bytes::<TrackerResponse>(data).unwrap();
+        assert_eq!(response.iter_peers().count(), 1);
+        assert_eq!(response.iter_peers().next().unwrap().port(), 28784);
+
+        // A missing interval or peer list must not fail the announce.
+        let data = b"d8:completei3e10:incompletei1ee";
+        let response = bencode::from_bytes::<TrackerResponse>(data).unwrap();
+        assert_eq!(response.interval, 0);
+        assert_eq!(response.complete, Some(3));
+        assert_eq!(response.iter_peers().count(), 0);
     }
 
     #[test]

@@ -98,7 +98,7 @@ pub fn parse_add_input(raw: &str) -> Result<(AddSource, AddJobInfo), String> {
         ));
     }
 
-    // Local file path (quotes are tolerated because Explorer's "Copy as path" adds them).
+    // Local file path (quotes are tolerated because file managers' "Copy as path" adds them).
     let path_text = input
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
@@ -107,7 +107,7 @@ pub fn parse_add_input(raw: &str) -> Result<(AddSource, AddJobInfo), String> {
         .trim();
     let path = Path::new(path_text);
     if path_text.to_ascii_lowercase().starts_with("file://") {
-        return Err("Use the Windows file path (for example C:\\Downloads\\file.torrent), not a file:// URL.".to_string());
+        return Err("Use a local file path (for example /home/you/Downloads/file.torrent or C:\\Downloads\\file.torrent), not a file:// URL.".to_string());
     }
     if path.is_file() {
         let meta =

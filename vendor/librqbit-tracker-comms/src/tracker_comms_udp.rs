@@ -26,6 +26,12 @@ pub const EVENT_STARTED: u32 = 2;
 pub type ConnectionId = u64;
 const CONNECTION_ID_MAGIC: ConnectionId = 0x41727101980;
 
+/// Total time to wait for one UDP tracker reply (connect or announce).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Resend the request after this much silence. Four attempts fit in
+/// [`REQUEST_TIMEOUT`], which recovers from isolated lost UDP packets.
+const RETRY_INTERVAL: Duration = Duration::from_secs(4);
+
 pub type TransactionId = u32;
 
 pub fn new_transaction_id() -> TransactionId {
@@ -353,21 +359,51 @@ impl UdpTrackerClient {
     }
 
     async fn request(&self, addr: SocketAddr, request: Request) -> anyhow::Result<Response> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.request_with_timing(addr, request, RETRY_INTERVAL, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Send one UDP tracker request and wait for the reply. The same packet and
+    /// transaction id are resent every `retry_interval` until `total_timeout`
+    /// elapses: UDP replies from public trackers are often lost or delayed,
+    /// and a single lost packet must not fail the whole announce.
+    async fn request_with_timing(
+        &self,
+        addr: SocketAddr,
+        request: Request,
+        retry_interval: Duration,
+        total_timeout: Duration,
+    ) -> anyhow::Result<Response> {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
         let tid_g = self.reserve_transaction_id(tx)?;
 
         let mut write_buf = [0u8; 1024];
         let len = request.serialize(tid_g.tid, &mut write_buf)?;
-        self.state
-            .sock
-            .send_to(&write_buf[..len], addr)
-            .await
-            .with_context(|| format!("error sending to {addr:?}"))?;
+        let is_connect = matches!(request, Request::Connect);
+        let deadline = tokio::time::Instant::now() + total_timeout;
+        let mut tries = 0u32;
 
-        let response = tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .context("timeout connecting")?
-            .context("sender dead")?;
+        let response = loop {
+            self.state
+                .sock
+                .send_to(&write_buf[..len], addr)
+                .await
+                .with_context(|| format!("error sending to {addr:?}"))?;
+            tries += 1;
+            let wait_until = (tokio::time::Instant::now() + retry_interval).min(deadline);
+            match tokio::time::timeout_at(wait_until, &mut rx).await {
+                Ok(Ok(response)) => break response,
+                Ok(Err(_)) => anyhow::bail!("UDP tracker {addr}: response sender dropped"),
+                Err(_) if tokio::time::Instant::now() >= deadline => {
+                    let what = if is_connect { "connect" } else { "announce" };
+                    anyhow::bail!(
+                        "UDP tracker {addr} did not answer the {what} request ({tries} tries in {}s)",
+                        total_timeout.as_secs()
+                    );
+                }
+                Err(_) => continue,
+            }
+        };
         match &response {
             Response::Error(e) => {
                 anyhow::bail!("remote errored: {e}")
@@ -425,6 +461,85 @@ mod tests {
     use crate::tracker_comms_udp::{
         AnnounceFields, EVENT_NONE, Request, Response, new_transaction_id,
     };
+
+    #[tokio::test]
+    async fn request_retries_until_a_reply_arrives() {
+        use crate::tracker_comms_udp::{Request, Response, UdpTrackerClient};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        // A local UDP server that ignores the first connect packet and answers
+        // the second one with a valid connect response.
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_server = received.clone();
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                let count = received_server.fetch_add(1, Ordering::SeqCst) + 1;
+                if len < 16 || count < 2 {
+                    continue;
+                }
+                let tid = &buf[12..16];
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&0u32.to_be_bytes()); // action: connect
+                reply.extend_from_slice(tid);
+                reply.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+                server.send_to(&reply, peer).await.unwrap();
+                break;
+            }
+        });
+
+        let client = UdpTrackerClient::new(CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let response = client
+            .request_with_timing(
+                addr,
+                Request::Connect,
+                Duration::from_millis(80),
+                Duration::from_millis(1500),
+            )
+            .await
+            .expect("the retried request must succeed");
+        match response {
+            Response::Connect(id) => assert_eq!(id, 0x1122_3344_5566_7788),
+            other => panic!("unexpected response {other:?}"),
+        }
+        assert_eq!(received.load(Ordering::SeqCst), 2);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn request_reports_the_tracker_and_request_kind_on_timeout() {
+        use crate::tracker_comms_udp::{Request, UdpTrackerClient};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        // Bind a socket but never read from it, so every request is lost.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let client = UdpTrackerClient::new(CancellationToken::new(), None)
+            .await
+            .unwrap();
+        let err = client
+            .request_with_timing(
+                addr,
+                Request::Connect,
+                Duration::from_millis(60),
+                Duration::from_millis(250),
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("did not answer the connect request"), "{msg}");
+        assert!(msg.contains(&addr.to_string()), "{msg}");
+        assert!(msg.contains("tries in"), "{msg}");
+    }
 
     #[test]
     fn test_parse_announce() {

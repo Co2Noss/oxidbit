@@ -1,6 +1,10 @@
 //! OxidBit entry point: CLI flags, single-instance handling, headless smoke
 //! mode, and the eframe wrapper that connects the UI to the backend actor.
 
+// Release builds use the Windows GUI subsystem so no console window opens when
+// the app starts. CLI modes attach to the parent console (see `main`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod backend;
 mod gate;
 mod parse;
@@ -77,7 +81,7 @@ fn parse_cli() -> Cli {
 
 fn help_text() -> String {
     format!(
-        "OxidBit {version} — fast Rust BitTorrent client for Windows with optional VPN modes and a direct connection mode\n\
+        "OxidBit {version} — fast Rust BitTorrent client for Windows, Linux, and macOS with optional VPN modes and a direct connection mode\n\
 \n\
 USAGE:\n\
     oxidbit [OPTIONS] [MAGNET | TORRENT_URL | TORRENT_FILE ...]\n\
@@ -107,9 +111,12 @@ In Direct connection mode no VPN is required and none of these checks run.\n\
 In a VPN mode the gate fails closed: if any check fails, the torrent engine is stopped\n\
 and replaced, and torrents stay held until the VPN is verified end-to-end again.\n\
 \n\
+LINUX AND MACOS:\n\
+Direct connection mode works. The NordVPN gate and the built-in WireGuard tunnel are\n\
+available on Windows only in this version.\n\
+\n\
 CONFIG FOLDER: {config}\n\
-Downloads default to your user Downloads\\OxidBit folder.\n\
-",
+Downloads default to your user Downloads/OxidBit folder.\n",
         version = env!("CARGO_PKG_VERSION"),
         config = app_config_dir().display()
     )
@@ -132,6 +139,11 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
 
 fn main() -> ExitCode {
     let cli = parse_cli();
+    // In the release Windows GUI build there is no console of its own. CLI
+    // modes print to the terminal that started the program when one exists.
+    if cli.help || cli.version || cli.check_vpn || cli.smoke {
+        oxidbit_platform::attach_parent_console();
+    }
     if cli.help {
         print!("{}", help_text());
         return ExitCode::SUCCESS;
