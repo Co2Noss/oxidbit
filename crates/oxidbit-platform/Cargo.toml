@@ -1,0 +1,11 @@
+[package]
+name = "oxidbit-platform"
+version.workspace = true
+edition = "2024"
+description = "Windows platform integration for OxidBit (paths, registry handlers, file pickers, single instance)"
+license = "MIT"
+
+[dependencies]
+rfd = "0.15"
+thiserror = "2"
+winreg = "0.55"

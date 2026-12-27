@@ -1,0 +1,13 @@
+[package]
+name = "oxidbit-gui"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+egui = "0.38.1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[example]]
+name = "demo"
+path = "examples/demo.rs"

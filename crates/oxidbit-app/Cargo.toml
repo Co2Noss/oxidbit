@@ -1,0 +1,28 @@
+[package]
+name = "oxidbit-app"
+version.workspace = true
+edition = "2024"
+description = "OxidBit — Rust BitTorrent client for Windows with a hard NordVPN gate"
+license = "MIT"
+
+[[bin]]
+name = "oxidbit"
+path = "src/main.rs"
+
+[dependencies]
+oxidbit-gui = { path = "../oxidbit-gui" }
+oxidbit-torrent = { path = "../oxidbit-torrent" }
+oxidbit-vpn = { path = "../oxidbit-vpn" }
+oxidbit-trackers = { path = "../oxidbit-trackers" }
+oxidbit-blocklist = { path = "../oxidbit-blocklist" }
+oxidbit-platform = { path = "../oxidbit-platform" }
+eframe = "0.38.1"
+egui = "0.38.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
+reqwest = { version = "0.13", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "=0.30.13"
+
+[dev-dependencies]
+tempfile = "3"

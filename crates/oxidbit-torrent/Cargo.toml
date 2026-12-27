@@ -1,0 +1,21 @@
+[package]
+name = "oxidbit-torrent"
+version.workspace = true
+edition = "2024"
+description = "OxidBit torrent engine wrapper around librqbit"
+license = "MIT"
+
+[dependencies]
+# Vendored librqbit 9.1.0 with MSE/PE peer encryption (upstream PR #633).
+librqbit = { path = "../../vendor/librqbit" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+url = "2"
+flate2 = "1"
+maxminddb = "0.34"
+
+[dev-dependencies]
+tempfile = "3"

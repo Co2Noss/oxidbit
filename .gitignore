@@ -1,0 +1,7 @@
+/target
+/tmp
+/.tmp*
+*.log
+*.pdb
+*.ilk
+.DS_Store
