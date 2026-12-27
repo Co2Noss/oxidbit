@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -4198,7 +4198,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-blocklist"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "reqwest",
@@ -4209,7 +4209,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -4218,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rfd",
  "thiserror 2.0.24",
@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-torrent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4244,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-trackers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "reqwest",
@@ -4257,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-vpn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxidbit-wireguard",
  "reqwest",
@@ -4269,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "oxidbit-wireguard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
