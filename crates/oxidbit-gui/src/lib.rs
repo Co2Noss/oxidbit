@@ -402,15 +402,23 @@ pub struct PeerCountryUi {
     pub name: String,
 }
 
+/// One row in the Peers tab. The own row (`TorrentUi::self_peer`) shows our
+/// own DOWN/UP rates and DOWNLOADED/UPLOADED totals. Remote rows
+/// (`TorrentUi::peers_detail`) show the other user's own side: its download is
+/// what we upload to it, and its upload is what we download from it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerUi {
     pub address: String,
     pub client: Option<String>,
     /// Country when the peer IP is in the DB-IP Lite database.
     pub country: Option<PeerCountryUi>,
+    /// Download rate. Remote rows: the peer's download; own row: ours.
     pub download_bps: u64,
+    /// Upload rate. Remote rows: the peer's upload; own row: ours.
     pub upload_bps: u64,
+    /// Downloaded bytes. Remote rows: the peer's download; own row: ours.
     pub downloaded: u64,
+    /// Uploaded bytes. Remote rows: the peer's upload; own row: ours.
     pub uploaded: u64,
     /// Completion of the torrent on this peer (0.0..=1.0), when known.
     pub progress: Option<f32>,

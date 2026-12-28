@@ -449,6 +449,28 @@ fn merge_summary_torrents(fresh: Vec<TorrentView>, old: Vec<TorrentView>) -> Vec
     merged
 }
 
+/// Map an engine peer snapshot to a Peers-tab row. Engine counters are measured
+/// from this client's side: `downloaded`/`download_bps` are what we fetch from
+/// the peer, and `uploaded`/`upload_bps` are what we send to it. Remote rows
+/// show the other user's side, so the peer's download is our upload and the
+/// peer's upload is our download. The own row keeps our own counters.
+fn peer_to_ui(p: PeerView) -> PeerUi {
+    PeerUi {
+        address: p.address,
+        client: p.client,
+        country: p.country.map(|c| PeerCountryUi {
+            code: c.code,
+            name: c.name,
+        }),
+        download_bps: p.upload_bps,
+        upload_bps: p.download_bps,
+        downloaded: p.uploaded,
+        uploaded: p.downloaded,
+        progress: p.progress,
+        is_seed: p.is_seed,
+    }
+}
+
 fn torrent_to_ui(v: TorrentView) -> TorrentUi {
     TorrentUi {
         id: v.id,
@@ -501,24 +523,7 @@ fn torrent_to_ui(v: TorrentView) -> TorrentUi {
             .collect(),
         // Injected by `build_model` while the engine is running.
         self_peer: None,
-        peers_detail: v
-            .peers_detail
-            .into_iter()
-            .map(|p: PeerView| PeerUi {
-                address: p.address,
-                client: p.client,
-                country: p.country.map(|c| PeerCountryUi {
-                    code: c.code,
-                    name: c.name,
-                }),
-                download_bps: p.download_bps,
-                upload_bps: p.upload_bps,
-                downloaded: p.downloaded,
-                uploaded: p.uploaded,
-                progress: p.progress,
-                is_seed: p.is_seed,
-            })
-            .collect(),
+        peers_detail: v.peers_detail.into_iter().map(peer_to_ui).collect(),
         pieces: v.pieces,
         error: v.error,
         added_unix: v.added_unix,
@@ -4293,14 +4298,16 @@ mod tests {
     }
 
     #[test]
-    fn peer_completion_and_role_map_through_to_ui() {
+    fn peer_rows_show_peer_side_rates_totals_completion_and_role() {
         let mut view = sample_view(TorrentState::Downloading, 0.4);
         view.peers_detail = vec![PeerView {
             address: "203.0.113.5:6881".into(),
             client: Some("Test client".into()),
             country: None,
-            download_bps: 0,
-            upload_bps: 0,
+            // Engine counters from our side: we fetched 111 B/s from the peer,
+            // sent it 222 B/s, downloaded 123 B and uploaded 456 B.
+            download_bps: 111,
+            upload_bps: 222,
             downloaded: 123,
             uploaded: 456,
             progress: Some(0.625),
@@ -4309,6 +4316,12 @@ mod tests {
         let ui = torrent_to_ui(view);
         let peer = &ui.peers_detail[0];
         assert_eq!(peer.client.as_deref(), Some("Test client"));
+        // Remote rows show the peer's own side: its download is our upload,
+        // and its upload is our download.
+        assert_eq!(peer.download_bps, 222);
+        assert_eq!(peer.upload_bps, 111);
+        assert_eq!(peer.downloaded, 456);
+        assert_eq!(peer.uploaded, 123);
         assert_eq!(peer.progress, Some(0.625));
         assert_eq!(peer.is_seed, Some(false));
     }

@@ -4997,7 +4997,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn seeder_snapshot_lists_uploading_peer_with_live_speed() {
+    async fn seeder_and_leecher_snapshots_list_live_peer_speeds() {
         let root = tempfile::tempdir().unwrap();
         let name = "OxidBit Upload Visibility Test";
         let seed_root = root.path().join("seed");
@@ -5101,8 +5101,11 @@ mod tests {
         let _leecher_handle = response.into_handle().unwrap();
 
         let mut uploading_peer: Option<(String, u64, u64)> = None;
+        let mut downloading_peer: Option<(String, u64, u64)> = None;
         let mut saw_torrent_upload_bps = false;
+        let mut saw_torrent_download_bps = false;
         let mut last_seen = String::from("no snapshot");
+        let mut leecher_last = String::from("no snapshot");
         for _ in 0..600 {
             let snap = seeder.snapshot().await;
             if let Some(t) = snap.torrents.iter().find(|t| t.id == seeded.id) {
@@ -5111,14 +5114,34 @@ mod tests {
                     t.state, t.upload_bps, t.uploaded_bytes, t.peers_detail
                 );
                 saw_torrent_upload_bps |= t.upload_bps > 0;
-                if let Some(peer) = t
-                    .peers_detail
-                    .iter()
-                    .find(|p| p.uploaded > 0 && p.upload_bps > 0)
+                if uploading_peer.is_none()
+                    && let Some(peer) = t
+                        .peers_detail
+                        .iter()
+                        .find(|p| p.uploaded > 0 && p.upload_bps > 0)
                 {
                     uploading_peer = Some((peer.address.clone(), peer.uploaded, peer.upload_bps));
-                    break;
                 }
+            }
+            let leech_snap = leecher.snapshot().await;
+            if let Some(t) = leech_snap.torrents.first() {
+                leecher_last = format!(
+                    "state={:?} progress={} download_bps={} downloaded={} peers={:?}",
+                    t.state, t.progress, t.download_bps, t.downloaded_bytes, t.peers_detail
+                );
+                saw_torrent_download_bps |= t.download_bps > 0;
+                if downloading_peer.is_none()
+                    && let Some(peer) = t
+                        .peers_detail
+                        .iter()
+                        .find(|p| p.downloaded > 0 && p.download_bps > 0)
+                {
+                    downloading_peer =
+                        Some((peer.address.clone(), peer.downloaded, peer.download_bps));
+                }
+            }
+            if uploading_peer.is_some() && downloading_peer.is_some() {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -5131,6 +5154,14 @@ mod tests {
         assert!(
             saw_torrent_upload_bps,
             "seeder torrent never reported a positive upload speed; last: {last_seen}"
+        );
+        assert!(
+            downloading_peer.is_some(),
+            "leecher snapshot never listed a downloading peer with a live download speed; last: {leecher_last}"
+        );
+        assert!(
+            saw_torrent_download_bps,
+            "leecher torrent never reported a positive download speed; last: {leecher_last}"
         );
     }
 

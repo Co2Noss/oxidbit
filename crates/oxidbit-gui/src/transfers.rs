@@ -227,6 +227,10 @@ pub struct TransfersState {
     /// toggled from the toolbar Columns menu or a right-click on the header.
     pub(crate) show_health_column: bool,
     pub(crate) detail_tab: DetailTab,
+    /// Peers-tab sort key. `None` keeps the engine's order.
+    pub(crate) peer_sort: Option<PeerSortKey>,
+    /// True when the active Peers-tab sort is ascending.
+    pub(crate) peer_sort_asc: bool,
     pub(crate) open_add_modal: bool,
     /// Pending Remove dialog: torrent ids and a short label.
     pub(crate) remove_request: Option<(Vec<usize>, String)>,
@@ -254,6 +258,8 @@ impl Default for TransfersState {
             sort_asc: true,
             show_health_column: false,
             detail_tab: DetailTab::General,
+            peer_sort: None,
+            peer_sort_asc: true,
             open_add_modal: false,
             remove_request: None,
             goto_settings: false,
@@ -2222,7 +2228,7 @@ fn detail_panel(
         DetailTab::General => detail_general(ui, content, t, actions),
         DetailTab::SpeedGraph => detail_speed_graph(ui, content, model, t),
         DetailTab::Pieces => detail_pieces(ui, content, t),
-        DetailTab::Peers => detail_peers(ui, content, t, &mut state.flags),
+        DetailTab::Peers => detail_peers(ui, content, t, state),
         DetailTab::Trackers => detail_trackers(ui, content, t, actions),
         DetailTab::Files => detail_files(ui, content, t, actions),
     }
@@ -2792,6 +2798,200 @@ struct PeerCols {
     seed: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerSortKey {
+    Address,
+    Country,
+    Client,
+    Done,
+    Down,
+    Up,
+    Downloaded,
+    Uploaded,
+    Role,
+}
+
+/// Default direction when a Peers column becomes the active sort key.
+/// Text columns start A to Z; numeric columns start with the largest value.
+fn default_peer_sort_asc(key: PeerSortKey) -> bool {
+    matches!(
+        key,
+        PeerSortKey::Address
+            | PeerSortKey::Country
+            | PeerSortKey::Client
+            | PeerSortKey::Role
+    )
+}
+
+fn compare_ordered<T: Ord>(a: T, b: T, asc: bool) -> std::cmp::Ordering {
+    let ord = a.cmp(&b);
+    if asc { ord } else { ord.reverse() }
+}
+
+fn compare_optional<T, F>(a: Option<T>, b: Option<T>, asc: bool, cmp: F) -> std::cmp::Ordering
+where
+    F: Fn(&T, &T) -> std::cmp::Ordering,
+{
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let ord = cmp(&a, &b);
+            if asc { ord } else { ord.reverse() }
+        }
+        // Missing values stay last in both directions.
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+enum PeerAddressKey {
+    Parsed(std::net::SocketAddr),
+    Text(String),
+    Missing,
+}
+
+fn peer_address_key(address: &str) -> PeerAddressKey {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return PeerAddressKey::Missing;
+    }
+    match trimmed.parse::<std::net::SocketAddr>() {
+        Ok(addr) => PeerAddressKey::Parsed(addr),
+        Err(_) => PeerAddressKey::Text(trimmed.to_lowercase()),
+    }
+}
+
+fn compare_peer_address_keys(
+    a: &PeerAddressKey,
+    b: &PeerAddressKey,
+    asc: bool,
+) -> std::cmp::Ordering {
+    use PeerAddressKey::*;
+    match (a, b) {
+        (Parsed(a), Parsed(b)) => compare_ordered(*a, *b, asc),
+        // Parsed addresses come first, then text addresses, then missing ones,
+        // in both directions.
+        (Parsed(_), _) => std::cmp::Ordering::Less,
+        (_, Parsed(_)) => std::cmp::Ordering::Greater,
+        (Text(a), Text(b)) => compare_ordered(a, b, asc),
+        (Text(_), Missing) => std::cmp::Ordering::Less,
+        (Missing, Text(_)) => std::cmp::Ordering::Greater,
+        (Missing, Missing) => std::cmp::Ordering::Equal,
+    }
+}
+
+struct PeerSortKeys {
+    address: PeerAddressKey,
+    country: Option<String>,
+    client: Option<String>,
+    done: Option<f32>,
+    download_bps: u64,
+    upload_bps: u64,
+    downloaded: u64,
+    uploaded: u64,
+    role: Option<u8>,
+}
+
+impl PeerSortKeys {
+    fn new(peer: &PeerUi) -> Self {
+        let country = peer.country.as_ref().and_then(|c| {
+            let name = c.name.trim();
+            let code = c.code.trim();
+            let key = if !name.is_empty() {
+                name.to_lowercase()
+            } else {
+                code.to_lowercase()
+            };
+            (!key.is_empty()).then_some(key)
+        });
+        let client = peer
+            .client
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let done = if peer.is_seed == Some(true) {
+            Some(1.0)
+        } else {
+            peer.progress
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(0.0, 1.0))
+        };
+        let role = match peer.is_seed {
+            Some(false) => Some(0),
+            Some(true) => Some(1),
+            None => None,
+        };
+        Self {
+            address: peer_address_key(&peer.address),
+            country,
+            client,
+            done,
+            download_bps: peer.download_bps,
+            upload_bps: peer.upload_bps,
+            downloaded: peer.downloaded,
+            uploaded: peer.uploaded,
+            role,
+        }
+    }
+}
+
+fn compare_peer_keys(
+    a: &PeerSortKeys,
+    b: &PeerSortKeys,
+    key: PeerSortKey,
+    asc: bool,
+) -> std::cmp::Ordering {
+    match key {
+        PeerSortKey::Address => compare_peer_address_keys(&a.address, &b.address, asc),
+        PeerSortKey::Country => {
+            compare_optional(a.country.as_deref(), b.country.as_deref(), asc, |a, b| {
+                a.cmp(b)
+            })
+        }
+        PeerSortKey::Client => {
+            compare_optional(a.client.as_deref(), b.client.as_deref(), asc, |a, b| a.cmp(b))
+        }
+        PeerSortKey::Done => compare_optional(a.done, b.done, asc, |a, b| a.total_cmp(b)),
+        PeerSortKey::Down => compare_ordered(a.download_bps, b.download_bps, asc),
+        PeerSortKey::Up => compare_ordered(a.upload_bps, b.upload_bps, asc),
+        PeerSortKey::Downloaded => compare_ordered(a.downloaded, b.downloaded, asc),
+        PeerSortKey::Uploaded => compare_ordered(a.uploaded, b.uploaded, asc),
+        PeerSortKey::Role => compare_optional(a.role, b.role, asc, |a, b| a.cmp(b)),
+    }
+}
+
+/// Build the Peers-tab row order. The own row is always first; remote rows
+/// follow in the engine order when no sort is active, or by the selected
+/// column with the peer address as a stable tie-breaker.
+fn ordered_peer_rows<'a>(
+    t: &'a TorrentUi,
+    sort: Option<PeerSortKey>,
+    asc: bool,
+) -> Vec<(&'a PeerUi, bool)> {
+    let mut rows = Vec::with_capacity(peer_row_count(t));
+    if let Some(peer) = &t.self_peer {
+        rows.push((peer, true));
+    }
+    if let Some(key) = sort {
+        let mut order: Vec<(usize, PeerSortKeys)> = t
+            .peers_detail
+            .iter()
+            .enumerate()
+            .map(|(i, peer)| (i, PeerSortKeys::new(peer)))
+            .collect();
+        order.sort_by(|(ia, a), (ib, b)| {
+            compare_peer_keys(a, b, key, asc)
+                .then_with(|| compare_peer_address_keys(&a.address, &b.address, true))
+                .then_with(|| ia.cmp(ib))
+        });
+        rows.extend(order.into_iter().map(|(i, _)| (&t.peers_detail[i], false)));
+    } else {
+        rows.extend(t.peers_detail.iter().map(|peer| (peer, false)));
+    }
+    rows
+}
+
 fn peer_row_count(t: &TorrentUi) -> usize {
     t.peers_detail.len() + usize::from(t.self_peer.is_some())
 }
@@ -2842,80 +3042,89 @@ impl PeerCols {
     }
 }
 
-fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi, flags: &mut FlagCache) {
+fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi, state: &mut TransfersState) {
     let p = ui.painter().clone();
     panel_bg(&p, rect, PANEL3, BORDER, 6);
     let inner = rect.shrink2(Vec2::new(14.0, 8.0));
     let header_h = 18.0;
-    let cols = PeerCols::new(Rect::from_min_size(
+    let header_rect = Rect::from_min_max(
         inner.min,
-        Vec2::new(inner.width(), header_h),
-    ));
+        Pos2::new(inner.right(), inner.top() + header_h),
+    );
+    let cols = PeerCols::new(header_rect);
     let hf = f_mono(9.0);
-    let hc = MUTED;
-    p.text(
-        Pos2::new(cols.address.left(), cols.address.center().y),
-        Align2::LEFT_CENTER,
-        "ADDRESS",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.country.left(), cols.country.center().y),
-        Align2::LEFT_CENTER,
-        "COUNTRY",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.client.left(), cols.client.center().y),
-        Align2::LEFT_CENTER,
-        "CLIENT",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.done.right() - 8.0, cols.done.center().y),
-        Align2::RIGHT_CENTER,
-        "% DONE",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.down.right() - 8.0, cols.down.center().y),
-        Align2::RIGHT_CENTER,
-        "DOWN",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.up.right() - 8.0, cols.up.center().y),
-        Align2::RIGHT_CENTER,
-        "UP",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.downloaded.right() - 8.0, cols.downloaded.center().y),
-        Align2::RIGHT_CENTER,
-        "DOWNLOADED",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.uploaded.right() - 8.0, cols.uploaded.center().y),
-        Align2::RIGHT_CENTER,
-        "UPLOADED",
-        hf.clone(),
-        hc,
-    );
-    p.text(
-        Pos2::new(cols.seed.right(), cols.seed.center().y),
-        Align2::RIGHT_CENTER,
-        "ROLE",
-        hf,
-        hc,
-    );
+    let entries: [(&str, Rect, Align2, PeerSortKey, f32); 9] = [
+        ("ADDRESS", cols.address, Align2::LEFT_CENTER, PeerSortKey::Address, 0.0),
+        ("COUNTRY", cols.country, Align2::LEFT_CENTER, PeerSortKey::Country, 0.0),
+        ("CLIENT", cols.client, Align2::LEFT_CENTER, PeerSortKey::Client, 0.0),
+        ("% DONE", cols.done, Align2::RIGHT_CENTER, PeerSortKey::Done, 8.0),
+        ("DOWN", cols.down, Align2::RIGHT_CENTER, PeerSortKey::Down, 8.0),
+        ("UP", cols.up, Align2::RIGHT_CENTER, PeerSortKey::Up, 8.0),
+        ("DOWNLOADED", cols.downloaded, Align2::RIGHT_CENTER, PeerSortKey::Downloaded, 8.0),
+        ("UPLOADED", cols.uploaded, Align2::RIGHT_CENTER, PeerSortKey::Uploaded, 8.0),
+        ("ROLE", cols.seed, Align2::RIGHT_CENTER, PeerSortKey::Role, 0.0),
+    ];
+    for (i, (label, cell, align, key, right_inset)) in entries.iter().enumerate() {
+        let hit = Rect::from_min_max(
+            Pos2::new(cell.left(), inner.top()),
+            Pos2::new(cell.right(), inner.top() + header_h),
+        );
+        let resp = ui.interact(
+            hit,
+            ui.scope_id().with(("ox_peer_col_header", i)),
+            Sense::click(),
+        );
+        #[cfg(test)]
+        ui.ctx().memory_mut(|m| {
+            m.data
+                .insert_temp(Id::unique(("ox_test_peer_header_rect", *label)), hit);
+        });
+        let active = state.peer_sort == Some(*key);
+        let hovered = resp.hovered();
+        let color = if active || hovered { TEXT } else { MUTED };
+        let label_w = measure(&p, label, &hf);
+        let left_aligned = *align == Align2::LEFT_CENTER;
+        let text_pos = if left_aligned {
+            Pos2::new(cell.left(), cell.center().y)
+        } else {
+            Pos2::new(cell.right() - *right_inset, cell.center().y)
+        };
+        p.text(text_pos, *align, *label, hf.clone(), color);
+        let arrow_cx = if left_aligned {
+            cell.left() + label_w + 7.0
+        } else {
+            cell.right() - *right_inset - label_w - 7.0
+        };
+        if active {
+            let c = Pos2::new(arrow_cx, cell.center().y);
+            let pts = if state.peer_sort_asc {
+                vec![
+                    Pos2::new(c.x - 3.0, c.y + 2.0),
+                    Pos2::new(c.x + 3.0, c.y + 2.0),
+                    Pos2::new(c.x, c.y - 2.0),
+                ]
+            } else {
+                vec![
+                    Pos2::new(c.x - 3.0, c.y - 2.0),
+                    Pos2::new(c.x + 3.0, c.y - 2.0),
+                    Pos2::new(c.x, c.y + 2.0),
+                ]
+            };
+            p.add(Shape::convex_polygon(pts, ACCENT, Stroke::NONE));
+        }
+        if resp.clicked() {
+            if state.peer_sort == Some(*key) {
+                state.peer_sort_asc = !state.peer_sort_asc;
+            } else {
+                state.peer_sort = Some(*key);
+                state.peer_sort_asc = default_peer_sort_asc(*key);
+            }
+            ui.ctx().request_repaint();
+        }
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
     p.line_segment(
         [
             Pos2::new(inner.left(), inner.top() + header_h + 0.5),
@@ -2964,6 +3173,8 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi, flags: &mut FlagCache) {
         return;
     }
     let ctx = ui.ctx().clone();
+    let ordered = ordered_peer_rows(t, state.peer_sort, state.peer_sort_asc);
+    let flags = &mut state.flags;
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(list_rect)
@@ -2975,28 +3186,21 @@ fn detail_peers(ui: &mut Ui, rect: Rect, t: &TorrentUi, flags: &mut FlagCache) {
                 .show(ui, |ui| {
                     ui.set_width(list_rect.width());
                     let row_h = 24.0;
-                    if let Some(peer) = &t.self_peer {
+                    for (peer, is_self) in ordered {
                         let (row, _) = ui.allocate_exact_size(
                             Vec2::new(list_rect.width(), row_h),
                             Sense::hover(),
                         );
                         let pr = ui.painter();
-                        pr.rect_filled(
-                            row.shrink2(Vec2::new(0.0, 1.0)),
-                            CornerRadius::same(4),
-                            fade(TEAL_SOFT, 170),
-                        );
+                        if is_self {
+                            pr.rect_filled(
+                                row.shrink2(Vec2::new(0.0, 1.0)),
+                                CornerRadius::same(4),
+                                fade(TEAL_SOFT, 170),
+                            );
+                        }
                         let cols = PeerCols::new(row);
-                        paint_peer_row(pr, &cols, row, peer, true, &ctx, flags);
-                    }
-                    for peer in &t.peers_detail {
-                        let (row, _) = ui.allocate_exact_size(
-                            Vec2::new(list_rect.width(), row_h),
-                            Sense::hover(),
-                        );
-                        let cols = PeerCols::new(row);
-                        let pr = ui.painter();
-                        paint_peer_row(pr, &cols, row, peer, false, &ctx, flags);
+                        paint_peer_row(pr, &cols, row, peer, is_self, &ctx, flags);
                     }
                     ui.add_space(2.0);
                 });
@@ -3127,8 +3331,362 @@ fn paint_peer_row(
 }
 
 #[cfg(test)]
-mod peer_done_tests {
-    use super::format_peer_done;
+mod peer_tests {
+    use super::*;
+
+    fn peer(
+        address: &str,
+        country: Option<(&str, &str)>,
+        client: Option<&str>,
+        progress: Option<f32>,
+        is_seed: Option<bool>,
+        download_bps: u64,
+        upload_bps: u64,
+        downloaded: u64,
+        uploaded: u64,
+    ) -> PeerUi {
+        PeerUi {
+            address: address.to_owned(),
+            client: client.map(str::to_owned),
+            country: country.map(|(code, name)| PeerCountryUi {
+                code: code.to_owned(),
+                name: name.to_owned(),
+            }),
+            download_bps,
+            upload_bps,
+            downloaded,
+            uploaded,
+            progress,
+            is_seed,
+        }
+    }
+
+    fn sort_torrent() -> TorrentUi {
+        TorrentUi {
+            id: 7,
+            self_peer: Some(peer(
+                "73.187.11.109:51416",
+                Some(("US", "United States")),
+                Some("OxidBit 0.3.0"),
+                Some(0.4),
+                None,
+                128_000,
+                0,
+                500_000,
+                0,
+            )),
+            peers_detail: vec![
+                // A
+                peer(
+                    "198.51.100.10:6881",
+                    Some(("US", "United States")),
+                    Some("qBittorrent"),
+                    Some(0.5),
+                    Some(false),
+                    100,
+                    50,
+                    400,
+                    300,
+                ),
+                // B
+                peer(
+                    "203.0.113.2:51413",
+                    Some(("CA", "Canada")),
+                    Some("Transmission"),
+                    Some(1.0),
+                    Some(true),
+                    300,
+                    100,
+                    200,
+                    500,
+                ),
+                // C: unknown country, client, completion and role.
+                peer(
+                    "192.0.2.9:6881",
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                // D
+                peer(
+                    "10.0.0.5:1234",
+                    Some(("BR", "Brazil")),
+                    Some("OxidBit"),
+                    Some(0.25),
+                    Some(false),
+                    200,
+                    400,
+                    900,
+                    100,
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn sorted_addresses(t: &TorrentUi, key: PeerSortKey, asc: bool) -> Vec<String> {
+        let rows = ordered_peer_rows(t, Some(key), asc);
+        assert!(rows[0].1, "the own row must be first");
+        assert_eq!(rows[0].0.address, "73.187.11.109:51416");
+        assert!(rows[1..].iter().all(|(_, is_self)| !*is_self));
+        rows[1..]
+            .iter()
+            .map(|(peer, _)| peer.address.clone())
+            .collect()
+    }
+
+    #[test]
+    fn peer_sort_orders_every_column_and_keeps_own_row_first() {
+        use PeerSortKey::*;
+        let t = sort_torrent();
+        let a = "198.51.100.10:6881";
+        let b = "203.0.113.2:51413";
+        let c = "192.0.2.9:6881";
+        let d = "10.0.0.5:1234";
+
+        // No active sort keeps the engine's order, with the own row first.
+        let rows = ordered_peer_rows(&t, None, true);
+        assert!(rows[0].1);
+        assert_eq!(rows[0].0.address, "73.187.11.109:51416");
+        assert_eq!(
+            rows[1..]
+                .iter()
+                .map(|(p, _)| p.address.as_str())
+                .collect::<Vec<_>>(),
+            vec![a, b, c, d]
+        );
+
+        assert_eq!(sorted_addresses(&t, Address, true), vec![d, c, a, b]);
+        assert_eq!(sorted_addresses(&t, Address, false), vec![b, a, c, d]);
+        // Unknown country, client, completion and role stay last in both directions.
+        assert_eq!(sorted_addresses(&t, Country, true), vec![d, b, a, c]);
+        assert_eq!(sorted_addresses(&t, Country, false), vec![a, b, d, c]);
+        assert_eq!(sorted_addresses(&t, Client, true), vec![d, a, b, c]);
+        assert_eq!(sorted_addresses(&t, Client, false), vec![b, a, d, c]);
+        assert_eq!(sorted_addresses(&t, Done, true), vec![d, a, b, c]);
+        assert_eq!(sorted_addresses(&t, Done, false), vec![b, a, d, c]);
+        assert_eq!(sorted_addresses(&t, Down, true), vec![c, a, d, b]);
+        assert_eq!(sorted_addresses(&t, Down, false), vec![b, d, a, c]);
+        assert_eq!(sorted_addresses(&t, Up, true), vec![c, a, b, d]);
+        assert_eq!(sorted_addresses(&t, Up, false), vec![d, b, a, c]);
+        assert_eq!(sorted_addresses(&t, Downloaded, true), vec![c, b, a, d]);
+        assert_eq!(sorted_addresses(&t, Downloaded, false), vec![d, a, b, c]);
+        assert_eq!(sorted_addresses(&t, Uploaded, true), vec![c, d, a, b]);
+        assert_eq!(sorted_addresses(&t, Uploaded, false), vec![b, a, d, c]);
+        assert_eq!(sorted_addresses(&t, Role, true), vec![d, a, b, c]);
+        assert_eq!(sorted_addresses(&t, Role, false), vec![b, d, a, c]);
+
+        assert!(default_peer_sort_asc(Address));
+        assert!(default_peer_sort_asc(Country));
+        assert!(default_peer_sort_asc(Client));
+        assert!(default_peer_sort_asc(Role));
+        assert!(!default_peer_sort_asc(Done));
+        assert!(!default_peer_sort_asc(Down));
+        assert!(!default_peer_sort_asc(Up));
+        assert!(!default_peer_sort_asc(Downloaded));
+        assert!(!default_peer_sort_asc(Uploaded));
+    }
+
+    #[test]
+    fn peer_sort_address_fallbacks_and_numeric_ties() {
+        let mut t = TorrentUi {
+            id: 8,
+            self_peer: Some(peer(
+                "73.187.11.109:51416",
+                None,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+                0,
+            )),
+            ..Default::default()
+        };
+        let empty = peer("", None, None, None, None, 0, 0, 0, 0);
+        let text = peer("not-an-address", None, None, None, None, 0, 0, 0, 0);
+        let v4_low = peer("192.0.2.5:6881", None, None, None, None, 100, 0, 0, 0);
+        let v4_high = peer("198.51.100.1:6881", None, None, None, None, 200, 0, 0, 0);
+        let v6 = peer("[2001:db8::1]:6881", None, None, None, None, 200, 0, 0, 0);
+        t.peers_detail = vec![empty, text, v4_low, v4_high, v6];
+
+        // Parsed addresses sort numerically (IPv4 before IPv6), then text
+        // addresses, then empty ones, in both directions.
+        let rows = ordered_peer_rows(&t, Some(PeerSortKey::Address), true);
+        assert!(rows[0].1);
+        assert_eq!(
+            rows[1..]
+                .iter()
+                .map(|(p, _)| p.address.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "192.0.2.5:6881",
+                "198.51.100.1:6881",
+                "[2001:db8::1]:6881",
+                "not-an-address",
+                ""
+            ]
+        );
+        let rows = ordered_peer_rows(&t, Some(PeerSortKey::Address), false);
+        assert!(rows[0].1);
+        assert_eq!(
+            rows[1..]
+                .iter()
+                .map(|(p, _)| p.address.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "[2001:db8::1]:6881",
+                "198.51.100.1:6881",
+                "192.0.2.5:6881",
+                "not-an-address",
+                ""
+            ]
+        );
+
+        // Equal DOWN values fall back to ascending address in both directions.
+        let rows = ordered_peer_rows(&t, Some(PeerSortKey::Down), true);
+        assert!(rows[0].1);
+        assert_eq!(
+            rows[1..]
+                .iter()
+                .map(|(p, _)| p.address.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "not-an-address",
+                "",
+                "192.0.2.5:6881",
+                "198.51.100.1:6881",
+                "[2001:db8::1]:6881"
+            ]
+        );
+        let rows = ordered_peer_rows(&t, Some(PeerSortKey::Down), false);
+        assert!(rows[0].1);
+        assert_eq!(
+            rows[1..]
+                .iter()
+                .map(|(p, _)| p.address.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "198.51.100.1:6881",
+                "[2001:db8::1]:6881",
+                "192.0.2.5:6881",
+                "not-an-address",
+                ""
+            ]
+        );
+    }
+
+    fn run_peer_frame(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        events: Vec<egui::Event>,
+    ) {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 520.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let output = ctx.run_pass(raw, |ctx| {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::unique("ox_peer_sort_test"),
+                UiBuilder::new()
+                    .max_rect(screen)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            detail_panel(&mut ui, screen, model, state, &mut actions);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    fn click_peer_header(
+        ctx: &egui::Context,
+        model: &UiModel,
+        state: &mut TransfersState,
+        label: &str,
+    ) {
+        let rect = ctx
+            .memory(|m| {
+                m.data
+                    .get_temp::<Rect>(Id::unique(("ox_test_peer_header_rect", label)))
+            })
+            .unwrap_or_else(|| panic!("missing peer header {label}"));
+        let pos = rect.center();
+        let modifiers = egui::Modifiers::default();
+        run_peer_frame(
+            ctx,
+            model,
+            state,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+        );
+        run_peer_frame(
+            ctx,
+            model,
+            state,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        );
+    }
+
+    #[test]
+    fn clicking_peer_headers_sorts_and_toggles_direction() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = UiModel {
+            torrents: vec![sort_torrent()],
+            ..Default::default()
+        };
+        let mut state = TransfersState {
+            selected_id: Some(7),
+            detail_tab: DetailTab::Peers,
+            ..Default::default()
+        };
+        run_peer_frame(&ctx, &model, &mut state, Vec::new());
+        let headers = [
+            ("ADDRESS", PeerSortKey::Address, true),
+            ("COUNTRY", PeerSortKey::Country, true),
+            ("CLIENT", PeerSortKey::Client, true),
+            ("% DONE", PeerSortKey::Done, false),
+            ("DOWN", PeerSortKey::Down, false),
+            ("UP", PeerSortKey::Up, false),
+            ("DOWNLOADED", PeerSortKey::Downloaded, false),
+            ("UPLOADED", PeerSortKey::Uploaded, false),
+            ("ROLE", PeerSortKey::Role, true),
+        ];
+        for (label, key, default_asc) in headers {
+            click_peer_header(&ctx, &model, &mut state, label);
+            assert_eq!(state.peer_sort, Some(key), "clicking {label}");
+            assert_eq!(state.peer_sort_asc, default_asc, "first click on {label}");
+            click_peer_header(&ctx, &model, &mut state, label);
+            assert_eq!(state.peer_sort, Some(key), "second click on {label}");
+            assert_eq!(
+                state.peer_sort_asc, !default_asc,
+                "second click toggles {label}"
+            );
+        }
+    }
+
 
     #[test]
     fn formats_peer_done_percentages() {
