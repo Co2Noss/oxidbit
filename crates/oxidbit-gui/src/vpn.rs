@@ -229,7 +229,11 @@ fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
                 YELLOW_SOFT,
                 YELLOW_BORDER,
                 "No verification result yet.",
-                "Connect to NordVPN, then click Refresh VPN. The torrent engine stays stopped until the gate opens.",
+                if vpn.mode == VpnModeUi::BuiltIn {
+                        "Connect the built-in WireGuard tunnel, then click Refresh VPN. The torrent engine stays stopped until the gate opens."
+                    } else {
+                        "Connect to NordVPN, then click Refresh VPN. The torrent engine stays stopped until the gate opens."
+                    },
             );
         } else {
             Frame::NONE
@@ -370,7 +374,8 @@ fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
                     ui.label(RichText::new(*label).font(f_semi(9.0)).color(FAINT));
                     ui.add_space(1.0);
                     let fitted_val = fit_text(ui.painter(), value, &f_semi(12.5), w);
-                    ui.label(RichText::new(fitted_val).font(f_semi(12.5)).color(*color));
+                    ui.label(RichText::new(fitted_val).font(f_semi(12.5)).color(*color))
+                        .on_hover_text(*value);
                     let fitted_sub = fit_text(ui.painter(), sub, &f_reg(10.5), w);
                     ui.label(RichText::new(fitted_sub).font(f_reg(10.5)).color(MUTED));
                 });

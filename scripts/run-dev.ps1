@@ -21,7 +21,7 @@ try {
     if (-not $env:RUST_BACKTRACE) {
         $env:RUST_BACKTRACE = "1"
     }
-    & cargo run -p oxidbit-app -- @AppArgs
+    & cargo run --locked -p oxidbit-app -- @AppArgs
     $code = $LASTEXITCODE
 }
 finally {

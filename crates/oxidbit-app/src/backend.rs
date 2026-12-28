@@ -1324,6 +1324,7 @@ impl Backend {
     async fn maybe_start_engine(&mut self) {
         if self.gate_open
             && self.gate_shared.local_ok()
+            && !self.builtin_transitioning()
             && !self.torrent.is_running()
             && !self.engine_starting
             && self.engine_attempted_epoch != Some(self.current_epoch())
@@ -1332,8 +1333,17 @@ impl Backend {
         }
     }
 
+    /// True while a built-in WireGuard connect or disconnect is in progress in
+    /// Built-in mode. The gate must stay closed and the engine stopped until
+    /// the tunnel operation completes.
+    fn builtin_transitioning(&self) -> bool {
+        self.builtin_busy && self.current_mode() == GateMode::BuiltIn
+    }
+
     async fn apply_gate_state(&mut self) {
-        let new_open = self.local_open && self.valid_full_report().is_some_and(|r| r.open);
+        let new_open = !self.builtin_transitioning()
+            && self.local_open
+            && self.valid_full_report().is_some_and(|r| r.open);
         if new_open != self.gate_open {
             self.gate_open = new_open;
             if new_open {
@@ -2323,6 +2333,7 @@ impl Backend {
             );
         }
         let _ = self.gate_shared.bump_epoch();
+        self.gate_shared.set_local_ok(false);
         self.local_open = false;
         self.gate_open = false;
         self.local_report = None;
@@ -2504,6 +2515,11 @@ impl Backend {
         if epoch != self.current_epoch() || mode != self.current_mode() {
             return;
         }
+        // Ignore local checks while the built-in tunnel is being torn down or
+        // replaced; the old adapter can still look usable for a moment.
+        if self.builtin_busy && mode == GateMode::BuiltIn {
+            return;
+        }
         let new_open = report.open;
         let prev_open = self.local_open;
         self.local_report = Some(report);
@@ -2642,6 +2658,12 @@ impl Backend {
         if epoch != self.current_epoch() || mode != self.current_mode() {
             self.full_in_flight = false;
             self.trigger_full_check();
+            return;
+        }
+        // A full report that finishes during a built-in tunnel transition must
+        // not open the gate on a tunnel that is being removed or replaced.
+        if self.builtin_busy && mode == GateMode::BuiltIn {
+            self.full_in_flight = false;
             return;
         }
         self.full_in_flight = false;

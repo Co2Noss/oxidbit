@@ -435,7 +435,7 @@ fn downloads_card(ui: &mut Ui, state: &mut SettingsState, actions: &mut Vec<UiAc
             if icon_button(
                 ui,
                 Icon::External,
-                Some("Open folder in File Explorer"),
+                Some("Open download folder"),
                 ButtonKind::Secondary,
                 can_open,
                 30.0,

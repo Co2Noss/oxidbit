@@ -11,6 +11,7 @@ name: Linux and macOS build
 
 on:
   push:
+    branches: ["**"]
   workflow_dispatch:
 
 permissions:

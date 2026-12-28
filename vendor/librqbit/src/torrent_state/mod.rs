@@ -399,6 +399,9 @@ impl ManagedTorrent {
             _ => {}
         };
 
+        // Pausing the live state directly skips ManagedTorrent::pause(), so
+        // clear tracker monitor state here as well.
+        self.shared.tracker_monitor.stop();
         self.state_change_notify.notify_waiters();
 
         g.state = ManagedTorrentState::Error(error)

@@ -307,18 +307,51 @@ pub fn parse_text(text: &str) -> ParsedList {
     out
 }
 
+/// Maximum bytes kept from one line. Longer lines are drained and skipped so
+/// a single unterminated line cannot allocate a huge buffer.
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line: usize,
+) -> Result<(usize, bool), String> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("cannot read list: {e}"))?;
+        if available.is_empty() {
+            break;
+        }
+        let (chunk_len, has_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        total = total.saturating_add(chunk_len);
+        let room = max_line.saturating_sub(buf.len());
+        let keep = chunk_len.min(room);
+        if keep > 0 {
+            buf.extend_from_slice(&available[..keep]);
+        }
+        reader.consume(chunk_len);
+        if has_newline {
+            break;
+        }
+    }
+    Ok((total, total > max_line))
+}
+
 fn parse_reader<R: BufRead>(mut reader: R, max_bytes: u64) -> Result<ParsedList, String> {
     let mut set = IpRangeSet::default();
     let mut out = ParsedList::default();
     let mut buf: Vec<u8> = Vec::new();
     let mut total_bytes: u64 = 0;
     loop {
-        buf.clear();
         // Read bytes rather than UTF-8 lines: one bad byte in a description
         // must not reject the whole list. Invalid sequences become U+FFFD.
-        let read = reader
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("cannot read list: {e}"))?;
+        let (read, too_long) = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)?;
         if read == 0 {
             break;
         }
@@ -327,6 +360,10 @@ fn parse_reader<R: BufRead>(mut reader: R, max_bytes: u64) -> Result<ParsedList,
             return Err("list is too large after decompression".to_string());
         }
         out.lines_total += 1;
+        if too_long {
+            out.skipped_lines += 1;
+            continue;
+        }
         let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() || trimmed.starts_with('#') {

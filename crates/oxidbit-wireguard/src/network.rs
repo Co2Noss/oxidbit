@@ -135,8 +135,9 @@ fn summarize_output(stdout: &[u8], stderr: &[u8]) -> String {
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
         .collect();
     let cleaned = cleaned.trim().to_string();
-    if cleaned.len() > 600 {
-        format!("{}...", &cleaned[..600])
+    if cleaned.chars().count() > 600 {
+        let prefix: String = cleaned.chars().take(600).collect();
+        format!("{prefix}...")
     } else {
         cleaned
     }

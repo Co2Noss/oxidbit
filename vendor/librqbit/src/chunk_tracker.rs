@@ -262,6 +262,10 @@ impl ChunkTracker {
         {
             return;
         }
+        // Never requeue a piece that belongs only to deselected files.
+        if !self.selected[index.get() as usize] {
+            return;
+        }
         debug!("marking piece={} as broken", index);
         self.queue_pieces.set(index.get() as usize, true);
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {

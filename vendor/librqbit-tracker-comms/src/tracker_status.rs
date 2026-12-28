@@ -115,11 +115,13 @@ impl TrackerCommsMonitor {
     /// Existing loops keep an older generation, so their drop does not remove
     /// a URL activated by a later run.
     pub fn stop(&self) {
+        // Hold both locks so activate() cannot add a URL between clearing the
+        // active set and clearing the statuses (same lock order as activate).
         let mut active = self.inner.active.write();
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
         active.clear();
-        drop(active);
         self.inner.statuses.write().clear();
+        drop(active);
     }
 
     /// Reset the known trackers to Idle entries when a torrent starts or resumes.

@@ -123,7 +123,7 @@ pub fn normalize_tracker_url(raw: &str) -> Option<String> {
     if url.host_str() != Some(host.as_str()) && url.set_host(Some(&host)).is_err() {
         return None;
     }
-    if scheme == "udp" && url.port().is_none() {
+    if scheme == "udp" && url.port().filter(|port| *port != 0).is_none() {
         return None;
     }
 

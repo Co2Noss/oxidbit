@@ -392,7 +392,9 @@ fn is_not_found(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(2)
 }
 
-/// Delete `key_path` only when it carries the `OxidBitOwned` marker.
+/// Delete `key_path` only when it carries the `OxidBitOwned` marker and its
+/// open command still points at OxidBit. A stale marker left after another
+/// application took the association must not remove that application's key.
 /// Returns `true` when a key was deleted.
 #[cfg(windows)]
 fn delete_owned_key(key_path: &str) -> Result<bool, PlatformError> {
@@ -400,8 +402,13 @@ fn delete_owned_key(key_path: &str) -> Result<bool, PlatformError> {
     match hkcu.open_subkey_with_flags(key_path, KEY_READ) {
         Ok(key) => {
             let owned = key.get_value::<String, _>(OWNED_VALUE).ok().as_deref() == Some("1");
+            let command = key.get_value::<String, _>(r"shell\open\command").ok();
             drop(key);
-            if owned {
+            let points_at_oxidbit = command
+                .as_deref()
+                .map(|cmd| command_contains_exe(cmd, None))
+                .unwrap_or(true);
+            if owned && points_at_oxidbit {
                 hkcu.delete_subkey_all(key_path)?;
                 Ok(true)
             } else {

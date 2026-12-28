@@ -723,7 +723,7 @@ impl Session {
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
             let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
+                let mut builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
                     reqwest::Client::builder().proxy(proxy)
@@ -736,6 +736,13 @@ impl Session {
                     }
                     b
                 };
+                if opts.ipv4_only {
+                    // Keep HTTP tracker and other requests on IPv4, like the
+                    // peer sockets and UDP trackers.
+                    builder = builder.local_address(std::net::IpAddr::V4(
+                        std::net::Ipv4Addr::UNSPECIFIED,
+                    ));
+                }
 
                 builder
                     .user_agent(&client_name_and_version)
@@ -1166,13 +1173,24 @@ impl Session {
                         }
                     }
 
+                    let mut trackers: Vec<url::Url> = magnet
+                        .trackers
+                        .into_iter()
+                        .filter_map(|t| url::Url::parse(&t).ok())
+                        .collect();
+                    // OxidBit: merge the configured tracker lists into magnets
+                    // too, not only into .torrent files.
+                    if let Some(custom_trackers) = opts.trackers.clone() {
+                        trackers.extend(
+                            custom_trackers
+                                .iter()
+                                .filter_map(|t| url::Url::parse(t).ok()),
+                        );
+                    }
+
                     InternalAddResult {
                         info_hash,
-                        trackers: magnet
-                            .trackers
-                            .into_iter()
-                            .filter_map(|t| url::Url::parse(&t).ok())
-                            .collect(),
+                        trackers,
                         metadata: None,
                         name: magnet.name,
                     }
@@ -1650,6 +1668,7 @@ impl Session {
             self.reqwest_client.clone(),
             self.udp_tracker_client.clone(),
             tracker_monitor,
+            self.ipv4_only,
         );
 
         let initial_peers_rx = if initial_peers.is_empty() {

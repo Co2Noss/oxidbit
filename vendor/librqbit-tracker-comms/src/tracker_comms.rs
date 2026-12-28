@@ -35,6 +35,7 @@ pub struct TrackerComms {
     announce_port: u16,
     reqwest_client: reqwest::Client,
     key: u32,
+    ipv4_only: bool,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,11 +178,11 @@ enum UdpTrackerResolveResult {
 async fn udp_tracker_to_socket_addrs(
     host: url::Host<&str>,
     port: u16,
+    ipv4_only: bool,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
     let res = match host {
         url::Host::Domain(name) => {
-            // Use the first IPv4 and the first IPv6 addresses only.
-
+            // Use the first IPv4 and (unless IPv4-only) the first IPv6 address.
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
             for addr in tokio::net::lookup_host((name, port))
@@ -190,7 +191,7 @@ async fn udp_tracker_to_socket_addrs(
             {
                 match (v4, v6, addr) {
                     (None, _, SocketAddr::V4(addr)) => v4 = Some(addr),
-                    (_, None, SocketAddr::V6(addr)) => v6 = Some(addr),
+                    (_, None, SocketAddr::V6(addr)) if !ipv4_only => v6 = Some(addr),
                     _ => continue,
                 }
             }
@@ -198,12 +199,18 @@ async fn udp_tracker_to_socket_addrs(
                 (Some(v4), Some(v6)) => UdpTrackerResolveResult::Two(v4, v6),
                 (Some(v4), None) => UdpTrackerResolveResult::One(v4.into()),
                 (None, Some(v6)) => UdpTrackerResolveResult::One(v6.into()),
+                _ if ipv4_only => {
+                    anyhow::bail!("no IPv4 address returned looking up {name} (IPv4-only mode)")
+                }
                 _ => anyhow::bail!("zero addresses returned looking up {name}"),
             };
             trace!(?res, "resolved");
             res
         }
         url::Host::Ipv4(addr) => UdpTrackerResolveResult::One((addr, port).into()),
+        url::Host::Ipv6(addr) if ipv4_only => {
+            anyhow::bail!("IPv6 UDP tracker {addr} skipped in IPv4-only mode")
+        }
         url::Host::Ipv6(addr) => UdpTrackerResolveResult::One((addr, port).into()),
     };
     Ok(res)
@@ -267,6 +274,7 @@ impl TrackerComms {
         reqwest_client: reqwest::Client,
         udp_client: UdpTrackerClient,
         monitor: TrackerCommsMonitor,
+        ipv4_only: bool,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
             .into_iter()
@@ -306,6 +314,7 @@ impl TrackerComms {
                 announce_port,
                 reqwest_client,
                 key: rand::random(),
+                ipv4_only,
             });
             let mut futures = FuturesUnordered::new();
             for tracker in trackers {
@@ -484,7 +493,10 @@ impl TrackerComms {
             self.tx.send(peer).await?;
         }
         Ok(TrackerAnnounceOutcome {
-            interval: Duration::from_secs(response.min_interval.unwrap_or(response.interval)),
+            // `interval` is the announce period; `min interval` is only a floor.
+            interval: Duration::from_secs(
+                response.interval.max(response.min_interval.unwrap_or(0)),
+            ),
             seeds: response.complete.map(|v| v.min(u32::MAX as u64) as u32),
             peers: response.incomplete.map(|v| v.min(u32::MAX as u64) as u32),
             downloaded: response.downloaded,
@@ -523,7 +535,7 @@ impl TrackerComms {
             let event = events.next_event(&self.stats.get());
             monitor.mark_announcing(&key, now_unix());
 
-            let addrs = match udp_tracker_to_socket_addrs(host.clone(), port).await {
+            let addrs = match udp_tracker_to_socket_addrs(host.clone(), port, self.ipv4_only).await {
                 Ok(addrs) => addrs,
                 Err(err) => match prev_addrs {
                     Some(addrs) => addrs,

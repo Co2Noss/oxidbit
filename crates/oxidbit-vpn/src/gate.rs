@@ -494,8 +494,34 @@ async fn fetch_observations() -> Vec<IpObservation> {
     vec![ipify, icanhazip, cloudflare, ipinfo, ipapi, ipwho]
 }
 
+/// Pick the public IP only when one address has a unique strict majority
+/// (at least two sources). A tie returns `None` instead of an arbitrary IP.
+fn most_common_ip(counts: BTreeMap<IpAddr, usize>) -> Option<IpAddr> {
+    let mut best: Option<(IpAddr, usize)> = None;
+    let mut tied = false;
+    for (ip, count) in counts {
+        match best {
+            None => {
+                best = Some((ip, count));
+                tied = false;
+            }
+            Some((_, best_count)) if count > best_count => {
+                best = Some((ip, count));
+                tied = false;
+            }
+            Some((_, best_count)) if count == best_count => tied = true,
+            _ => {}
+        }
+    }
+    match best {
+        Some((ip, count)) if count >= 2 && !tied => Some(ip),
+        _ => None,
+    }
+}
+
 /// Fetch the current public IP using the same independent sources. Used to record a
-/// direct-connection baseline while the VPN is absent. Returns the most common successful IP.
+/// direct-connection baseline while the VPN is absent and to show the direct
+/// public IP. Returns the IP only when a majority of sources agree on it.
 pub async fn fetch_public_ip() -> Option<IpAddr> {
     let observations = fetch_observations().await;
     let mut counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
@@ -504,10 +530,7 @@ pub async fn fetch_public_ip() -> Option<IpAddr> {
             *counts.entry(ip).or_insert(0) += 1;
         }
     }
-    counts
-        .into_iter()
-        .max_by_key(|(_, count)| *count)
-        .map(|(ip, _)| ip)
+    most_common_ip(counts)
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +576,13 @@ fn source_priority(source: &str) -> u8 {
     } else {
         3
     }
+}
+
+/// Only TLS-protected rich sources may vote on whether the exit belongs to
+/// NordVPN. ip-api.com is plain HTTP and can be rewritten in transit, so it is
+/// display-only data and never a qualifying ownership vote.
+fn source_is_trusted_owner(source: &str) -> bool {
+    source.starts_with("ipinfo.io") || source.starts_with("ipwho.is")
 }
 
 fn external_check(
@@ -659,6 +689,7 @@ fn evaluate_external(observations: &[IpObservation], baseline: Option<IpAddr>) -
 
     let mut nord_votes = 0usize;
     let mut non_nord_votes = 0usize;
+    let mut untrusted_non_nord = 0usize;
     let mut owners: Vec<String> = Vec::new();
     for obs in &matching_rich {
         let org = obs.org.as_deref().unwrap_or("");
@@ -666,22 +697,32 @@ fn evaluate_external(observations: &[IpObservation], baseline: Option<IpAddr>) -
         if org.trim().is_empty() && asn.trim().is_empty() {
             continue;
         }
-        if let Some(desc) = owner_description(obs) {
-            if !owners.contains(&desc) {
-                owners.push(desc);
-            }
-        }
+        let trusted = source_is_trusted_owner(&obs.source);
         if is_nord_network(org, asn) {
-            nord_votes += 1;
-        } else {
+            if trusted {
+                nord_votes += 1;
+            }
+        } else if trusted {
             non_nord_votes += 1;
+        } else {
+            untrusted_non_nord += 1;
+        }
+        if trusted {
+            if let Some(desc) = owner_description(obs) {
+                if !owners.contains(&desc) {
+                    owners.push(desc);
+                }
+            }
         }
     }
 
-    // Require at least one Nord-voting source. If another source disagrees, require
-    // two independent Nord votes to outvote the conflict.
-    let recognized =
-        agreed_ip.is_some() && nord_votes >= 1 && (non_nord_votes == 0 || nord_votes >= 2);
+    // Require at least one Nord vote from a TLS-protected source. A conflict
+    // from a trusted source (or from the cleartext source) needs two Nord votes
+    // to be outvoted; the cleartext source alone can never open the gate.
+    let recognized = agreed_ip.is_some()
+        && nord_votes >= 1
+        && non_nord_votes == 0
+        && (untrusted_non_nord == 0 || nord_votes >= 2);
     out.vpn_provider_recognized = recognized;
 
     // Fill display fields: preferred source first, then fill gaps from other rich sources.
@@ -708,14 +749,15 @@ fn evaluate_external(observations: &[IpObservation], baseline: Option<IpAddr>) -
         )
     } else if recognized {
         format!(
-            "{} is a recognized NordVPN exit network (confirmed by {} of {} ownership sources).",
+            "{} is a recognized NordVPN exit network (confirmed by {} of {} trusted ownership sources).",
             owners[0],
             nord_votes,
             nord_votes + non_nord_votes
         )
     } else if nord_votes >= 1 {
         format!(
-            "Conflicting ownership data: {nord_votes} source(s) say NordVPN but {non_nord_votes} disagree ({}).",
+            "Conflicting ownership data: {nord_votes} trusted source(s) say NordVPN but {} disagree ({}).",
+            non_nord_votes + untrusted_non_nord,
             owners.join("; ")
         )
     } else {
@@ -1532,7 +1574,55 @@ mod tests {
         let ext = evaluate_external(&observations, None);
         assert!(ext.vpn_provider_recognized);
         assert_eq!(ext.exit_asn.as_deref(), Some("AS212238"));
-        assert!(!ext.exit_ip_consistent || ext.exit_ip == Some(ip.parse().unwrap()));
+        assert!(ext.exit_ip_consistent);
+        assert_eq!(ext.exit_ip, Some(ip.parse().unwrap()));
+    }
+
+    #[test]
+    fn cleartext_owner_source_alone_cannot_pass_nord_check() {
+        let ip = "73.187.11.109";
+        let observations = vec![
+            obs("ipify.org", ip),
+            obs("icanhazip.com", ip),
+            IpObservation::failed("ipinfo.io", ObservationKind::Rich, "timed out"),
+            rich(
+                "ip-api.com",
+                ip,
+                Some("PacketHub S.A."),
+                Some("AS147049"),
+                Some("United States"),
+                Some("US"),
+            ),
+        ];
+        let ext = evaluate_external(&observations, Some("73.187.11.109".parse().unwrap()));
+        assert!(ext.exit_ip_consistent);
+        assert!(!ext.vpn_provider_recognized);
+        let nord = ext.checks.iter().find(|c| c.id == "nord_network").unwrap();
+        assert_eq!(nord.status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn public_ip_requires_unique_majority() {
+        let a: IpAddr = "73.187.11.109".parse().unwrap();
+        let b: IpAddr = "186.247.175.112".parse().unwrap();
+        let mut counts = BTreeMap::new();
+        counts.insert(a, 2);
+        counts.insert(b, 2);
+        assert_eq!(most_common_ip(counts), None);
+
+        let mut counts = BTreeMap::new();
+        counts.insert(a, 1);
+        counts.insert(b, 1);
+        assert_eq!(most_common_ip(counts), None);
+
+        let mut counts = BTreeMap::new();
+        counts.insert(a, 3);
+        counts.insert(b, 2);
+        assert_eq!(most_common_ip(counts), Some(a));
+
+        let mut counts = BTreeMap::new();
+        counts.insert(a, 1);
+        assert_eq!(most_common_ip(counts), None);
     }
 
     #[test]

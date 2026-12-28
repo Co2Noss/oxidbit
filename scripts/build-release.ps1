@@ -19,7 +19,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 Push-Location $repoRoot
 try {
-    $buildArgs = @("build", "-p", $Package)
+    $buildArgs = @("build", "--locked", "-p", $Package)
     if ($Configuration -eq "release") {
         $buildArgs += "--release"
     }

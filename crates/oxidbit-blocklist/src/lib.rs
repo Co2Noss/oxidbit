@@ -264,6 +264,14 @@ fn validate_remote_url(raw: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+fn valid_source_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
 fn default_name_from_url(url: &str) -> String {
     let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let without_query = without_scheme
@@ -359,6 +367,11 @@ impl BlocklistManager {
         let builtin_ids: Vec<&str> = BUILTIN_LISTS.iter().map(|b| b.id).collect();
         for prev in &saved.sources {
             if prev.builtin || builtin_ids.contains(&prev.id.as_str()) {
+                continue;
+            }
+            // IDs become file names under cache/ and local/. Ignore tampered
+            // or malformed persisted IDs instead of joining paths with them.
+            if !valid_source_id(&prev.id) || sources.len() >= MAX_SOURCES {
                 continue;
             }
             let path = match prev.kind {
@@ -798,12 +811,21 @@ async fn fetch_and_parse(client: &Client, url: &str) -> Result<(ParsedList, u64)
                 return Err(format!("file is too large ({} MB)", len / 1_048_576));
             }
         }
-        let bytes = response
-            .bytes()
+        // Stream the body and stop as soon as the cap is exceeded, so a
+        // missing or false Content-Length cannot exhaust memory.
+        let mut response = response;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut downloaded: u64 = 0;
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| format!("download failed: {e}"))?;
-        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-            return Err("file is larger than 64 MB".to_string());
+            .map_err(|e| format!("download failed: {e}"))?
+        {
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_DOWNLOAD_BYTES {
+                return Err("file is larger than 64 MB".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let size = bytes.len() as u64;
         let parsed = tokio::task::spawn_blocking(move || parse_bytes(&bytes))
