@@ -46,8 +46,10 @@ use serde::{Deserialize, Serialize};
 
 mod geoip;
 mod magnet;
+mod meta;
 pub use geoip::{PeerCountry, lookup_country};
-pub use magnet::{PreparedMagnet, is_bare_info_hash, prepare_magnet_link};
+pub use magnet::{MagnetInfo, PreparedMagnet, is_bare_info_hash, parse_magnet_info, prepare_magnet_link};
+pub use meta::{TorrentMetaFile, TorrentMetaSummary, parse_torrent_summary};
 
 /// Configuration for the torrent engine. All fields are plain data so the
 /// backend can persist and edit them.
@@ -434,6 +436,14 @@ pub enum AddSource {
     TorrentUrl(String),
 }
 
+#[derive(Clone, Debug)]
+pub struct InspectedTorrent {
+    /// Read-only summary of the torrent's files, trackers and web seeds.
+    pub summary: TorrentMetaSummary,
+    /// The raw `.torrent` bytes, ready to add without fetching or resolving again.
+    pub torrent_bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AddOptions {
     /// `None` = session download directory (rqbit adds a folder for multi-file
@@ -764,6 +774,78 @@ impl TorrentManager {
             session.stop().await;
             drop(session);
         }
+    }
+
+    /// Resolve a magnet or read/fetch a `.torrent` source and return its
+    /// metadata without adding a torrent or downloading any payload data.
+    /// Extra trackers are merged into magnet resolution only; they are not
+    /// needed for a local `.torrent` file or URL.
+    pub async fn inspect(
+        &self,
+        source: AddSource,
+        extra_trackers: Vec<String>,
+    ) -> Result<InspectedTorrent, TorrentError> {
+        let session = self.session().ok_or(TorrentError::NotRunning)?;
+        let trackers = clean_trackers(&extra_trackers);
+        let (add, requested_hash) = match source {
+            AddSource::Magnet(magnet) => {
+                let prepared = prepare_magnet_link(&magnet).map_err(TorrentError::InvalidInput)?;
+                (
+                    AddTorrent::from_url(prepared.magnet),
+                    Some(prepared.info_hash),
+                )
+            }
+            AddSource::TorrentUrl(url) => {
+                let url = url.trim().to_string();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(TorrentError::InvalidInput(
+                        "expected an http:// or https:// URL pointing to a .torrent file".into(),
+                    ));
+                }
+                (AddTorrent::from_url(url), None)
+            }
+            AddSource::TorrentBytes(bytes) => {
+                if bytes.is_empty() {
+                    return Err(TorrentError::InvalidInput(
+                        "the selected .torrent file is empty".into(),
+                    ));
+                }
+                (AddTorrent::from_bytes(bytes), None)
+            }
+        };
+        let opts = AddTorrentOptions {
+            paused: false,
+            overwrite: false,
+            list_only: true,
+            trackers: (!trackers.is_empty()).then_some(trackers),
+            ..Default::default()
+        };
+        let response = session
+            .add_torrent(add, Some(opts))
+            .await
+            .map_err(|e| TorrentError::Engine(format!("{e:#}")))?;
+        let AddTorrentResponse::ListOnly(list) = response else {
+            return Err(TorrentError::Engine(
+                "the engine returned full metadata when only a safety check was requested"
+                    .into(),
+            ));
+        };
+        let info_hash = list.info_hash.as_string();
+        if let Some(requested_hash) = &requested_hash {
+            if &info_hash != requested_hash {
+                return Err(TorrentError::Engine(format!(
+                    "resolved metadata info hash {info_hash} does not match requested info hash {requested_hash}"
+                )));
+            }
+            magnet::verify_torrent_hash(requested_hash, list.torrent_bytes.as_ref())
+                .map_err(TorrentError::Engine)?;
+        }
+        let summary = parse_torrent_summary(list.torrent_bytes.as_ref())
+            .map_err(TorrentError::InvalidInput)?;
+        Ok(InspectedTorrent {
+            summary,
+            torrent_bytes: list.torrent_bytes.to_vec(),
+        })
     }
 
     /// Add a magnet link, `.torrent` bytes or an HTTP(S) `.torrent` URL.
@@ -5227,6 +5309,152 @@ mod tests {
                 .await,
             Err(TorrentError::Engine(_))
         ));
+        assert!(matches!(
+            manager
+                .inspect(AddSource::TorrentBytes(b"not a torrent".to_vec()), Vec::new())
+                .await,
+            Err(TorrentError::Engine(_))
+        ));
+        assert!(matches!(
+            manager
+                .inspect(AddSource::Magnet("not a magnet".into()), Vec::new())
+                .await,
+            Err(TorrentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            manager
+                .inspect(
+                    AddSource::TorrentUrl("ftp://example.com/a.torrent".into()),
+                    Vec::new()
+                )
+                .await,
+            Err(TorrentError::InvalidInput(_))
+        ));
+        manager.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inspect_reads_metadata_without_adding_or_downloading() {
+        let root = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("dl"),
+            state_dir: root.path().join("state"),
+            listen_port: port,
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            ..Default::default()
+        });
+        manager.start().await.unwrap();
+        let name = "Show.S01E01.1080p.WEB.zip";
+        let tracker = "udp://tracker.example:1337/announce";
+        let torrent = format!(
+            "d8:announce{}:{}4:infod6:lengthi1024e4:name{}:{}12:piece lengthi16384e6:pieces20:{}ee",
+            tracker.len(),
+            tracker,
+            name.len(),
+            name,
+            "a".repeat(20)
+        )
+        .into_bytes();
+
+        let inspected = manager
+            .inspect(AddSource::TorrentBytes(torrent.clone()), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(inspected.summary.name, name);
+        assert_eq!(inspected.summary.files.len(), 1);
+        assert_eq!(inspected.summary.files[0].path, name);
+        assert_eq!(inspected.summary.files[0].length, 1024);
+        assert_eq!(inspected.summary.trackers, vec![tracker]);
+        assert_eq!(inspected.torrent_bytes, torrent);
+        assert!(
+            manager.snapshot().await.torrents.is_empty(),
+            "inspection must not add a torrent"
+        );
+        let listing = std::fs::read_dir(root.path().join("dl"))
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true);
+        assert!(listing, "inspection must not create payload files");
+
+        // The same bytes add cleanly after inspection without resolving again.
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(inspected.torrent_bytes),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(added.was_added);
+        assert_eq!(manager.snapshot().await.torrents.len(), 1);
+        manager.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inspect_fetches_torrent_url_without_adding_or_downloading() {
+        let root = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("dl"),
+            state_dir: root.path().join("state"),
+            listen_port: port,
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            ..Default::default()
+        });
+        manager.start().await.unwrap();
+        let name = "URL.Show.S01E01.1080p.mkv";
+        let torrent = format!(
+            "d8:announce35:udp://tracker.example:1337/announce4:infod6:lengthi1024e4:name{}:{}12:piece lengthi16384e6:pieces20:{}ee",
+            name.len(),
+            name,
+            "b".repeat(20)
+        )
+        .into_bytes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = torrent.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    served.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&served).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let inspected = manager
+            .inspect(
+                AddSource::TorrentUrl(format!("http://{addr}/URL.Show.S01E01.1080p.mkv.torrent")),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspected.summary.name, name);
+        assert_eq!(inspected.summary.files.len(), 1);
+        assert_eq!(inspected.summary.files[0].path, name);
+        assert_eq!(inspected.torrent_bytes, torrent);
+        assert!(
+            manager.snapshot().await.torrents.is_empty(),
+            "URL inspection must not add a torrent"
+        );
+        let listing = std::fs::read_dir(root.path().join("dl"))
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true);
+        assert!(listing, "URL inspection must not create payload files");
+        server.abort();
         manager.stop().await;
     }
 }

@@ -18,6 +18,53 @@ pub struct PreparedMagnet {
     pub info_hash: String,
 }
 
+/// Non-hash fields from a magnet link, used to show where an add came from
+/// and to compare the magnet's names and hosts with the resolved content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MagnetInfo {
+    pub display_name: Option<String>,
+    pub trackers: Vec<String>,
+    pub web_seeds: Vec<String>,
+    pub exact_sources: Vec<String>,
+    pub acceptable_sources: Vec<String>,
+}
+
+/// Read the display name, trackers and sources from a magnet link.
+/// Invalid links or missing fields produce an empty value, never an error.
+pub fn parse_magnet_info(raw: &str) -> MagnetInfo {
+    let mut info = MagnetInfo::default();
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return info;
+    };
+    if url.scheme() != "magnet" {
+        return info;
+    }
+    for (key, value) in url.query_pairs() {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let key = key.to_ascii_lowercase();
+        let slot = match key.as_str() {
+            "dn" => {
+                if info.display_name.is_none() {
+                    info.display_name = Some(value.to_owned());
+                }
+                continue;
+            }
+            "tr" => &mut info.trackers,
+            "ws" => &mut info.web_seeds,
+            "xs" => &mut info.exact_sources,
+            "as" => &mut info.acceptable_sources,
+            _ => continue,
+        };
+        if !slot.iter().any(|item| item == value) {
+            slot.push(value.to_owned());
+        }
+    }
+    info
+}
+
 /// Parse and normalize a magnet link (or bare info hash) before use.
 ///
 /// The UI label, the pending row and the engine must all name the same info
@@ -134,7 +181,7 @@ fn verify_resolved_magnet_hash(
 
 /// Recompute the v1 info hash from `.torrent` bytes (the raw `info` dictionary)
 /// and compare it with the requested hash.
-fn verify_torrent_hash(requested_hash: &str, torrent_bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn verify_torrent_hash(requested_hash: &str, torrent_bytes: &[u8]) -> Result<(), String> {
     let parsed = librqbit::torrent_from_bytes(torrent_bytes)
         .map_err(|e| format!("could not parse resolved torrent metadata: {e}"))?;
     let actual_hash = parsed.info_hash.as_string();
@@ -179,6 +226,22 @@ pub fn is_bare_info_hash(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{AddOptions, AddSource, TorrentConfig, TorrentManager};
+
+    #[test]
+    fn magnet_info_reads_name_trackers_and_sources() {
+        let raw = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\
+                   &dn=Show.S01E01.1080p.WEB&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce\
+                   &tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce\
+                   &ws=https%3A%2F%2Fseed.example%2Ffile&xs=https%3A%2F%2Fexact.example%2Fmeta\
+                   &as=https%3A%2F%2Faccept.example%2Fmeta";
+        let info = parse_magnet_info(raw);
+        assert_eq!(info.display_name.as_deref(), Some("Show.S01E01.1080p.WEB"));
+        assert_eq!(info.trackers, vec!["udp://tracker.example:1337/announce"]);
+        assert_eq!(info.web_seeds, vec!["https://seed.example/file"]);
+        assert_eq!(info.exact_sources, vec!["https://exact.example/meta"]);
+        assert_eq!(info.acceptable_sources, vec!["https://accept.example/meta"]);
+        assert!(parse_magnet_info("not a magnet").display_name.is_none());
+    }
 
     #[test]
     fn magnet_preparation_and_hash_verification() {
