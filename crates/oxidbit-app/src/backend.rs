@@ -550,8 +550,9 @@ fn report_adapter_usable(report: &GateReport) -> bool {
         .is_some_and(|a| a.status.eq_ignore_ascii_case("up") && !a.ipv4.is_empty())
 }
 
-/// External IP shown in the status bar. Only verified data is shown:
-/// * gate open: the exit IP from the full gate report (VPN source);
+/// External IP shown in the VPN tab and status bar. Only verified data is shown:
+/// * Direct mode: the public IP learned by the direct-mode probe;
+/// * gate open in a VPN mode: the exit IP from the full gate report (VPN source);
 /// * gate closed after a local check confirmed no usable VPN adapter: the
 ///   recorded direct-connection IP;
 /// * otherwise unknown. This includes the time before the first local check,
@@ -559,11 +560,19 @@ fn report_adapter_usable(report: &GateReport) -> bool {
 ///
 /// `local_adapter` is `None` until a local gate report exists.
 fn external_ip_view(
+    direct: bool,
     gate_open: bool,
     exit_ip: Option<&str>,
     local_adapter_usable: Option<bool>,
     baseline_direct_ip: Option<IpAddr>,
+    own_direct_ip: Option<IpAddr>,
 ) -> (Option<String>, ExternalIpSourceUi) {
+    if direct {
+        return match own_direct_ip {
+            Some(ip) => (Some(ip.to_string()), ExternalIpSourceUi::Direct),
+            None => (None, ExternalIpSourceUi::Unknown),
+        };
+    }
     if gate_open {
         match exit_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
             Some(ip) => (Some(ip.to_string()), ExternalIpSourceUi::Vpn),
@@ -2568,14 +2577,14 @@ impl Backend {
         });
     }
 
-    /// In Direct mode, learn this machine's public IP so the own row in the
-    /// Peers tab can show the real external address and country flag. VPN
-    /// modes use the verified exit IP from the gate instead.
+    /// In Direct mode, learn this machine's public IP for the own row in the
+    /// Peers tab, the VPN tab and the status bar. This runs even while the
+    /// torrent engine is stopped. VPN modes use the verified exit IP from the
+    /// gate instead.
     fn maybe_start_own_ip_probe(&mut self) {
         if self.own_ip_probe_in_flight
             || self.settings.vpn_mode != VpnModeSetting::Direct
             || !self.gate_open
-            || !self.torrent.is_running()
         {
             return;
         }
@@ -2601,7 +2610,6 @@ impl Backend {
         if epoch != self.current_epoch()
             || self.settings.vpn_mode != VpnModeSetting::Direct
             || !self.gate_open
-            || !self.torrent.is_running()
         {
             return;
         }
@@ -3725,10 +3733,12 @@ impl Backend {
         let exit_ip_ui = full_valid.and_then(|r| r.exit_ip.clone());
         let local_adapter = self.local_report.as_ref().map(report_adapter_usable);
         let (external_ip, external_ip_source) = external_ip_view(
+            direct,
             self.gate_open,
             exit_ip_ui.as_deref(),
             local_adapter,
             self.settings.baseline_direct_ip,
+            self.own_direct_ip,
         );
         let vpn = VpnUi {
             mode: mode_ui,
@@ -4093,40 +4103,71 @@ mod tests {
     #[test]
     fn external_ip_view_only_shows_verified_ips() {
         let direct: IpAddr = "73.187.11.109".parse().unwrap();
-        let (ip, source) =
-            external_ip_view(true, Some("186.247.175.112"), Some(true), Some(direct));
+        let (ip, source) = external_ip_view(
+            false,
+            true,
+            Some("186.247.175.112"),
+            Some(true),
+            Some(direct),
+            None,
+        );
         assert_eq!(ip.as_deref(), Some("186.247.175.112"));
         assert_eq!(source, ExternalIpSourceUi::Vpn);
 
         // Gate open but no verified exit IP yet: never fall back to the direct IP.
-        let (ip, source) = external_ip_view(true, None, Some(false), Some(direct));
+        let (ip, source) = external_ip_view(false, true, None, Some(false), Some(direct), None);
         assert!(ip.is_none());
         assert_eq!(source, ExternalIpSourceUi::Unknown);
 
         // Gate closed, local check confirmed no usable VPN adapter: the direct
         // public IP is safe to show.
-        let (ip, source) = external_ip_view(false, None, Some(false), Some(direct));
+        let (ip, source) = external_ip_view(false, false, None, Some(false), Some(direct), None);
         assert_eq!(ip.as_deref(), Some("73.187.11.109"));
         assert_eq!(source, ExternalIpSourceUi::Direct);
 
         // Gate closed but a VPN adapter exists: do not show the old direct IP.
-        let (ip, source) =
-            external_ip_view(false, Some("186.247.175.112"), Some(true), Some(direct));
+        let (ip, source) = external_ip_view(
+            false,
+            false,
+            Some("186.247.175.112"),
+            Some(true),
+            Some(direct),
+            None,
+        );
         assert!(ip.is_none());
         assert_eq!(source, ExternalIpSourceUi::Unknown);
 
-        let (ip, source) = external_ip_view(false, None, Some(false), None);
+        let (ip, source) = external_ip_view(false, false, None, Some(false), None, None);
         assert!(ip.is_none());
         assert_eq!(source, ExternalIpSourceUi::Unknown);
 
         // Before the first local check the adapter state is unknown: never
         // show the saved direct IP while NordVPN may already be connected.
-        let (ip, source) = external_ip_view(false, None, None, Some(direct));
+        let (ip, source) = external_ip_view(false, false, None, None, Some(direct), None);
         assert!(ip.is_none());
         assert_eq!(source, ExternalIpSourceUi::Unknown);
 
         // Blank exit text is treated as unknown.
-        let (ip, source) = external_ip_view(true, Some("   "), Some(false), Some(direct));
+        let (ip, source) =
+            external_ip_view(false, true, Some("   "), Some(false), Some(direct), None);
+        assert!(ip.is_none());
+        assert_eq!(source, ExternalIpSourceUi::Unknown);
+
+        // Direct mode shows the public IP from the direct-mode probe.
+        let (ip, source) = external_ip_view(true, true, None, Some(false), None, Some(direct));
+        assert_eq!(ip.as_deref(), Some("73.187.11.109"));
+        assert_eq!(source, ExternalIpSourceUi::Direct);
+
+        // Direct mode with no probe result yet stays unknown, and never shows
+        // a VPN exit IP even if an old report is still around.
+        let (ip, source) = external_ip_view(
+            true,
+            true,
+            Some("186.247.175.112"),
+            Some(true),
+            Some(direct),
+            None,
+        );
         assert!(ip.is_none());
         assert_eq!(source, ExternalIpSourceUi::Unknown);
     }
@@ -4306,6 +4347,9 @@ mod tests {
         backend.handle_own_ip_probe(Some(ip), epoch);
         assert_eq!(backend.own_direct_ip, Some(ip));
         assert!(!backend.own_ip_probe_in_flight);
+        let model = backend.build_model();
+        assert_eq!(model.vpn.external_ip.as_deref(), Some("8.8.8.8"));
+        assert_eq!(model.vpn.external_ip_source, ExternalIpSourceUi::Direct);
 
         // A stale epoch result is ignored.
         backend.own_direct_ip = None;

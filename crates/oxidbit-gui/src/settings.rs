@@ -722,7 +722,7 @@ fn windows_card(
             ui,
             w,
             "Show external IP in status bar",
-            "Shows a verified public IP at the bottom right when one is available. Direct connection mode does not show one.",
+            "Shows your public IP at the bottom right when it is known, including Direct connection mode.",
             &mut state.draft.show_external_ip,
         );
     });

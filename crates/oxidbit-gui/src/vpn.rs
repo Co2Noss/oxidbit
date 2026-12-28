@@ -141,8 +141,30 @@ fn gate_visual(vpn: &VpnUi) -> (&'static str, &'static str, Color32, Color32, Co
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VpnTabPhase {
+    Direct,
+    Checking,
+    Steps,
+    NotConnected,
+}
+
+fn vpn_tab_phase(vpn: &VpnUi) -> VpnTabPhase {
+    if vpn.mode == VpnModeUi::Direct {
+        return VpnTabPhase::Direct;
+    }
+    if vpn.gate_open || vpn.adapter_name.is_some() || vpn.wireguard_connected {
+        return VpnTabPhase::Steps;
+    }
+    if vpn.checking || vpn.wireguard_busy {
+        return VpnTabPhase::Checking;
+    }
+    VpnTabPhase::NotConnected
+}
+
 fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     let vpn = &model.vpn;
+    let phase = vpn_tab_phase(vpn);
     let (title, subtitle, fg, bg, border, icon) = gate_visual(vpn);
 
     // ---- Hero card ----
@@ -285,7 +307,7 @@ fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     }
 
     // ---- Key facts ----
-    let direct = vpn.mode == VpnModeUi::Direct;
+    let direct = phase == VpnTabPhase::Direct;
     let adapter_val = if direct {
         "none"
     } else {
@@ -305,15 +327,31 @@ fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
     } else {
         ("unknown", "no VPN adapter detected", FAINT)
     };
+    let direct_ip = match (&vpn.external_ip, vpn.external_ip_source) {
+        (Some(ip), ExternalIpSourceUi::Direct) => Some(ip.as_str()),
+        _ => None,
+    };
+    let exit_label = if direct { "PUBLIC IP" } else { "EXIT IP" };
     let exit_val = if direct {
-        "—"
+        direct_ip.unwrap_or("—")
     } else {
         vpn.exit_ip.as_deref().unwrap_or("—")
     };
     let exit_sub = if direct {
-        "not checked without a VPN"
+        if direct_ip.is_some() {
+            "your IP in direct mode"
+        } else {
+            "looking up your public IP…"
+        }
     } else {
         vpn.exit_country.as_deref().unwrap_or("public exit IP")
+    };
+    let exit_color = if direct {
+        if direct_ip.is_some() { YELLOW } else { FAINT }
+    } else if vpn.exit_ip.is_some() {
+        TEXT
+    } else {
+        FAINT
     };
     let net_val = if direct {
         "—"
@@ -339,16 +377,7 @@ fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
             },
         ),
         ("DEFAULT ROUTE", route_val, route_sub, route_color),
-        (
-            "EXIT IP",
-            exit_val,
-            exit_sub,
-            if !direct && vpn.exit_ip.is_some() {
-                TEXT
-            } else {
-                FAINT
-            },
-        ),
+        (exit_label, exit_val, exit_sub, exit_color),
         (
             "NETWORK",
             net_val,
@@ -384,7 +413,11 @@ fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
 
     ui.add_space(10.0);
 
-    // ---- Checks ----
+    // ---- Checks / direct public IP ----
+    // Skip the VPN verification steps while no VPN is connected (direct mode,
+    // or a VPN mode with no usable VPN adapter). Show the user's public IP in
+    // its place.
+    let show_no_vpn_card = matches!(phase, VpnTabPhase::Direct | VpnTabPhase::NotConnected);
     Frame::NONE
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
@@ -392,96 +425,170 @@ fn vpn_left(ui: &mut Ui, model: &UiModel, actions: &mut Vec<UiAction>) {
         .inner_margin(margin(16, 16, 13, 13))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            if show_no_vpn_card {
                 ui.label(
                     RichText::new(if direct {
-                        "CONNECTION MODE"
+                        "DIRECT CONNECTION"
                     } else {
-                        "VERIFICATION STEPS"
+                        "VPN NOT CONNECTED"
                     })
                     .font(f_semi(10.0))
                     .color(FAINT),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let passed = vpn.checks.iter().filter(|c| c.ok == Some(true)).count();
-                    let failed = vpn.checks.iter().filter(|c| c.ok == Some(false)).count();
-                    if !direct && !vpn.checks.is_empty() {
-                        ui.label(
-                            RichText::new(format!("{passed} passed · {failed} failed"))
-                                .font(f_reg(10.5))
-                                .color(FAINT),
-                        );
+                ui.add_space(8.0);
+                ui.label(RichText::new("YOUR PUBLIC IP").font(f_semi(9.0)).color(FAINT));
+                ui.add_space(2.0);
+                let ip_text = if direct && !vpn.gate_open {
+                    "—"
+                } else {
+                    direct_ip.unwrap_or("—")
+                };
+                let fitted_ip = fit_text(ui.painter(), ip_text, &f_mono(17.0), ui.available_width());
+                ui.label(
+                    RichText::new(fitted_ip)
+                        .font(f_mono(17.0))
+                        .color(if direct_ip.is_some() && !(direct && !vpn.gate_open) {
+                            if direct { YELLOW } else { TEXT }
+                        } else {
+                            FAINT
+                        }),
+                )
+                .on_hover_text(ip_text);
+                ui.add_space(2.0);
+                let ip_note = if direct && !vpn.gate_open {
+                    "Starting direct mode…"
+                } else if direct_ip.is_some() {
+                    if direct {
+                        "This is the IP peers see while you use a direct connection."
+                    } else {
+                        "This is your normal connection's public IP. The VPN is not connected."
                     }
-                });
-            });
-            ui.add_space(6.0);
-            if vpn.checks.is_empty() {
-                ui.add_space(10.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("No verification steps have run yet.")
-                            .font(f_reg(12.0))
-                            .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new("Click Refresh VPN to run the full gate check.")
+                } else if direct {
+                    "Looking up your public IP…"
+                } else {
+                    "Your direct IP is not known yet. The VPN is not connected."
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(ip_note).font(f_reg(11.0)).color(MUTED)).wrap(),
+                );
+                ui.add_space(8.0);
+                let detail = if direct {
+                    "VPN verification steps are skipped in direct mode. Torrents use your normal internet connection."
+                } else {
+                    "VPN adapter, route, DNS and exit-IP steps are skipped until a VPN is connected. Torrents stay held."
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(detail).font(f_reg(11.5)).color(TEXT_SOFT)).wrap(),
+                );
+                ui.add_space(8.0);
+                let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [line.left_center(), line.right_center()],
+                    Stroke::new(1.0, BORDER_SOFT),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    paint_icon(ui.painter(), Rect::from_center_size(ui.cursor().left_center() + Vec2::new(8.0, 0.0), Vec2::splat(14.0)), Icon::Lock, FAINT);
+                    ui.add_space(20.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if direct {
+                                "Direct mode has no VPN checks. Peer traffic is not protected."
+                            } else if vpn.mode == VpnModeUi::BuiltIn {
+                                "Connect the built-in WireGuard tunnel, then click Refresh VPN to run the full gate check."
+                            } else {
+                                "Connect to NordVPN, then click Refresh VPN to run the full gate check."
+                            })
                             .font(f_reg(11.0))
                             .color(FAINT),
+                        )
+                        .wrap(),
                     );
                 });
-                ui.add_space(10.0);
             } else {
-                let n = vpn.checks.len();
-                for (i, check) in vpn.checks.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let (ir, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
-                        paint_check_circle(ui.painter(), ir.center(), check.ok, 18.0);
-                        ui.add_space(2.0);
-                        ui.vertical(|ui| {
-                            ui.add_space(1.0);
-                            ui.label(RichText::new(&check.label).font(f_semi(12.0)).color(TEXT));
-                            if !check.detail.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&check.detail).font(f_reg(11.0)).color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            ui.add_space(2.0);
-                        });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("VERIFICATION STEPS")
+                            .font(f_semi(10.0))
+                            .color(FAINT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let passed = vpn.checks.iter().filter(|c| c.ok == Some(true)).count();
+                        let failed = vpn.checks.iter().filter(|c| c.ok == Some(false)).count();
+                        if !vpn.checks.is_empty() {
+                            ui.label(
+                                RichText::new(format!("{passed} passed · {failed} failed"))
+                                    .font(f_reg(10.5))
+                                    .color(FAINT),
+                            );
+                        }
                     });
-                    if i + 1 < n {
-                        ui.add_space(3.0);
-                        let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                        ui.painter().line_segment(
-                            [line.left_center(), line.right_center()],
-                            Stroke::new(1.0, BORDER_SOFT),
+                });
+                ui.add_space(6.0);
+                if vpn.checks.is_empty() {
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("No verification steps have run yet.")
+                                .font(f_reg(12.0))
+                                .color(MUTED),
                         );
-                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Click Refresh VPN to run the full gate check.")
+                                .font(f_reg(11.0))
+                                .color(FAINT),
+                        );
+                    });
+                    ui.add_space(10.0);
+                } else {
+                    let n = vpn.checks.len();
+                    for (i, check) in vpn.checks.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                            paint_check_circle(ui.painter(), ir.center(), check.ok, 18.0);
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(1.0);
+                                ui.label(RichText::new(&check.label).font(f_semi(12.0)).color(TEXT));
+                                if !check.detail.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&check.detail).font(f_reg(11.0)).color(MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add_space(2.0);
+                            });
+                        });
+                        if i + 1 < n {
+                            ui.add_space(3.0);
+                            let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [line.left_center(), line.right_center()],
+                                Stroke::new(1.0, BORDER_SOFT),
+                            );
+                            ui.add_space(3.0);
+                        }
                     }
                 }
+                ui.add_space(6.0);
+                let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().line_segment([line.left_center(), line.right_center()], Stroke::new(1.0, BORDER_SOFT));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    paint_icon(ui.painter(), Rect::from_center_size(ui.cursor().left_center() + Vec2::new(8.0, 0.0), Vec2::splat(14.0)), Icon::Lock, FAINT);
+                    ui.add_space(20.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Local route checks run every 250 ms. A failed check stops the torrent engine in under a second.")
+                            .font(f_reg(11.0))
+                            .color(FAINT),
+                        )
+                        .wrap(),
+                    );
+                });
             }
-            ui.add_space(6.0);
-            let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().line_segment([line.left_center(), line.right_center()], Stroke::new(1.0, BORDER_SOFT));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                paint_icon(ui.painter(), Rect::from_center_size(ui.cursor().left_center() + Vec2::new(8.0, 0.0), Vec2::splat(14.0)), Icon::Lock, FAINT);
-                ui.add_space(20.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(if direct {
-                            "Direct connection does not run VPN adapter, route, DNS or exit-IP checks. The engine uses your normal internet connection."
-                        } else {
-                            "Local route checks run every 250 ms (about 235-265 ms each after a 4 s helper start). A failed check stops the torrent engine in under a second."
-                        })
-                        .font(f_reg(11.0))
-                        .color(FAINT),
-                    )
-                    .wrap(),
-                );
-            });
         });
 
     let _ = actions;
@@ -951,5 +1058,45 @@ fn mode_option(
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vpn(mode: VpnModeUi) -> VpnUi {
+        VpnUi {
+            mode,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vpn_tab_phase_covers_direct_checking_disconnected_and_connected() {
+        assert_eq!(vpn_tab_phase(&vpn(VpnModeUi::Direct)), VpnTabPhase::Direct);
+
+        let mut checking = vpn(VpnModeUi::NordApp);
+        checking.checking = true;
+        assert_eq!(vpn_tab_phase(&checking), VpnTabPhase::Checking);
+
+        let mut connecting = vpn(VpnModeUi::BuiltIn);
+        connecting.wireguard_busy = true;
+        assert_eq!(vpn_tab_phase(&connecting), VpnTabPhase::Checking);
+
+        let disconnected = vpn(VpnModeUi::NordApp);
+        assert_eq!(vpn_tab_phase(&disconnected), VpnTabPhase::NotConnected);
+
+        let mut adapter_up = vpn(VpnModeUi::NordApp);
+        adapter_up.adapter_name = Some("NordLynx".into());
+        assert_eq!(vpn_tab_phase(&adapter_up), VpnTabPhase::Steps);
+
+        let mut open = vpn(VpnModeUi::NordApp);
+        open.gate_open = true;
+        assert_eq!(vpn_tab_phase(&open), VpnTabPhase::Steps);
+
+        let mut wg = vpn(VpnModeUi::BuiltIn);
+        wg.wireguard_connected = true;
+        assert_eq!(vpn_tab_phase(&wg), VpnTabPhase::Steps);
     }
 }

@@ -180,7 +180,8 @@ fn torrent_ratio(t: &TorrentStat) -> Option<f64> {
 fn engine_pill(model: &UiModel) -> (&'static str, Color32, Color32, Color32, Color32) {
     if model.session.engine_running {
         ("Engine running", GREEN, GREEN_SOFT, GREEN_BORDER, GREEN)
-    } else if model.vpn.checking {
+    } else if model.vpn.checking || (model.vpn.mode == VpnModeUi::Direct && !model.vpn.gate_open)
+    {
         (
             "Engine starting",
             YELLOW,
