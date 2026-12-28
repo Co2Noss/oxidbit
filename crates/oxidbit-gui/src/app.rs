@@ -16,6 +16,7 @@ use eframe::egui::{
     Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,7 +382,7 @@ fn paint_window_controls(ui: &Ui, layout: &WindowControlLayout, maximized: bool)
 }
 
 pub struct OxidBitApp {
-    model: UiModel,
+    model: Arc<UiModel>,
     actions: Vec<UiAction>,
     view: View,
     transfers: TransfersState,
@@ -397,8 +398,9 @@ pub struct OxidBitApp {
 }
 
 impl OxidBitApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, model: UiModel) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, model: impl Into<Arc<UiModel>>) -> Self {
         install_theme(&cc.egui_ctx);
+        let model: Arc<UiModel> = model.into();
         let settings = SettingsState::new(&model);
         let mut app = Self {
             model,
@@ -422,7 +424,7 @@ impl OxidBitApp {
     }
 
     /// Replace the UI snapshot pushed by the backend.
-    pub fn set_model(&mut self, model: UiModel) {
+    pub fn set_model(&mut self, model: Arc<UiModel>) {
         self.model = model;
         self.ctx.request_repaint();
     }
@@ -1591,12 +1593,34 @@ impl eframe::App for OxidBitApp {
         self.draw_remove_modal(&ctx);
         draw_toasts(&ctx, &self.model);
 
-        ctx.request_repaint_after(Duration::from_millis(200));
+        // Repaint quickly only while something is animating. A running engine
+        // still gets a one-second fallback so countdowns stay fresh even when
+        // no backend value changes. Model updates request a repaint themselves.
+        // While minimized there is nothing visible to animate, so do not keep
+        // a fast timer running.
+        let minimized = ctx
+            .input(|i| i.viewport().minimized.unwrap_or(false));
+        if !minimized {
+            if needs_animation_repaint(&self.model) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else if self.model.session.engine_running {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         BG.to_normalized_gamma_f32()
     }
+}
+
+fn needs_animation_repaint(model: &UiModel) -> bool {
+    model.vpn.checking
+        || model.vpn.wireguard_busy
+        || !model.pending.is_empty()
+        || model.trackers.refreshing
+        || model.peerblock.refreshing
+        || model.update.is_busy()
 }
 
 // ---------------------------------------------------------------------------
@@ -2354,6 +2378,14 @@ fn vpn_strip(ui: &mut Ui, model: &UiModel, width: f32, view: &mut View) {
 // Status bar
 // ---------------------------------------------------------------------------
 
+fn external_ip_chip(vpn: &VpnUi) -> (String, Color32) {
+    match (&vpn.external_ip, vpn.external_ip_source) {
+        (Some(ip), ExternalIpSourceUi::Vpn) => (format!("External IP {ip}"), TEAL),
+        (Some(ip), ExternalIpSourceUi::Direct) => (format!("External IP {ip} · direct"), YELLOW),
+        _ => ("External IP —".to_owned(), FAINT),
+    }
+}
+
 fn status_bar(ui: &mut Ui, model: &UiModel) {
     let rect = ui.max_rect();
     let p = ui.painter().clone();
@@ -2407,13 +2439,7 @@ fn status_bar(ui: &mut Ui, model: &UiModel) {
     // Optional external IP, between the VPN pill and the speed readouts so it
     // sits in the bottom-right corner and stays visible at minimum width.
     if model.settings.show_external_ip {
-        let (ip_text, ip_color) = match (&vpn.external_ip, vpn.external_ip_source) {
-            (Some(ip), ExternalIpSourceUi::Vpn) => (format!("External IP {ip}"), TEAL),
-            (Some(ip), ExternalIpSourceUi::Direct) => {
-                (format!("External IP {ip} · direct"), YELLOW)
-            }
-            _ => ("External IP —".to_owned(), FAINT),
-        };
+        let (ip_text, ip_color) = external_ip_chip(vpn);
         let ip_font = f_mono(10.0);
         let ip_w = measure(&p, &ip_text, &ip_font);
         p.text(
@@ -2664,7 +2690,60 @@ pub(crate) fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn external_ip_chip_formats_vpn_direct_and_unknown_ips() {
+        let mut vpn = VpnUi {
+            external_ip: Some("186.247.175.112".into()),
+            external_ip_source: ExternalIpSourceUi::Vpn,
+            ..Default::default()
+        };
+        assert_eq!(
+            external_ip_chip(&vpn),
+            ("External IP 186.247.175.112".to_owned(), TEAL)
+        );
+        vpn.external_ip = Some("73.187.11.109".into());
+        vpn.external_ip_source = ExternalIpSourceUi::Direct;
+        assert_eq!(
+            external_ip_chip(&vpn),
+            ("External IP 73.187.11.109 · direct".to_owned(), YELLOW)
+        );
+        vpn.external_ip = None;
+        vpn.external_ip_source = ExternalIpSourceUi::Unknown;
+        assert_eq!(
+            external_ip_chip(&vpn),
+            ("External IP —".to_owned(), FAINT)
+        );
+    }
+
+    #[test]
+    fn animation_repaint_only_for_live_states() {
+        let mut model = UiModel::default();
+        assert!(!needs_animation_repaint(&model));
+        model.session.engine_running = true;
+        assert!(!needs_animation_repaint(&model));
+        model.pending.push(PendingUi {
+            id: 1,
+            label: "magnet".to_owned(),
+            state: "Resolving".to_owned(),
+            error: None,
+        });
+        assert!(needs_animation_repaint(&model));
+        model.pending.clear();
+        model.vpn.checking = true;
+        assert!(needs_animation_repaint(&model));
+        model.vpn.checking = false;
+        model.update.status = UpdateStatusUi::Downloading;
+        assert!(needs_animation_repaint(&model));
+        model.update.status = UpdateStatusUi::Idle;
+        model.trackers.refreshing = true;
+        assert!(needs_animation_repaint(&model));
+        model.trackers.refreshing = false;
+        model.peerblock.refreshing = true;
+        assert!(needs_animation_repaint(&model));
+    }
+
     fn test_app(model: UiModel) -> OxidBitApp {
+        let model = Arc::new(model);
         OxidBitApp {
             settings: SettingsState::new(&model),
             model,
@@ -2844,6 +2923,36 @@ mod tests {
             error: None,
         });
         model
+    }
+
+    #[test]
+    fn transfers_table_only_renders_visible_rows() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = UiModel {
+            torrents: (0..80)
+                .map(|id| TorrentUi {
+                    id,
+                    name: format!("Torrent {id:03}"),
+                    state: TorrentStateUi::Downloading,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut state = TransfersState::default();
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+
+        assert!(ctx
+            .read_response(Id::unique(("ox_torrent_row", 0usize)))
+            .is_some());
+        assert!(ctx
+            .read_response(Id::unique(("ox_torrent_row", 79usize)))
+            .is_none());
+        assert!(state.order_cache_signature.is_some());
+        assert_eq!(state.order_cache_indices.len(), 80);
     }
 
     /// A pending magnet row has a visible remove button that cancels the add.
@@ -3653,7 +3762,7 @@ mod tests {
         assert_eq!(app.transfers.selected_id, Some(2));
         assert_eq!(app.transfers.selection_anchor_id, Some(1));
 
-        app.model.torrents.retain(|t| t.id != 2);
+        Arc::make_mut(&mut app.model).torrents.retain(|t| t.id != 2);
         app.sync_selection();
         assert_eq!(app.transfers.selected_ids.iter().copied().collect::<Vec<_>>(), [1]);
         assert_eq!(app.transfers.selected_id, Some(1));
@@ -3663,7 +3772,7 @@ mod tests {
             .iter()
             .any(|a| matches!(a, UiAction::SelectTorrent(1))));
 
-        app.model.torrents.retain(|t| t.id != 1);
+        Arc::make_mut(&mut app.model).torrents.retain(|t| t.id != 1);
         app.sync_selection();
         assert_eq!(app.transfers.selected_id, Some(3));
         assert_eq!(app.transfers.selected_ids.iter().copied().collect::<Vec<_>>(), [3]);
@@ -3685,7 +3794,7 @@ mod tests {
         assert_eq!(app.transfers.selected_id, None);
         assert!(app.transfers.selected_ids.is_empty());
 
-        app.model.pending.clear();
+        Arc::make_mut(&mut app.model).pending.clear();
         app.sync_selection();
         assert_eq!(app.transfers.selected_pending_id, None);
         assert_eq!(app.transfers.selected_id, Some(7));
@@ -4170,6 +4279,114 @@ mod tests {
             nav_left + nav_total <= controls.left() - 12.0 - 120.0,
             "six navigation tabs plus telemetry must fit at 1180 px: left={nav_left}, nav={nav_total}, controls_left={}",
             controls.left()
+        );
+    }
+
+    fn perf_test_model(count: usize) -> UiModel {
+        let mut model = UiModel::default();
+        model.vpn.gate_open = true;
+        model.session.engine_running = true;
+        model.torrents = (0..count)
+            .map(|index| {
+                let state = match index % 4 {
+                    0 => TorrentStateUi::Downloading,
+                    1 => TorrentStateUi::Seeding,
+                    2 => TorrentStateUi::Paused,
+                    _ => TorrentStateUi::Completed,
+                };
+                let progress = match state {
+                    TorrentStateUi::Seeding | TorrentStateUi::Completed => 1.0,
+                    TorrentStateUi::Paused => 0.45,
+                    _ => (index % 90) as f32 / 100.0,
+                };
+                let total_bytes = 1_073_741_824u64 + (index as u64 * 7_654_321);
+                TorrentUi {
+                    id: index + 1,
+                    info_hash: format!("{index:040x}"),
+                    name: format!("Synthetic Torrent {:04}", count - index),
+                    state,
+                    progress,
+                    total_bytes,
+                    downloaded_bytes: (total_bytes as f64 * progress as f64) as u64,
+                    uploaded_bytes: (index as u64) * 1_048_576,
+                    download_bps: if matches!(state, TorrentStateUi::Downloading) {
+                        (index as u64 % 17) * 65_536
+                    } else {
+                        0
+                    },
+                    upload_bps: if matches!(state, TorrentStateUi::Seeding) {
+                        (index as u64 % 9) * 32_768
+                    } else {
+                        0
+                    },
+                    seeds: (index % 50) as u32,
+                    peers: (index % 30) as u32,
+                    eta_secs: (state == TorrentStateUi::Downloading).then_some((index % 3600) as u64),
+                    ratio: (index % 10) as f64 / 5.0,
+                    tracker_details: vec![TrackerUi {
+                        status: TrackerStatusUi::Working,
+                        seeds: Some((index % 25) as u32),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+            })
+            .collect();
+        model
+    }
+
+    #[test]
+    #[ignore = "frame-time benchmark; run with --ignored --nocapture"]
+    fn perf_bench_1000_torrents() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = perf_test_model(1_000);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
+        let mut state = TransfersState::default();
+        let mut actions: Vec<UiAction> = Vec::new();
+
+        // Warm the layout, texture/font caches and the cached row order.
+        for _ in 0..3 {
+            run_transfers_frame(
+                &ctx,
+                &model,
+                &mut state,
+                &mut actions,
+                screen,
+                Vec::new(),
+            );
+        }
+        actions.clear();
+
+        let frames = 20usize;
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            run_transfers_frame(
+                &ctx,
+                &model,
+                &mut state,
+                &mut actions,
+                screen,
+                Vec::new(),
+            );
+        }
+        let elapsed = started.elapsed();
+        let avg_ms = elapsed.as_secs_f64() * 1000.0 / frames as f64;
+        eprintln!(
+            "perf_bench_1000_torrents: {frames} frames at 1600x900, avg {avg_ms:.2} ms/frame (total {:.2} ms)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            state.order_cache_signature.is_some(),
+            "row-order cache must be populated"
+        );
+        assert!(
+            actions.is_empty(),
+            "benchmark frames must not emit UI actions: {actions:?}"
+        );
+        assert!(
+            avg_ms.is_finite() && avg_ms < 500.0,
+            "average frame time is too high: {avg_ms:.2} ms"
         );
     }
 }

@@ -84,6 +84,11 @@ pub fn wintun_dll_path() -> Result<PathBuf, WgError> {
     Err(unsupported_error())
 }
 
+/// Nothing to clean up on non-Windows platforms.
+pub async fn cleanup_stale_state() -> Result<(), WgError> {
+    Ok(())
+}
+
 fn unsupported_error() -> WgError {
     WgError::Unsupported(UNSUPPORTED.to_string())
 }
@@ -114,5 +119,10 @@ mod tests {
         assert_eq!(handle.status().state, TunnelState::Disconnected);
         assert_eq!(DEFAULT_MTU, 1420);
         assert!(wintun_dll_path().is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_cleanup_is_a_noop() {
+        assert!(cleanup_stale_state().await.is_ok());
     }
 }

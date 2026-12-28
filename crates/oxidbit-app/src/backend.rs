@@ -68,6 +68,8 @@ fn take_pending_entry(
 const MAX_HISTORY_POINTS: usize = 120;
 const ADD_TIMEOUT_SECS: u64 = 180;
 const PUBLISH_INTERVAL_MS: u64 = 180;
+const DETAIL_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(35);
 /// How long a finished add can still be cancelled by a click on its old
 /// pending row (the UI sees the model a few frames behind the backend).
 const RECENT_ADD_GRACE: Duration = Duration::from_secs(5);
@@ -118,6 +120,10 @@ pub enum InternalEvent {
     },
     BlocklistImported {
         result: Result<(BlocklistManager, String, usize), String>,
+    },
+    PersistenceFailed {
+        label: String,
+        message: String,
     },
     AddDone {
         pending_id: u64,
@@ -250,19 +256,13 @@ impl FilePriorityStore {
             .unwrap_or_default()
     }
 
+    fn to_json(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec_pretty(self).map_err(|e| e.to_string())
+    }
+
     fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(path, &json).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
-        Ok(())
+        let json = self.to_json()?;
+        crate::settings::write_atomic_bytes(path, &json)
     }
 
     fn get(&self, info_hash: &str) -> Option<&Vec<FilePriority>> {
@@ -279,6 +279,174 @@ impl FilePriorityStore {
             .remove(&info_hash.trim().to_ascii_lowercase())
             .is_some()
     }
+}
+
+/// Background writer for non-critical JSON state. It debounces bursts and
+/// coalesces updates per path so rapid changes write only the newest value.
+/// `flush` and shutdown wait for pending writes to reach disk.
+enum PersistCommand {
+    Write {
+        path: PathBuf,
+        label: String,
+        bytes: Vec<u8>,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+    Shutdown,
+}
+
+struct PersistenceWriter {
+    tx: std::sync::mpsc::Sender<PersistCommand>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PersistenceWriter {
+    fn spawn(input_tx: mpsc::UnboundedSender<Input>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("oxidbit-persist".to_string())
+            .spawn(move || persistence_worker(rx, input_tx))
+            .ok();
+        Self { tx, join }
+    }
+
+    fn write(&self, path: PathBuf, label: &str, bytes: Vec<u8>) {
+        if self
+            .tx
+            .send(PersistCommand::Write {
+                path,
+                label: label.to_string(),
+                bytes,
+            })
+            .is_err()
+        {
+            crate::log::write(
+                "error",
+                "persistence",
+                &format!("Could not queue {label} write: persistence worker stopped"),
+            );
+        }
+    }
+
+    /// Wait until all writes queued before this call have reached disk.
+    fn flush(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(PersistCommand::Flush(ack_tx)).is_ok()
+            && ack_rx.recv_timeout(Duration::from_secs(10)).is_err()
+        {
+            crate::log::write("warn", "persistence", "Timed out waiting for pending state writes");
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = self.tx.send(PersistCommand::Shutdown);
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for PersistenceWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn persistence_worker(
+    rx: std::sync::mpsc::Receiver<PersistCommand>,
+    input_tx: mpsc::UnboundedSender<Input>,
+) {
+    let mut pending: HashMap<PathBuf, (String, Vec<u8>)> = HashMap::new();
+    loop {
+        let command = if pending.is_empty() {
+            match rx.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(PERSIST_DEBOUNCE) {
+                Ok(command) => command,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    write_pending_state(&mut pending, &input_tx);
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    write_pending_state(&mut pending, &input_tx);
+                    break;
+                }
+            }
+        };
+        match command {
+            PersistCommand::Write { path, label, bytes } => {
+                pending.insert(path, (label, bytes));
+            }
+            PersistCommand::Flush(ack) => {
+                write_pending_state(&mut pending, &input_tx);
+                let _ = ack.send(());
+            }
+            PersistCommand::Shutdown => {
+                write_pending_state(&mut pending, &input_tx);
+                break;
+            }
+        }
+    }
+}
+
+fn write_pending_state(
+    pending: &mut HashMap<PathBuf, (String, Vec<u8>)>,
+    input_tx: &mpsc::UnboundedSender<Input>,
+) {
+    for (path, (label, bytes)) in pending.drain() {
+        if let Err(err) = crate::settings::write_atomic_bytes(&path, &bytes) {
+            crate::log::write(
+                "error",
+                "persistence",
+                &format!("Could not save {label}: {err}"),
+            );
+            let _ = input_tx.send(Input::Internal(InternalEvent::PersistenceFailed {
+                label,
+                message: err,
+            }));
+        }
+    }
+}
+
+/// Copy the fast summary fields over a cached full view while keeping the
+/// heavy detail fields (files, peers, trackers, pieces) from the last full
+/// snapshot.
+fn merge_torrent_summary(old: &mut TorrentView, fresh: TorrentView) {
+    old.name = fresh.name;
+    old.state = fresh.state;
+    old.total_bytes = fresh.total_bytes;
+    old.downloaded_bytes = fresh.downloaded_bytes;
+    old.uploaded_bytes = fresh.uploaded_bytes;
+    old.progress = fresh.progress;
+    old.download_bps = fresh.download_bps;
+    old.upload_bps = fresh.upload_bps;
+    old.seeds = fresh.seeds;
+    old.peers = fresh.peers;
+    old.eta_secs = fresh.eta_secs;
+    old.ratio = fresh.ratio;
+    old.save_path = fresh.save_path;
+    old.error = fresh.error;
+    old.added_unix = fresh.added_unix;
+    old.sequential = fresh.sequential;
+}
+
+fn merge_summary_torrents(fresh: Vec<TorrentView>, old: Vec<TorrentView>) -> Vec<TorrentView> {
+    let mut old_by_id: HashMap<usize, TorrentView> =
+        old.into_iter().map(|t| (t.id, t)).collect();
+    let mut merged = Vec::with_capacity(fresh.len());
+    for view in fresh {
+        if let Some(mut previous) = old_by_id.remove(&view.id) {
+            if previous.info_hash == view.info_hash {
+                merge_torrent_summary(&mut previous, view);
+                merged.push(previous);
+                continue;
+            }
+        }
+        merged.push(view);
+    }
+    merged
 }
 
 fn torrent_to_ui(v: TorrentView) -> TorrentUi {
@@ -697,6 +865,8 @@ pub struct Backend {
     manager_gen: u64,
     library: Vec<TorrentView>,
     engine_snapshot: EngineSnapshot,
+    last_detail_refresh: Instant,
+    pending_full_snapshot: bool,
     last_engine_error: Option<String>,
 
     trackers: TrackerManager,
@@ -721,7 +891,9 @@ pub struct Backend {
     http: Client,
     updater: updater::Updater,
     input_tx: mpsc::UnboundedSender<Input>,
-    model_tx: Option<watch::Sender<UiModel>>,
+    persistence: PersistenceWriter,
+    model_tx: Option<watch::Sender<Arc<UiModel>>>,
+    last_published_model: Option<Arc<UiModel>>,
     gate_shared: GateShared,
 
     // Gate state machine.
@@ -769,7 +941,7 @@ impl Backend {
         input_tx: mpsc::UnboundedSender<Input>,
         workers: u32,
         initial_inputs: Vec<String>,
-    ) -> (Self, watch::Receiver<UiModel>) {
+    ) -> (Self, watch::Receiver<Arc<UiModel>>) {
         let settings = PersistedSettings::load(&settings_path);
         let settings_rev = settings.settings_rev.max(1);
         let trackers = fs::read_to_string(&trackers_path)
@@ -844,6 +1016,7 @@ impl Backend {
             proc_ram_mb = p.memory() as f32 / 1_048_576.0;
         }
 
+        let persistence = PersistenceWriter::spawn(input_tx.clone());
         let mut backend = Self {
             settings_path,
             trackers_path,
@@ -860,6 +1033,8 @@ impl Backend {
             manager_gen: 1,
             library: Vec::new(),
             engine_snapshot,
+            last_detail_refresh: Instant::now(),
+            pending_full_snapshot: true,
             last_engine_error: None,
             trackers,
             trackers_refreshing: false,
@@ -880,7 +1055,9 @@ impl Backend {
             http,
             updater: updater::Updater::new(),
             input_tx,
+            persistence,
             model_tx: None,
+            last_published_model: None,
             gate_shared,
             local_open: false,
             local_report: None,
@@ -916,13 +1093,26 @@ impl Backend {
         for raw in initial_inputs {
             backend.enqueue_raw(&raw);
         }
-        let model = backend.build_model();
-        let (model_tx, model_rx) = watch::channel(model);
+        let initial_model = Arc::new(backend.build_model());
+        let (model_tx, model_rx) = watch::channel(initial_model.clone());
         backend.model_tx = Some(model_tx);
+        backend.last_published_model = Some(initial_model);
         (backend, model_rx)
     }
 
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Input>) {
+        // A previous crash can leave the OxidBit WireGuard adapter or its routes
+        // behind. Clean only OxidBit-owned state before starting, and only when
+        // elevated (Wintun setup needs it) and in Built-in mode.
+        if self.settings.vpn_mode == VpnModeSetting::BuiltIn && oxidbit_vpn::is_elevated() {
+            if let Err(err) = oxidbit_vpn::cleanup_stale_state().await {
+                crate::log::write(
+                    "warn",
+                    "wireguard",
+                    &format!("Could not clean stale WireGuard state: {err}"),
+                );
+            }
+        }
         spawn_gate_loop(self.gate_shared.clone(), self.input_tx.clone());
         self.publish_model();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -950,9 +1140,19 @@ impl Backend {
 
     fn publish_model(&mut self) {
         let model = self.build_model();
-        if let Some(tx) = &self.model_tx {
-            let _ = tx.send(model);
+        if self
+            .last_published_model
+            .as_deref()
+            .is_some_and(|last| last == &model)
+        {
+            self.last_publish = Instant::now();
+            return;
         }
+        let model = Arc::new(model);
+        if let Some(tx) = &self.model_tx {
+            let _ = tx.send(model.clone());
+        }
+        self.last_published_model = Some(model);
         self.last_publish = Instant::now();
     }
 
@@ -1054,6 +1254,7 @@ impl Backend {
 
     fn save_settings_now(&mut self) {
         if let Err(err) = self.settings.save(&self.settings_path) {
+            crate::log::write("error", "persistence", &format!("Could not save settings: {err}"));
             self.notice(
                 NoticeLevel::Error,
                 format!("Could not save settings: {err}"),
@@ -1067,24 +1268,35 @@ impl Backend {
     }
 
     fn persist_trackers(&mut self) {
-        if let Some(parent) = self.trackers_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(err) = fs::write(&self.trackers_path, self.trackers.to_json()) {
-            self.notice(
-                NoticeLevel::Error,
-                format!("Could not save tracker cache: {err}"),
-            );
-        }
+        let bytes = self.trackers.to_json().into_bytes();
+        self.persistence
+            .write(self.trackers_path.clone(), "tracker cache", bytes);
     }
 
     fn persist_file_priorities(&mut self) {
-        if let Err(err) = self.file_priorities.save(&self.file_priorities_path) {
-            self.notice(
-                NoticeLevel::Error,
-                format!("Could not save file priorities: {err}"),
-            );
+        match self.file_priorities.to_json() {
+            Ok(bytes) => self.persistence.write(
+                self.file_priorities_path.clone(),
+                "file priorities",
+                bytes,
+            ),
+            Err(err) => {
+                crate::log::write(
+                    "error",
+                    "persistence",
+                    &format!("Could not encode file priorities: {err}"),
+                );
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Could not save file priorities: {err}"),
+                );
+            }
         }
+    }
+
+    /// Wait for queued background state writes to reach disk.
+    fn flush_persistence(&self) {
+        self.persistence.flush();
     }
 
     /// Save one torrent's current priority levels keyed by its info hash.
@@ -1127,7 +1339,7 @@ impl Backend {
             }
         }
         if changed {
-            self.refresh_engine_view().await;
+            self.refresh_engine_view_full().await;
         }
     }
 
@@ -1136,7 +1348,7 @@ impl Backend {
         if self.torrent.is_running() {
             match self.torrent.set_file_priority(id, file_index, priority) {
                 Ok(()) => {
-                    self.refresh_engine_view().await;
+                    self.refresh_engine_view_full().await;
                     if let Some(t) = self.library.iter().find(|t| t.id == id) {
                         let (info_hash, files) = (t.info_hash.clone(), t.files.clone());
                         self.remember_file_priorities(&info_hash, &files);
@@ -1190,13 +1402,61 @@ impl Backend {
     // -----------------------------------------------------------------------
 
     async fn refresh_engine_view(&mut self) {
-        if self.torrent.is_running() {
-            if let Ok(snapshot) = timeout(Duration::from_secs(2), self.torrent.snapshot()).await {
-                self.engine_snapshot = snapshot;
-                self.library = self.engine_snapshot.torrents.clone();
-            }
-        } else {
+        self.refresh_engine_view_inner(false).await;
+    }
+
+    async fn refresh_engine_view_full(&mut self) {
+        self.refresh_engine_view_inner(true).await;
+    }
+
+    async fn refresh_engine_view_inner(&mut self, force_full: bool) {
+        if !self.torrent.is_running() {
             self.engine_snapshot = stopped_snapshot(&self.settings);
+            self.pending_full_snapshot = false;
+            return;
+        }
+        let now = Instant::now();
+        let full_due = force_full
+            || self.pending_full_snapshot
+            || !self.engine_snapshot.session.running
+            || now.duration_since(self.last_detail_refresh) >= DETAIL_REFRESH_INTERVAL;
+        if full_due {
+            match timeout(Duration::from_secs(2), self.torrent.snapshot()).await {
+                Ok(snapshot) => {
+                    self.engine_snapshot = snapshot;
+                    self.library = self.engine_snapshot.torrents.clone();
+                    self.last_detail_refresh = now;
+                    self.pending_full_snapshot = false;
+                    return;
+                }
+                Err(_) => {
+                    self.pending_full_snapshot = true;
+                }
+            }
+        }
+        if let Ok(summary) = timeout(Duration::from_secs(2), self.torrent.snapshot_summary()).await {
+            let ids_match = {
+                let mut old_ids: Vec<(usize, &str)> = self
+                    .engine_snapshot
+                    .torrents
+                    .iter()
+                    .map(|t| (t.id, t.info_hash.as_str()))
+                    .collect();
+                let mut new_ids: Vec<(usize, &str)> = summary
+                    .torrents
+                    .iter()
+                    .map(|t| (t.id, t.info_hash.as_str()))
+                    .collect();
+                old_ids.sort_unstable();
+                new_ids.sort_unstable();
+                old_ids == new_ids
+            };
+            if !ids_match {
+                self.pending_full_snapshot = true;
+            }
+            let old = std::mem::take(&mut self.engine_snapshot.torrents);
+            self.engine_snapshot.session = summary.session;
+            self.engine_snapshot.torrents = merge_summary_torrents(summary.torrents, old);
         }
     }
 
@@ -1245,12 +1505,22 @@ impl Backend {
                         )
                     },
                 );
-                self.refresh_engine_view().await;
+                crate::log::write(
+                    "info",
+                    "engine",
+                    if self.current_mode() == GateMode::Direct {
+                        "Torrent engine started in Direct mode"
+                    } else {
+                        "Torrent engine started behind the VPN gate"
+                    },
+                );
+                self.refresh_engine_view_full().await;
                 self.apply_cancel_hashes().await;
                 self.apply_saved_file_priorities().await;
             }
             Err(err) => {
                 let msg = err.to_string();
+                crate::log::write("error", "engine", &format!("Torrent engine could not start: {msg}"));
                 self.last_engine_error = Some(msg.clone());
                 self.notice(
                     NoticeLevel::Error,
@@ -1295,7 +1565,13 @@ impl Backend {
                     .settings
                     .total_uploaded_base
                     .saturating_add(snapshot.session.total_uploaded);
-                let _ = self.settings.save(&self.settings_path);
+                if let Err(err) = self.settings.save(&self.settings_path) {
+                    crate::log::write(
+                        "error",
+                        "persistence",
+                        &format!("Could not save settings after engine stop: {err}"),
+                    );
+                }
             }
             if timeout(Duration::from_secs(8), self.torrent.stop())
                 .await
@@ -1310,6 +1586,7 @@ impl Backend {
         self.manager_gen = self.manager_gen.wrapping_add(1).max(1);
         self.torrent = TorrentManager::new(engine_config(&self.settings, &self.blocklists));
         self.engine_snapshot = stopped_snapshot(&self.settings);
+        self.pending_full_snapshot = false;
         self.engine_starting = false;
         self.engine_attempted_epoch = None;
     }
@@ -1322,6 +1599,7 @@ impl Backend {
             self.manager_gen = self.manager_gen.wrapping_add(1).max(1);
             self.torrent = TorrentManager::new(engine_config(&self.settings, &self.blocklists));
             self.engine_snapshot = stopped_snapshot(&self.settings);
+            self.pending_full_snapshot = false;
             self.engine_attempted_epoch = None;
         }
         if self.gate_open && !self.torrent.is_running() {
@@ -1355,6 +1633,21 @@ impl Backend {
             && self.valid_full_report().is_some_and(|r| r.open);
         if new_open != self.gate_open {
             self.gate_open = new_open;
+            crate::log::write(
+                "info",
+                "gate",
+                if new_open {
+                    if self.current_mode() == GateMode::Direct {
+                        "Direct gate opened"
+                    } else {
+                        "VPN gate opened after verification"
+                    }
+                } else if self.current_mode() == GateMode::Direct {
+                    "Direct gate closed while resetting"
+                } else {
+                    "VPN gate closed; torrent engine stopped"
+                },
+            );
             if new_open {
                 self.notice(
                     NoticeLevel::Info,
@@ -3171,6 +3464,20 @@ impl Backend {
         self.blocklists = manager;
         self.blocklists_refreshing = false;
         self.refresh_blocklist_test();
+        if let Some(err) = &refresh.write_error {
+            crate::log::write(
+                "error",
+                "blocklist",
+                &format!("Could not persist blocklist state: {err}"),
+            );
+            self.notice(
+                NoticeLevel::Error,
+                format!(
+                    "Blocklist state could not be fully saved: {}. The engine uses the merged list on disk.",
+                    truncate_chars(err, 150)
+                ),
+            );
+        }
         let secs = refresh.duration_ms as f64 / 1000.0;
         if refresh.fetched_sources == 0 && refresh.failed_sources == 0 {
             self.notice(
@@ -3470,6 +3777,13 @@ impl Backend {
             InternalEvent::BlocklistImported { result } => {
                 self.handle_blocklist_imported(result).await;
             }
+            InternalEvent::PersistenceFailed { label, message } => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Could not save {label}: {message}"),
+                );
+                self.publish_model();
+            }
             InternalEvent::AddDone {
                 pending_id,
                 manager_gen,
@@ -3506,6 +3820,11 @@ impl Backend {
                         self.publish_model();
                     }
                     updater::CheckNotice::Error { manual, message } => {
+                        crate::log::write(
+                            "warn",
+                            "updater",
+                            &format!("Update check failed: {message}"),
+                        );
                         if manual {
                             self.notice(
                                 NoticeLevel::Error,
@@ -3537,6 +3856,11 @@ impl Backend {
                         self.publish_model();
                     }
                     updater::DownloadNotice::Failed { message } => {
+                        crate::log::write(
+                            "error",
+                            "updater",
+                            &format!("Update download failed: {message}"),
+                        );
                         self.notice(
                             NoticeLevel::Error,
                             format!("Update download failed: {message}"),
@@ -3595,11 +3919,17 @@ impl Backend {
             let _ = timeout(Duration::from_secs(4), ctrl.disconnect()).await;
         }
         self.settings.pending_inputs = self.pending.iter().map(|p| p.raw.clone()).collect();
-        let _ = self.settings.save(&self.settings_path);
-        if let Some(parent) = self.trackers_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Err(err) = self.settings.save(&self.settings_path) {
+            crate::log::write(
+                "error",
+                "persistence",
+                &format!("Could not save settings during shutdown: {err}"),
+            );
         }
-        let _ = fs::write(&self.trackers_path, self.trackers.to_json());
+        // Queue the newest in-memory state, then wait for all writes to finish.
+        self.persist_file_priorities();
+        self.persist_trackers();
+        self.persistence.shutdown();
     }
 
     // -----------------------------------------------------------------------
@@ -4190,7 +4520,8 @@ mod tests {
                 "assets": [{{
                     "name": "OxidBit-Setup-{version}.exe",
                     "browser_download_url": "https://github.com/Co2Noss/oxidbit/releases/download/v{version}/OxidBit-Setup-{version}.exe",
-                    "size": 12345678
+                    "size": 12345678,
+                    "digest": "sha256:9f7d203d2e9d47df255d63188d247ec305d7f3f9d40b9f1270574978cee3d1dd"
                 }}]
             }}"#
         )
@@ -4434,6 +4765,7 @@ mod tests {
         let gate_shared = GateShared::new(settings.gate_config());
         gate_shared.set_local_ok(true);
         let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let persistence = PersistenceWriter::spawn(input_tx.clone());
         Backend {
             settings_path: root.join("settings.json"),
             trackers_path: root.join("trackers.json"),
@@ -4450,6 +4782,8 @@ mod tests {
             manager_gen: 1,
             library: Vec::new(),
             engine_snapshot,
+            last_detail_refresh: Instant::now(),
+            pending_full_snapshot: true,
             last_engine_error: None,
             trackers: TrackerManager::new(),
             trackers_refreshing: false,
@@ -4470,7 +4804,9 @@ mod tests {
             http: Client::new(),
             updater: updater::Updater::new(),
             input_tx,
+            persistence,
             model_tx: None,
+            last_published_model: None,
             gate_shared,
             local_open: true,
             local_report: None,
@@ -4865,6 +5201,7 @@ mod tests {
             backend.file_priorities.get(&added.info_hash),
             Some(&vec![FilePriority::High])
         );
+        backend.flush_persistence();
         let saved = FilePriorityStore::load(&backend.file_priorities_path);
         assert_eq!(saved.get(&added.info_hash), Some(&vec![FilePriority::High]));
         assert!(backend
@@ -4887,6 +5224,7 @@ mod tests {
         let ui_view = torrent_to_ui(view.clone());
         assert_eq!(ui_view.files[0].priority, FilePriorityUi::DoNotDownload);
         assert!(!ui_view.files[0].included);
+        backend.flush_persistence();
         let saved = FilePriorityStore::load(&backend.file_priorities_path);
         assert_eq!(
             saved.get(&added.info_hash),
@@ -4944,6 +5282,7 @@ mod tests {
                 delete_files: false,
             })
             .await;
+        restarted.flush_persistence();
         let saved = FilePriorityStore::load(&restarted.file_priorities_path);
         assert!(saved.get(&added.info_hash).is_none());
         manager.stop().await;
@@ -4992,10 +5331,78 @@ mod tests {
         assert!(!files[1].included);
         assert_eq!(files[0].priority, FilePriorityUi::Normal);
         assert!(files[0].included);
+        backend.flush_persistence();
         let saved = FilePriorityStore::load(&root.path().join("file-priorities.json"));
         assert_eq!(
             saved.get("aabbcc"),
             Some(&vec![FilePriority::Normal, FilePriority::DoNotDownload])
         );
+    }
+
+    #[test]
+    fn summary_merge_updates_core_fields_and_keeps_details_for_same_torrent() {
+        let mut old = sample_view(TorrentState::Downloading, 0.4);
+        old.files = vec![TorrentFileView {
+            index: 0,
+            name: "file.bin".into(),
+            length: 10,
+            included: true,
+            priority: FilePriority::High,
+        }];
+        old.trackers = vec!["udp://old.example:1337/announce".into()];
+        old.pieces = vec![1, 0];
+        old.peers_detail = vec![PeerView {
+            address: "203.0.113.5:6881".into(),
+            client: Some("Old peer".into()),
+            country: None,
+            download_bps: 0,
+            upload_bps: 0,
+            downloaded: 1,
+            uploaded: 2,
+            progress: Some(0.5),
+            is_seed: Some(false),
+        }];
+
+        let mut fresh = sample_view(TorrentState::Seeding, 1.0);
+        fresh.download_bps = 123;
+        fresh.upload_bps = 456;
+        fresh.name = "Updated name".into();
+        fresh.files.clear();
+        fresh.trackers.clear();
+        fresh.peers_detail.clear();
+        fresh.pieces.clear();
+
+        let merged = merge_summary_torrents(vec![fresh], vec![old]);
+        assert_eq!(merged.len(), 1);
+        let view = &merged[0];
+        assert_eq!(view.state, TorrentState::Seeding);
+        assert_eq!(view.progress, 1.0);
+        assert_eq!(view.download_bps, 123);
+        assert_eq!(view.upload_bps, 456);
+        assert_eq!(view.name, "Updated name");
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.files[0].priority, FilePriority::High);
+        assert_eq!(view.trackers.len(), 1);
+        assert_eq!(view.peers_detail.len(), 1);
+        assert_eq!(view.pieces, vec![1, 0]);
+
+        // A reused id with a different info hash must not inherit old details.
+        let mut replacement = sample_view(TorrentState::Downloading, 0.1);
+        replacement.info_hash = "different-hash".into();
+        let merged = merge_summary_torrents(vec![replacement], vec![merged[0].clone()]);
+        assert!(merged[0].files.is_empty());
+        assert!(merged[0].peers_detail.is_empty());
+    }
+
+    #[test]
+    fn persistence_writer_coalesces_and_flushes_latest_value() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.json");
+        let (input_tx, _input_rx) = mpsc::unbounded_channel();
+        let writer = PersistenceWriter::spawn(input_tx);
+        writer.write(path.clone(), "test state", b"first".to_vec());
+        writer.write(path.clone(), "test state", b"second".to_vec());
+        writer.flush();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
     }
 }

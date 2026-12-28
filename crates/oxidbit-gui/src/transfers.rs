@@ -6,9 +6,13 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Pos2, Rect,
     Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const TABLE_ROW_HEIGHT: f32 = 32.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusFilter {
     All,
     Downloading,
@@ -81,7 +85,7 @@ pub fn status_count(torrents: &[TorrentUi], filter: StatusFilter) -> usize {
         .count()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CategoryFilter {
     All,
     Category(CategoryUi),
@@ -126,7 +130,7 @@ impl DetailTab {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SortKey {
     Name,
     Size,
@@ -228,6 +232,10 @@ pub struct TransfersState {
     pub(crate) remove_request: Option<(Vec<usize>, String)>,
     pub(crate) goto_settings: bool,
     pub(crate) flags: FlagCache,
+    /// Cheap fingerprint of the model fields that affect table filter/sort.
+    pub(crate) order_cache_signature: Option<u64>,
+    /// Indices into `model.torrents` in the current filtered and sorted order.
+    pub(crate) order_cache_indices: Vec<usize>,
 }
 
 impl Default for TransfersState {
@@ -250,6 +258,8 @@ impl Default for TransfersState {
             remove_request: None,
             goto_settings: false,
             flags: FlagCache::default(),
+            order_cache_signature: None,
+            order_cache_indices: Vec::new(),
         }
     }
 }
@@ -1051,14 +1061,87 @@ fn state_rank(state: TorrentStateUi) -> u8 {
     }
 }
 
-fn filtered_sorted<'a>(model: &'a UiModel, state: &TransfersState) -> Vec<&'a TorrentUi> {
+fn hash_lower(h: &mut DefaultHasher, text: &str) {
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        ch.hash(h);
+    }
+}
+
+/// Fingerprint of every model and state field that can change the filtered
+/// and sorted table order. Fields that do not affect the active filter/search
+/// or sort are left out, so live speeds do not invalidate a name-sorted cache.
+fn table_order_signature(model: &UiModel, state: &TransfersState) -> u64 {
+    let mut h = DefaultHasher::new();
+    state.status_filter.hash(&mut h);
+    state.category_filter.hash(&mut h);
+    state.sort_key.hash(&mut h);
+    state.sort_asc.hash(&mut h);
     let query = state.search.trim().to_lowercase();
-    let mut list: Vec<&TorrentUi> = model
+    let searching = !query.is_empty();
+    query.hash(&mut h);
+    model.torrents.len().hash(&mut h);
+
+    for t in &model.torrents {
+        t.id.hash(&mut h);
+        // Tie-breaker and search field used by every sort mode.
+        t.name.hash(&mut h);
+        // Filter and fallback-order fields.
+        state_rank(t.state).hash(&mut h);
+        t.category.hash(&mut h);
+        t.progress.to_bits().hash(&mut h);
+
+        match state.sort_key {
+            SortKey::Name => t.name.hash(&mut h),
+            SortKey::Size => t.total_bytes.hash(&mut h),
+            SortKey::Progress => t.progress.to_bits().hash(&mut h),
+            SortKey::Status => state_rank(t.state).hash(&mut h),
+            SortKey::Health => {
+                t.state.hash(&mut h);
+                t.seeds.hash(&mut h);
+                t.peers.hash(&mut h);
+                for tr in &t.tracker_details {
+                    std::mem::discriminant(&tr.status).hash(&mut h);
+                    tr.seeds.hash(&mut h);
+                }
+                for p in &t.peers_detail {
+                    p.is_seed.hash(&mut h);
+                    p.progress.map(f32::to_bits).hash(&mut h);
+                }
+            }
+            SortKey::Seeds => t.seeds.hash(&mut h),
+            SortKey::Peers => t.peers.hash(&mut h),
+            SortKey::Down => t.download_bps.hash(&mut h),
+            SortKey::Up => t.upload_bps.hash(&mut h),
+            SortKey::Eta => t.eta_secs.hash(&mut h),
+            SortKey::Ratio => t.ratio.to_bits().hash(&mut h),
+        }
+
+        if searching {
+            hash_lower(&mut h, &t.name);
+            hash_lower(&mut h, &t.info_hash);
+            hash_lower(&mut h, t.state.label());
+            hash_lower(&mut h, t.category.label());
+            for tr in &t.trackers {
+                hash_lower(&mut h, tr);
+            }
+            for f in &t.files {
+                hash_lower(&mut h, &f.name);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn filtered_sorted_indices(model: &UiModel, state: &TransfersState) -> Vec<usize> {
+    let query = state.search.trim().to_lowercase();
+    let mut list: Vec<usize> = model
         .torrents
         .iter()
-        .filter(|t| matches_status(t, state.status_filter))
-        .filter(|t| matches_category(t, state.category_filter))
-        .filter(|t| {
+        .enumerate()
+        .filter(|(_, t)| {
+            matches_status(t, state.status_filter) && matches_category(t, state.category_filter)
+        })
+        .filter(|(_, t)| {
             if query.is_empty() {
                 return true;
             }
@@ -1073,10 +1156,13 @@ fn filtered_sorted<'a>(model: &'a UiModel, state: &TransfersState) -> Vec<&'a To
                     .iter()
                     .any(|f| f.name.to_lowercase().contains(&query))
         })
+        .map(|(index, _)| index)
         .collect();
     let asc = state.sort_asc;
     let key = state.sort_key;
-    list.sort_by(|a, b| {
+    list.sort_by(|&ia, &ib| {
+        let a = &model.torrents[ia];
+        let b = &model.torrents[ib];
         let ord = match key {
             SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             SortKey::Size => a.total_bytes.cmp(&b.total_bytes),
@@ -1097,6 +1183,30 @@ fn filtered_sorted<'a>(model: &'a UiModel, state: &TransfersState) -> Vec<&'a To
         ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     list
+}
+
+#[cfg(test)]
+fn filtered_sorted<'a>(model: &'a UiModel, state: &TransfersState) -> Vec<&'a TorrentUi> {
+    filtered_sorted_indices(model, state)
+        .into_iter()
+        .map(|index| &model.torrents[index])
+        .collect()
+}
+
+/// Return the cached filtered/sorted torrent indices for this frame, rebuilding
+/// them only when the table signature changes.
+fn filtered_order_indices(model: &UiModel, state: &mut TransfersState) -> Vec<usize> {
+    let signature = table_order_signature(model, state);
+    let cache_valid = state.order_cache_signature == Some(signature)
+        && state
+            .order_cache_indices
+            .iter()
+            .all(|&index| index < model.torrents.len());
+    if !cache_valid {
+        state.order_cache_indices = filtered_sorted_indices(model, state);
+        state.order_cache_signature = Some(signature);
+    }
+    state.order_cache_indices.clone()
 }
 
 fn table_panel(
@@ -1124,9 +1234,14 @@ fn table_panel(
         Stroke::new(1.0, BORDER),
     );
 
-    let rows = filtered_sorted(model, state);
-    let row_ids: Vec<usize> = rows.iter().map(|t| t.id).collect();
-    let no_rows = rows.is_empty() && model.pending.is_empty();
+    let order_indices = filtered_order_indices(model, state);
+    let row_ids: Vec<usize> = order_indices
+        .iter()
+        .map(|&index| model.torrents[index].id)
+        .collect();
+    let pending_count = model.pending.len();
+    let total_visual_rows = pending_count + order_indices.len();
+    let no_rows = total_visual_rows == 0;
 
     if no_rows {
         empty_state(ui, rows_rect, model, state, actions);
@@ -1141,35 +1256,34 @@ fn table_panel(
             ScrollArea::vertical()
                 .id_salt("ox_transfer_rows")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_rows(ui, TABLE_ROW_HEIGHT, total_visual_rows, |ui, row_range| {
                     ui.set_width(rows_rect.width());
-                    let mut t_idx = 0usize;
-                    let total_visual_rows = model.pending.len() + rows.len();
-                    for pending in &model.pending {
-                        pending_row(
-                            ui,
-                            rows_rect.width(),
-                            pending,
-                            state,
-                            actions,
-                            t_idx + 1 == total_visual_rows,
-                        );
-                        t_idx += 1;
+                    for visual_index in row_range {
+                        let is_last = visual_index + 1 == total_visual_rows;
+                        if visual_index < pending_count {
+                            pending_row(
+                                ui,
+                                rows_rect.width(),
+                                &model.pending[visual_index],
+                                state,
+                                actions,
+                                is_last,
+                            );
+                        } else {
+                            let t = &model.torrents
+                                [order_indices[visual_index - pending_count]];
+                            torrent_row(
+                                ui,
+                                rows_rect.width(),
+                                t,
+                                model,
+                                state,
+                                actions,
+                                is_last,
+                                &row_ids,
+                            );
+                        }
                     }
-                    for t in rows {
-                        torrent_row(
-                            ui,
-                            rows_rect.width(),
-                            t,
-                            model,
-                            state,
-                            actions,
-                            t_idx + 1 == total_visual_rows,
-                            &row_ids,
-                        );
-                        t_idx += 1;
-                    }
-                    ui.add_space(4.0);
                 });
         },
     );
@@ -1304,7 +1418,8 @@ fn pending_row(
     actions: &mut Vec<UiAction>,
     is_last: bool,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, TABLE_ROW_HEIGHT), Sense::hover());
     let row_resp = ui.interact(
         rect,
         Id::unique(("ox_pending_row", pending.id)),
@@ -1434,8 +1549,8 @@ fn torrent_row(
     is_last: bool,
     row_ids: &[usize],
 ) {
-    let row_h = 32.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, TABLE_ROW_HEIGHT), Sense::hover());
     let resp = ui.interact(rect, Id::unique(("ox_torrent_row", t.id)), Sense::click());
     let selected = is_torrent_selected(state, t.id);
     let hovered = resp.hovered();
@@ -4325,5 +4440,93 @@ mod file_priority_tests {
             )),
             "choosing Do Not Download must emit SetFilePriority for file 1: {actions:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod order_cache_tests {
+    use super::*;
+
+    fn torrent(id: usize, name: &str) -> TorrentUi {
+        TorrentUi {
+            id,
+            name: name.to_owned(),
+            state: TorrentStateUi::Downloading,
+            ..Default::default()
+        }
+    }
+
+    fn ordered_ids(model: &UiModel, state: &mut TransfersState) -> Vec<usize> {
+        filtered_order_indices(model, state)
+            .into_iter()
+            .map(|index| model.torrents[index].id)
+            .collect()
+    }
+
+    #[test]
+    fn cached_order_reuses_signature_until_relevant_data_changes() {
+        let mut model = UiModel {
+            torrents: vec![torrent(1, "Zulu"), torrent(2, "Alpha")],
+            ..Default::default()
+        };
+        let mut state = TransfersState::default();
+        assert_eq!(ordered_ids(&model, &mut state), vec![2, 1]);
+        let first_signature = state.order_cache_signature;
+        assert_eq!(ordered_ids(&model, &mut state), vec![2, 1]);
+        assert_eq!(state.order_cache_signature, first_signature);
+
+        // A live speed change does not affect a name-sorted table.
+        model.torrents[0].download_bps = 42;
+        assert_eq!(ordered_ids(&model, &mut state), vec![2, 1]);
+        assert_eq!(state.order_cache_signature, first_signature);
+
+        // A name change does affect it.
+        model.torrents[0].name = "Aardvark".to_owned();
+        assert_eq!(ordered_ids(&model, &mut state), vec![1, 2]);
+        assert_ne!(state.order_cache_signature, first_signature);
+    }
+
+    #[test]
+    fn cached_order_tracks_filters_search_and_health() {
+        let mut model = UiModel {
+            torrents: vec![torrent(1, "Zulu"), torrent(2, "Alpha")],
+            ..Default::default()
+        };
+        model.torrents[1].files = vec![FileUi {
+            name: "needle.bin".to_owned(),
+            ..Default::default()
+        }];
+        let mut state = TransfersState::default();
+        state.search = "needle".to_owned();
+        assert_eq!(ordered_ids(&model, &mut state), vec![2]);
+        let search_signature = state.order_cache_signature;
+        model.torrents[1].files[0].name = "other.bin".to_owned();
+        assert_eq!(ordered_ids(&model, &mut state), Vec::<usize>::new());
+        assert_ne!(state.order_cache_signature, search_signature);
+
+        let mut state = TransfersState {
+            sort_key: SortKey::Health,
+            sort_asc: false,
+            ..Default::default()
+        };
+        model.torrents[0].tracker_details = vec![TrackerUi {
+            status: TrackerStatusUi::Working,
+            seeds: Some(8),
+            ..Default::default()
+        }];
+        assert_eq!(ordered_ids(&model, &mut state), vec![1, 2]);
+        let health_signature = state.order_cache_signature;
+        model.torrents[1].tracker_details = vec![TrackerUi {
+            status: TrackerStatusUi::Working,
+            seeds: Some(12),
+            ..Default::default()
+        }];
+        assert_eq!(ordered_ids(&model, &mut state), vec![2, 1]);
+        assert_ne!(state.order_cache_signature, health_signature);
+
+        // A status filter invalidates immediately too.
+        model.torrents[1].state = TorrentStateUi::Paused;
+        state.status_filter = StatusFilter::Paused;
+        assert_eq!(ordered_ids(&model, &mut state), vec![2]);
     }
 }

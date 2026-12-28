@@ -34,7 +34,7 @@ pub fn window_icon() -> egui::IconData {
 
 pub const APP_NAME: &str = "OxidBit";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiModel {
     pub version: String,
     pub vpn: VpnUi,
@@ -154,7 +154,7 @@ pub enum ExternalIpSourceUi {
     Direct,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpnUi {
     pub mode: VpnModeUi,
     pub gate_open: bool,
@@ -182,7 +182,7 @@ pub struct VpnUi {
     pub external_ip_source: ExternalIpSourceUi,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpnCheckUi {
     pub label: String,
     pub ok: Option<bool>, // None = pending / unknown
@@ -215,14 +215,14 @@ pub struct SettingsUi {
     pub show_external_ip: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlatformUi {
     pub is_admin: bool,
     pub magnet_handler_registered: bool,
     pub torrent_handler_registered: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionUi {
     pub engine_running: bool,
     pub download_bps: u64,
@@ -239,13 +239,13 @@ pub struct SessionUi {
     pub listen_status: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpeedPoint {
     pub down_bps: u64,
     pub up_bps: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TorrentStateUi {
     #[default]
     Queued,
@@ -290,7 +290,7 @@ impl TorrentStateUi {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CategoryUi {
     #[default]
     Uncategorized,
@@ -310,7 +310,7 @@ impl CategoryUi {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TorrentUi {
     pub id: usize,
     pub info_hash: String,
@@ -384,7 +384,7 @@ impl FilePriorityUi {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileUi {
     pub index: usize,
     pub name: String,
@@ -402,7 +402,7 @@ pub struct PeerCountryUi {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerUi {
     pub address: String,
     pub client: Option<String>,
@@ -417,7 +417,7 @@ pub struct PeerUi {
     pub is_seed: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingUi {
     pub id: u64,
     pub label: String,
@@ -434,7 +434,7 @@ pub enum TrackerStatusUi {
     Error,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackerUi {
     pub url: String,
     pub status: TrackerStatusUi,
@@ -449,7 +449,7 @@ pub struct TrackerUi {
     pub last_error: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackersUi {
     pub sources: Vec<TrackerSourceUi>,
     pub total_trackers: usize,
@@ -460,7 +460,7 @@ pub struct TrackersUi {
     pub auto_refresh_hours: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackerSourceUi {
     pub id: String,
     pub name: String,
@@ -472,13 +472,13 @@ pub struct TrackerSourceUi {
     pub last_updated_unix: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostCountUi {
     pub host: String,
     pub count: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerBlockUi {
     /// Master switch saved in settings. Off = no blocklist is given to the engine.
     pub enabled: bool,
@@ -499,7 +499,7 @@ pub struct PeerBlockUi {
     pub test_sources: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BlockSourceUi {
     pub id: String,
     pub name: String,
@@ -516,7 +516,7 @@ pub struct BlockSourceUi {
     pub last_updated_unix: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NoticeUi {
     pub id: u64,
     pub level: NoticeLevel,
@@ -532,7 +532,7 @@ pub enum NoticeLevel {
     Error,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     AddInput { input: String },
     RemovePending { id: u64 },

@@ -360,6 +360,73 @@ pub struct EngineSnapshot {
     pub torrents: Vec<TorrentView>,
 }
 
+/// Cheap per-torrent fields shared by the full and summary views.
+struct TorrentBase {
+    id: usize,
+    info_hash: String,
+    name: String,
+    state: TorrentState,
+    total_bytes: u64,
+    downloaded_bytes: u64,
+    uploaded_bytes: u64,
+    progress: f32,
+    download_bps: u64,
+    upload_bps: u64,
+    seeds: u32,
+    peers: u32,
+    eta_secs: Option<u64>,
+    ratio: f64,
+    save_path: String,
+    error: Option<String>,
+    added_unix: u64,
+}
+
+impl TorrentBase {
+    #[allow(clippy::too_many_arguments)]
+    fn into_view(
+        self,
+        category: TorrentCategory,
+        piece_size: u64,
+        total_pieces: u32,
+        pieces_have: u32,
+        trackers: Vec<String>,
+        tracker_details: Vec<TrackerView>,
+        files: Vec<TorrentFileView>,
+        peers_detail: Vec<PeerView>,
+        pieces: Vec<u8>,
+    ) -> TorrentView {
+        TorrentView {
+            id: self.id,
+            info_hash: self.info_hash,
+            name: self.name,
+            category,
+            state: self.state,
+            total_bytes: self.total_bytes,
+            downloaded_bytes: self.downloaded_bytes,
+            uploaded_bytes: self.uploaded_bytes,
+            progress: self.progress,
+            download_bps: self.download_bps,
+            upload_bps: self.upload_bps,
+            seeds: self.seeds,
+            peers: self.peers,
+            eta_secs: self.eta_secs,
+            ratio: self.ratio,
+            save_path: self.save_path,
+            piece_size,
+            total_pieces,
+            pieces_have,
+            trackers,
+            tracker_details,
+            files,
+            peers_detail,
+            pieces,
+            error: self.error,
+            added_unix: self.added_unix,
+            sequential: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum AddSource {
     Magnet(String),
@@ -849,9 +916,24 @@ impl TorrentManager {
         })
     }
 
-    /// Take a cheap point-in-time snapshot for the UI. Never blocks on network
-    /// I/O; at most locks torrent state briefly.
+    /// Take a full point-in-time snapshot for the UI, including file lists,
+    /// tracker health, peer rows and the sampled piece map. Never blocks on
+    /// network I/O; at most locks torrent state briefly. Call this at a lower
+    /// cadence and prefer [`Self::snapshot_summary`] for frequent refreshes.
     pub async fn snapshot(&self) -> EngineSnapshot {
+        self.snapshot_internal(true).await
+    }
+
+    /// Take a cheap point-in-time snapshot for frequent UI refreshes: session
+    /// data and per-torrent core fields only. Detail lists (`files`,
+    /// `trackers`, `tracker_details`, `peers_detail`, `pieces`) are empty and
+    /// the piece fields are zero; merge them from the last full [`Self::snapshot`]
+    /// by torrent id. `category` is inferred from the torrent name only.
+    pub async fn snapshot_summary(&self) -> EngineSnapshot {
+        self.snapshot_internal(false).await
+    }
+
+    async fn snapshot_internal(&self, full: bool) -> EngineSnapshot {
         let config = self.config();
         let Some(session) = self.session() else {
             // Engine stopped: drop all windows so a restart starts from zero.
@@ -886,7 +968,7 @@ impl TorrentManager {
 
         let handles: Vec<Arc<ManagedTorrent>> =
             session.with_torrents(|torrents| torrents.map(|(_, h)| h.clone()).collect());
-        let api = Api::new(session.clone(), None);
+        let api = full.then(|| Api::new(session.clone(), None));
         let now = Instant::now();
         let mut speeds = self.inner.speeds.lock().expect("speeds lock");
         let session_download_bps = speeds
@@ -899,7 +981,10 @@ impl TorrentManager {
             .iter()
             .map(|handle| {
                 let rates = speeds.torrents.entry(handle.id()).or_default();
-                self.build_torrent_view(&api, handle, rates)
+                match api.as_ref() {
+                    Some(api) => self.build_torrent_view(api, handle, rates),
+                    None => self.build_torrent_summary(handle, rates),
+                }
             })
             .collect();
         let live_ids: HashSet<usize> = handles.iter().map(|h| h.id()).collect();
@@ -925,20 +1010,32 @@ impl TorrentManager {
         }
     }
 
+    fn build_torrent_summary(
+        &self,
+        handle: &Arc<ManagedTorrent>,
+        rates: &mut TorrentRates,
+    ) -> TorrentView {
+        let base = self.torrent_base(handle, rates);
+        let category = categorize(&base.name, &[]);
+        base.into_view(
+            category,
+            0,
+            0,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
     fn build_torrent_view(
         &self,
         api: &Api,
         handle: &Arc<ManagedTorrent>,
         rates: &mut TorrentRates,
     ) -> TorrentView {
-        let stats: TorrentStats = handle.stats();
-        let id = handle.id();
-        let info_hash = handle.info_hash().as_string();
-        let name = handle
-            .name()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| format!("Torrent {}", &info_hash[..info_hash.len().min(12)]));
-
         let metadata = handle.metadata.load_full();
         let mut files: Vec<TorrentFileView> = Vec::new();
         let mut piece_size: u64 = 0;
@@ -960,8 +1057,6 @@ impl TorrentManager {
             }
         }
 
-        let category = categorize(&name, &files);
-
         // Custom trackers passed at add time are merged into shared.trackers
         // by librqbit 9.1, so this is the live engine's authoritative set.
         let trackers: Vec<String> = handle
@@ -973,13 +1068,53 @@ impl TorrentManager {
             .into_iter()
             .collect();
 
-        let live = stats.live.as_ref();
-        let tracker_statuses = if live.is_some() {
+        let live_active = handle.live().is_some();
+        let tracker_statuses = if live_active {
             handle.tracker_statuses()
         } else {
             Vec::new()
         };
-        let tracker_details = build_tracker_details(&trackers, &tracker_statuses, live.is_some());
+        let tracker_details = build_tracker_details(&trackers, &tracker_statuses, live_active);
+
+        let mut base = self.torrent_base(handle, rates);
+        let category = categorize(&base.name, &files);
+        let mut peers_detail = collect_peer_details(handle, &mut rates.peers);
+        if base.peers == 0 && !peers_detail.is_empty() {
+            base.peers = peers_detail.len().min(u32::MAX as usize) as u32;
+        }
+        peers_detail.truncate(100);
+
+        let (pieces, pieces_have, total_pieces) =
+            collect_pieces(api, base.id, total_pieces_from_meta);
+        base.into_view(
+            category,
+            piece_size,
+            total_pieces,
+            pieces_have,
+            trackers,
+            tracker_details,
+            files,
+            peers_detail,
+            pieces,
+        )
+    }
+
+    /// Fields shared by the full and summary views. Everything here is cheap:
+    /// torrent stats, live counters and rate windows, no metadata/file/peer walk.
+    fn torrent_base(
+        &self,
+        handle: &Arc<ManagedTorrent>,
+        rates: &mut TorrentRates,
+    ) -> TorrentBase {
+        let stats: TorrentStats = handle.stats();
+        let id = handle.id();
+        let info_hash = handle.info_hash().as_string();
+        let name = handle
+            .name()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("Torrent {}", &info_hash[..info_hash.len().min(12)]));
+
+        let live = stats.live.as_ref();
         let (download_bps, upload_bps) = match live {
             Some(l) => {
                 let now = Instant::now();
@@ -995,16 +1130,10 @@ impl TorrentManager {
                 (0, 0)
             }
         };
-        let mut peers = live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
+        let peers = live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0);
         let seeds = live
             .map(|l| l.snapshot.peer_stats.live_seeders)
             .unwrap_or(0);
-
-        let mut peers_detail = collect_peer_details(handle, &mut rates.peers);
-        if peers == 0 && !peers_detail.is_empty() {
-            peers = peers_detail.len().min(u32::MAX as usize) as u32;
-        }
-        peers_detail.truncate(100);
 
         let total_bytes = stats.total_bytes;
         let downloaded_bytes = stats.progress_bytes;
@@ -1015,7 +1144,6 @@ impl TorrentManager {
             0.0
         };
         let state = map_state(&stats, progress);
-
         let eta_secs = if state == TorrentState::Downloading && download_bps > 0 {
             estimate_eta(total_bytes, downloaded_bytes, download_bps)
         } else {
@@ -1026,9 +1154,6 @@ impl TorrentManager {
         } else {
             0.0
         };
-
-        let (pieces, pieces_have, total_pieces) = collect_pieces(api, id, total_pieces_from_meta);
-
         let save_path = handle.output_folder().to_string_lossy().into_owned();
         let added_unix = self
             .inner
@@ -1040,11 +1165,10 @@ impl TorrentManager {
             .unwrap_or(0);
         let error = stats.error;
 
-        TorrentView {
+        TorrentBase {
             id,
             info_hash,
             name,
-            category,
             state,
             total_bytes,
             downloaded_bytes,
@@ -1057,17 +1181,8 @@ impl TorrentManager {
             eta_secs,
             ratio,
             save_path,
-            piece_size,
-            total_pieces,
-            pieces_have,
-            trackers,
-            tracker_details,
-            files,
-            peers_detail,
-            pieces,
             error,
             added_unix,
-            sequential: false,
         }
     }
 
@@ -2494,6 +2609,145 @@ mod tests {
                 .await,
             Err(TorrentError::NotRunning)
         ));
+    }
+
+    fn assert_summary_core_matches(full: &TorrentView, summary: &TorrentView) {
+        assert_eq!(summary.id, full.id);
+        assert_eq!(summary.info_hash, full.info_hash);
+        assert_eq!(summary.name, full.name);
+        assert_eq!(summary.category, full.category);
+        assert_eq!(summary.state, full.state);
+        assert_eq!(summary.total_bytes, full.total_bytes);
+        assert_eq!(summary.downloaded_bytes, full.downloaded_bytes);
+        assert_eq!(summary.uploaded_bytes, full.uploaded_bytes);
+        assert_eq!(summary.progress, full.progress);
+        assert_eq!(summary.download_bps, full.download_bps);
+        assert_eq!(summary.upload_bps, full.upload_bps);
+        assert_eq!(summary.seeds, full.seeds);
+        assert_eq!(summary.peers, full.peers);
+        assert_eq!(summary.eta_secs, full.eta_secs);
+        assert_eq!(summary.ratio, full.ratio);
+        assert_eq!(summary.save_path, full.save_path);
+        assert_eq!(summary.error, full.error);
+        assert_eq!(summary.added_unix, full.added_unix);
+        assert_eq!(summary.sequential, full.sequential);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_summary_skips_details_and_matches_full_core_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let alpha: Vec<u8> = (0..32_768u32).map(|i| (i % 251) as u8).collect();
+        let beta: Vec<u8> = (0..16_384u32).map(|i| (i % 241) as u8).collect();
+        std::fs::write(source.join("alpha.txt"), &alpha).unwrap();
+        std::fs::write(source.join("beta.txt"), &beta).unwrap();
+        let created = create_torrent(
+            &source,
+            CreateTorrentOptions {
+                name: Some("Summary Test"),
+                trackers: Vec::new(),
+                piece_length: Some(16 * 1024),
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        let probe = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let manager = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("downloads"),
+            state_dir: root.path().join("state"),
+            listen_port: port,
+            enable_dht: false,
+            enable_lsd: false,
+            ipv4_only: true,
+            ..Default::default()
+        });
+        manager.start().await.unwrap();
+        let tracker = "udp://tracker.example.invalid:6969/announce".to_string();
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(torrent_bytes),
+                AddOptions {
+                    paused: true,
+                    trackers: vec![tracker.clone()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = added.id;
+
+        let mut full_snapshot = None;
+        for _ in 0..80 {
+            let snap = manager.snapshot().await;
+            if let Some(t) = snap.torrents.iter().find(|t| t.id == id) {
+                if t.files.len() == 2 && matches!(t.state, TorrentState::Paused | TorrentState::Completed) {
+                    full_snapshot = Some(snap);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let full_snapshot = full_snapshot.expect("torrent did not settle paused with 2 files");
+        let summary_snapshot = manager.snapshot_summary().await;
+        assert!(full_snapshot.session.running);
+        assert_eq!(summary_snapshot.session.running, full_snapshot.session.running);
+        assert_eq!(summary_snapshot.session.listen_port, full_snapshot.session.listen_port);
+        assert_eq!(summary_snapshot.session.download_limit_kib, full_snapshot.session.download_limit_kib);
+        assert_eq!(summary_snapshot.session.upload_limit_kib, full_snapshot.session.upload_limit_kib);
+        assert_eq!(summary_snapshot.session.dht_nodes, full_snapshot.session.dht_nodes);
+        assert_eq!(summary_snapshot.session.blocked_incoming, full_snapshot.session.blocked_incoming);
+        assert_eq!(summary_snapshot.session.blocked_outgoing, full_snapshot.session.blocked_outgoing);
+
+        let full = full_snapshot.torrents.iter().find(|t| t.id == id).unwrap();
+        let summary = summary_snapshot.torrents.iter().find(|t| t.id == id).unwrap();
+        assert_summary_core_matches(full, summary);
+        assert_eq!(full.files.len(), 2);
+        assert!(full.trackers.contains(&tracker));
+        assert!(!full.tracker_details.is_empty());
+        assert!(full.piece_size > 0);
+        assert!(summary.files.is_empty());
+        assert!(summary.trackers.is_empty());
+        assert!(summary.tracker_details.is_empty());
+        assert!(summary.peers_detail.is_empty());
+        assert!(summary.pieces.is_empty());
+        assert_eq!(summary.piece_size, 0);
+        assert_eq!(summary.total_pieces, 0);
+        assert_eq!(summary.pieces_have, 0);
+
+        // Live torrent: the summary still matches the full core fields.
+        manager.resume(id).await.unwrap();
+        let mut live_full = None;
+        for _ in 0..80 {
+            let snap = manager.snapshot().await;
+            if let Some(t) = snap.torrents.into_iter().find(|t| t.id == id) {
+                if t.state == TorrentState::Downloading {
+                    live_full = Some(t);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let live_full = live_full.expect("torrent did not reach Downloading after resume");
+        let live_summary = manager.snapshot_summary().await;
+        let live_summary = live_summary.torrents.iter().find(|t| t.id == id).unwrap();
+        assert_summary_core_matches(&live_full, live_summary);
+        assert!(live_summary.files.is_empty());
+        assert!(live_summary.trackers.is_empty());
+
+        manager.pause(id).await.unwrap();
+        manager.stop().await;
+        let stopped_full = manager.snapshot().await;
+        let stopped_summary = manager.snapshot_summary().await;
+        assert!(!stopped_full.session.running);
+        assert!(!stopped_summary.session.running);
+        assert!(stopped_full.torrents.is_empty());
+        assert!(stopped_summary.torrents.is_empty());
     }
 
     #[test]

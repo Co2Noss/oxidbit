@@ -27,8 +27,10 @@ use oxidbit_gui::{UpdateStatusUi, UpdateUi};
 use reqwest::Client;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use crate::log;
 use crate::settings::app_config_dir;
 
 /// GitHub Releases API endpoint for the newest published, non-prerelease release.
@@ -284,6 +286,8 @@ pub struct UpdateRelease {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: Option<u64>,
+    /// Lowercase hex SHA-256 required for the installer asset.
+    pub asset_sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,11 +319,64 @@ struct GitHubAsset {
     browser_download_url: String,
     #[serde(default)]
     size: Option<u64>,
+    /// GitHub release asset digest, for example `sha256:<64 hex>`.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 fn is_installer_asset_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.starts_with(&INSTALLER_ASSET_PREFIX.to_ascii_lowercase()) && lower.ends_with(".exe")
+}
+
+/// Parse `sha256:<64 hex>` into lowercase hex. Other digest forms are refused.
+fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let (algorithm, hex) = raw.trim().split_once(':')?;
+    if !algorithm.eq_ignore_ascii_case("sha256") {
+        return None;
+    }
+    let hex = hex.trim();
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("Could not open update installer: {err}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| format!("Could not read update installer: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn validate_installer_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    let actual = sha256_file(path)?;
+    if actual != expected {
+        return Err(format!(
+            "Downloaded update installer failed SHA-256 verification (expected {expected}, got {actual})."
+        ));
+    }
+    Ok(())
 }
 
 fn trusted_release_asset_url(url: &str) -> bool {
@@ -387,11 +444,21 @@ pub fn parse_release_json(body: &str, current_version: &str) -> Result<CheckOutc
             MAX_INSTALLER_BYTES / (1024 * 1024)
         ));
     }
+    let raw_digest = asset.digest.as_deref().map(str::trim).unwrap_or("");
+    if raw_digest.is_empty() {
+        return Err(format!(
+            "Release v{version} installer asset has no SHA-256 digest; update refused."
+        ));
+    }
+    let asset_sha256 = parse_sha256_digest(raw_digest).ok_or_else(|| {
+        format!("Release v{version} installer asset has an invalid SHA-256 digest; update refused.")
+    })?;
     Ok(CheckOutcome::Available(UpdateRelease {
         summary,
         asset_name: asset.name.trim().to_owned(),
         asset_url,
         asset_size: asset.size,
+        asset_sha256,
     }))
 }
 
@@ -567,6 +634,7 @@ where
         let mut file = tokio::fs::File::create(&part)
             .await
             .map_err(|err| format!("Could not create update file: {err}"))?;
+        let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut last_emit = Instant::now();
         on_progress(0, total);
@@ -585,6 +653,7 @@ where
                     MAX_INSTALLER_BYTES / (1024 * 1024)
                 ));
             }
+            hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
                 .map_err(|err| format!("Could not write update file: {err}"))?;
@@ -596,9 +665,19 @@ where
         file.flush()
             .await
             .map_err(|err| format!("Could not finish writing update file: {err}"))?;
+        file.sync_all()
+            .await
+            .map_err(|err| format!("Could not flush update file: {err}"))?;
         drop(file);
         if downloaded == 0 {
             return Err("GitHub returned an empty update file.".to_owned());
+        }
+        let actual = hex_encode(&hasher.finalize());
+        if actual != job.release.asset_sha256 {
+            return Err(format!(
+                "Downloaded update installer failed SHA-256 verification (expected {}, got {actual}).",
+                job.release.asset_sha256
+            ));
         }
         validate_installer_file(&part)?;
         tokio::fs::rename(&part, &target)
@@ -764,6 +843,7 @@ impl Updater {
                 CheckNotice::UpToDate { manual }
             }
             Err(message) => {
+                log::warn("updater", &format!("update check failed: {message}"));
                 self.clear_update_details();
                 self.ui.status = UpdateStatusUi::Error;
                 self.ui.error = Some(message.clone());
@@ -831,27 +911,40 @@ impl Updater {
             return DownloadNotice::None;
         }
         self.download_token = None;
+        let expected_sha = self
+            .pending_release
+            .as_ref()
+            .map(|release| release.asset_sha256.clone());
         match result {
-            Ok(path) => match validate_installer_file(&path) {
-                Ok(len) => {
-                    self.pending_installer = Some(path);
-                    self.ui.installer_ready = true;
-                    self.ui.status = UpdateStatusUi::ReadyToInstall;
-                    self.ui.downloaded_bytes = len;
-                    self.ui.progress = 1.0;
-                    if self.ui.asset_size.is_none() {
-                        self.ui.asset_size = Some(len);
+            Ok(path) => {
+                let verified = validate_installer_file(&path).and_then(|len| {
+                    let expected = expected_sha.as_deref().ok_or_else(|| {
+                        "Update release checksum is missing; download refused.".to_owned()
+                    })?;
+                    validate_installer_sha256(&path, expected)?;
+                    Ok(len)
+                });
+                match verified {
+                    Ok(len) => {
+                        self.pending_installer = Some(path);
+                        self.ui.installer_ready = true;
+                        self.ui.status = UpdateStatusUi::ReadyToInstall;
+                        self.ui.downloaded_bytes = len;
+                        self.ui.progress = 1.0;
+                        if self.ui.asset_size.is_none() {
+                            self.ui.asset_size = Some(len);
+                        }
+                        self.ui.error = None;
+                        let version = self.ui.latest_version.clone().unwrap_or_default();
+                        DownloadNotice::Ready { version }
                     }
-                    self.ui.error = None;
-                    let version = self.ui.latest_version.clone().unwrap_or_default();
-                    DownloadNotice::Ready { version }
+                    Err(message) => {
+                        let _ = fs::remove_file(&path);
+                        self.fail_download(&message);
+                        DownloadNotice::Failed { message }
+                    }
                 }
-                Err(message) => {
-                    let _ = fs::remove_file(&path);
-                    self.fail_download(&message);
-                    DownloadNotice::Failed { message }
-                }
-            },
+            }
             Err(message) => {
                 self.fail_download(&message);
                 DownloadNotice::Failed { message }
@@ -860,6 +953,7 @@ impl Updater {
     }
 
     fn fail_download(&mut self, message: &str) {
+        log::error("updater", &format!("update download failed: {message}"));
         self.pending_installer = None;
         self.ui.installer_ready = false;
         self.ui.status = UpdateStatusUi::Error;
@@ -883,9 +977,20 @@ impl Updater {
         let Some(path) = self.pending_installer.clone() else {
             return Err("No downloaded update is ready to install.".to_owned());
         };
-        match validate_installer_file(&path) {
-            Ok(_) => Ok(path),
+        let expected_sha = self
+            .pending_release
+            .as_ref()
+            .map(|release| release.asset_sha256.clone());
+        let verified = validate_installer_file(&path).and_then(|_| {
+            let expected = expected_sha.as_deref().ok_or_else(|| {
+                "Update release checksum is missing; install refused.".to_owned()
+            })?;
+            validate_installer_sha256(&path, expected)
+        });
+        match verified {
+            Ok(()) => Ok(path),
             Err(message) => {
+                log::error("updater", &format!("installer verification failed: {message}"));
                 let _ = fs::remove_file(&path);
                 self.pending_installer = None;
                 self.pending_release = None;
@@ -909,8 +1014,10 @@ impl Updater {
     /// Record that launching the installer failed while keeping the verified
     /// installer so the user can try again.
     pub fn fail_install(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        log::error("updater", &format!("update install failed: {message}"));
         self.ui.status = UpdateStatusUi::Error;
-        self.ui.error = Some(message.into());
+        self.ui.error = Some(message);
         self.ui.exit_requested = false;
     }
 }
@@ -932,12 +1039,20 @@ mod tests {
         )
     }
 
+    const FAKE_INSTALLER: &[u8] = b"MZ fake installer";
+
+    fn fake_installer_sha256() -> String {
+        hex_encode(&Sha256::digest(FAKE_INSTALLER))
+    }
+
     fn installer_asset(version: &str) -> String {
+        let digest = fake_installer_sha256();
         format!(
             r#"{{
                 "name": "OxidBit-Setup-{version}.exe",
                 "browser_download_url": "https://github.com/Co2Noss/oxidbit/releases/download/v{version}/OxidBit-Setup-{version}.exe",
-                "size": 12345678
+                "size": 12345678,
+                "digest": "sha256:{digest}"
             }}"#
         )
     }
@@ -1011,6 +1126,7 @@ mod tests {
         assert_eq!(release.summary.notes, format!("Changes in {tag}"));
         assert_eq!(release.asset_name, expected_installer);
         assert_eq!(release.asset_size, Some(12_345_678));
+        assert_eq!(release.asset_sha256, fake_installer_sha256());
         assert_eq!(
             release.asset_url,
             format!(
@@ -1095,6 +1211,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_missing_and_malformed_installer_digest() {
+        let missing = r#"{
+            "name": "OxidBit-Setup-0.2.0.exe",
+            "browser_download_url": "https://github.com/Co2Noss/oxidbit/releases/download/v0.2.0/OxidBit-Setup-0.2.0.exe",
+            "size": 1234
+        }"#;
+        let body = release_json("v0.2.0", missing, "");
+        assert!(parse_release_json(&body, "0.1.0")
+            .unwrap_err()
+            .contains("no SHA-256 digest"));
+
+        for bad in ["sha512:abcd", "sha256:abc", &format!("sha256:{}", "g".repeat(64))] {
+            let asset = format!(
+                r#"{{
+                    "name": "OxidBit-Setup-0.2.0.exe",
+                    "browser_download_url": "https://github.com/Co2Noss/oxidbit/releases/download/v0.2.0/OxidBit-Setup-0.2.0.exe",
+                    "size": 1234,
+                    "digest": "{bad}"
+                }}"#
+            );
+            let body = release_json("v0.2.0", &asset, "");
+            assert!(parse_release_json(&body, "0.1.0")
+                .unwrap_err()
+                .contains("invalid SHA-256 digest"));
+        }
+        assert_eq!(
+            parse_sha256_digest(&format!("SHA256:{}", fake_installer_sha256().to_uppercase())),
+            Some(fake_installer_sha256())
+        );
+    }
+
+    #[test]
     fn installer_name_and_trusted_url_rules() {
         assert!(is_installer_asset_name("OxidBit-Setup-0.2.0.exe"));
         assert!(is_installer_asset_name("oxidbit-setup-0.2.0.EXE"));
@@ -1157,7 +1305,7 @@ mod tests {
         let job = updater.begin_download().expect("retry starts");
         let dir = tempfile::tempdir().unwrap();
         let installer = dir.path().join(&installer_name);
-        fs::write(&installer, b"MZ fake installer").unwrap();
+        fs::write(&installer, FAKE_INSTALLER).unwrap();
         let ready = updater.finish_download(job.token, Ok(installer.clone()));
         assert!(matches!(ready, DownloadNotice::Ready { version } if version == next));
         assert_eq!(updater.ui().status, UpdateStatusUi::ReadyToInstall);
@@ -1330,7 +1478,7 @@ mod tests {
         let tag = format!("v{next}");
         let dir = tempfile::tempdir().unwrap();
         let installer = dir.path().join(format!("OxidBit-Setup-{next}.exe"));
-        fs::write(&installer, b"MZ fake installer").unwrap();
+        fs::write(&installer, FAKE_INSTALLER).unwrap();
         let mut updater = Updater::new();
         updater.next_auto_check = None;
         let body = release_json(&tag, &installer_asset(&next), "");
@@ -1353,6 +1501,55 @@ mod tests {
         assert!(updater.ui().can_install());
         assert!(!updater.ui().can_download());
         assert_eq!(updater.prepare_install().unwrap(), installer);
+    }
+
+    #[test]
+    fn finish_download_rejects_sha256_mismatch_and_deletes_file() {
+        let next = next_patch_version();
+        let tag = format!("v{next}");
+        let dir = tempfile::tempdir().unwrap();
+        let installer = dir.path().join(format!("OxidBit-Setup-{next}.exe"));
+        let mut updater = Updater::new();
+        updater.next_auto_check = None;
+        let body = release_json(&tag, &installer_asset(&next), "");
+        let outcome = parse_release_json(&body, current_version()).unwrap();
+        let token = updater.begin_check(true).unwrap();
+        updater.finish_check(token, Ok(outcome));
+        let job = updater.begin_download().unwrap();
+        fs::write(&installer, b"MZ wrong installer bytes").unwrap();
+        let notice = updater.finish_download(job.token, Ok(installer.clone()));
+        assert!(matches!(
+            notice,
+            DownloadNotice::Failed { ref message } if message.contains("SHA-256 verification")
+        ));
+        assert!(!installer.exists());
+        assert_eq!(updater.ui().status, UpdateStatusUi::Error);
+    }
+
+    #[test]
+    fn tampered_installer_is_rejected_before_install() {
+        let next = next_patch_version();
+        let tag = format!("v{next}");
+        let dir = tempfile::tempdir().unwrap();
+        let installer = dir.path().join(format!("OxidBit-Setup-{next}.exe"));
+        fs::write(&installer, FAKE_INSTALLER).unwrap();
+        let mut updater = Updater::new();
+        updater.next_auto_check = None;
+        let body = release_json(&tag, &installer_asset(&next), "");
+        let outcome = parse_release_json(&body, current_version()).unwrap();
+        let token = updater.begin_check(true).unwrap();
+        updater.finish_check(token, Ok(outcome));
+        let job = updater.begin_download().unwrap();
+        assert!(matches!(
+            updater.finish_download(job.token, Ok(installer.clone())),
+            DownloadNotice::Ready { .. }
+        ));
+        fs::write(&installer, b"MZ tampered installer").unwrap();
+        let err = updater.prepare_install().unwrap_err();
+        assert!(err.contains("SHA-256 verification"));
+        assert!(!installer.exists());
+        assert_eq!(updater.ui().status, UpdateStatusUi::Error);
+        assert!(!updater.ui().installer_ready);
     }
 
     #[test]

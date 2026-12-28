@@ -37,5 +37,5 @@ pub use types::{
 // Re-export the built-in WireGuard types/helpers so the app only needs this crate.
 pub use oxidbit_wireguard::{
     ADAPTER_NAME as BUILTIN_ADAPTER_NAME, TunnelHandle, TunnelState, TunnelStatus, WgConfig,
-    WgSummary, is_elevated,
+    WgSummary, cleanup_stale_state, is_elevated,
 };

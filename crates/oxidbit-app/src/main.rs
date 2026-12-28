@@ -7,6 +7,7 @@
 
 mod backend;
 mod gate;
+mod log;
 mod parse;
 mod settings;
 
@@ -168,6 +169,12 @@ fn main() -> ExitCode {
     let config_dir = app_config_dir();
     let settings_path = config_dir.join("settings.json");
     let trackers_path = config_dir.join("trackers.json");
+    log::init();
+    log::write(
+        "INFO",
+        "app",
+        &format!("OxidBit {} starting", env!("CARGO_PKG_VERSION")),
+    );
 
     if cli.check_vpn {
         let settings = PersistedSettings::load(&settings_path);
@@ -177,14 +184,20 @@ fn main() -> ExitCode {
         {
             Ok(rt) => rt,
             Err(err) => {
-                eprintln!("OxidBit: cannot start async runtime: {err}");
+                let msg = format!("cannot start async runtime: {err}");
+                eprintln!("OxidBit: {msg}");
+                log::error("app", &msg);
                 return ExitCode::from(2);
             }
         };
         let report = rt.block_on(check_gate(&settings.gate_config()));
         match serde_json::to_string_pretty(&report) {
             Ok(json) => println!("{json}"),
-            Err(err) => eprintln!("OxidBit: cannot serialize report: {err}"),
+            Err(err) => {
+                let msg = format!("cannot serialize report: {err}");
+                eprintln!("OxidBit: {msg}");
+                log::error("app", &msg);
+            }
         }
         return if report.open {
             ExitCode::SUCCESS
@@ -213,6 +226,7 @@ fn run_smoke(cli: Cli, settings_path: &Path, trackers_path: &Path) -> ExitCode {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("OxidBit: {err}");
+            log::error("app", &err);
             return ExitCode::from(2);
         }
     };
@@ -301,7 +315,7 @@ fn run_smoke(cli: Cli, settings_path: &Path, trackers_path: &Path) -> ExitCode {
 
 struct BackendApp {
     app: OxidBitApp,
-    model_rx: tokio::sync::watch::Receiver<oxidbit_gui::UiModel>,
+    model_rx: tokio::sync::watch::Receiver<Arc<oxidbit_gui::UiModel>>,
     input_tx: mpsc::UnboundedSender<Input>,
     shutdown_done: Arc<AtomicBool>,
     shutting_down: bool,
@@ -313,7 +327,7 @@ struct BackendApp {
 impl BackendApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
-        model_rx: tokio::sync::watch::Receiver<oxidbit_gui::UiModel>,
+        model_rx: tokio::sync::watch::Receiver<Arc<oxidbit_gui::UiModel>>,
         input_tx: mpsc::UnboundedSender<Input>,
         start_minimized: bool,
     ) -> Self {
@@ -373,8 +387,8 @@ impl eframe::App for BackendApp {
             }
         }
 
-        // Poll for fresh backend snapshots while idle.
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        // Backend model changes wake the renderer through the watch-task below;
+        // no periodic snapshot poll is needed while the window is idle.
     }
 }
 
@@ -385,13 +399,25 @@ fn run_gui(
 ) -> ExitCode {
     let prefs = PersistedSettings::load(&settings_path);
     let start_minimized = cli.force_minimized || prefs.start_minimized;
+    log::info(
+        "app",
+        &format!(
+            "GUI starting (mode={:?}, minimized={start_minimized})",
+            prefs.vpn_mode
+        ),
+    );
 
     let instance: Option<Arc<SingleInstance>> = match SingleInstance::acquire_or_forward() {
         Ok(InstanceRole::Primary(instance)) => Some(Arc::new(instance)),
-        Ok(InstanceRole::Forwarded) => return ExitCode::SUCCESS,
+        Ok(InstanceRole::Forwarded) => {
+            log::info("app", "forwarded to existing instance");
+            return ExitCode::SUCCESS;
+        }
         Err(err) => {
             // Never start a second GUI copy when exclusivity cannot be confirmed.
-            eprintln!("OxidBit: {err}");
+            let msg = err.to_string();
+            eprintln!("OxidBit: {msg}");
+            log::error("app", &msg);
             return ExitCode::from(1);
         }
     };
@@ -400,6 +426,7 @@ fn run_gui(
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("OxidBit: {err}");
+            log::error("app", &err);
             return ExitCode::from(2);
         }
     };
@@ -447,10 +474,18 @@ fn run_gui(
 
     let creator_rx = model_rx;
     let creator_tx = input_tx.clone();
+    let wake_handle = rt.handle().clone();
     let result = eframe::run_native(
         "OxidBit",
         native_options,
         Box::new(move |cc| {
+            let mut wake_rx = creator_rx.clone();
+            let wake_ctx = cc.egui_ctx.clone();
+            wake_handle.spawn(async move {
+                while wake_rx.changed().await.is_ok() {
+                    wake_ctx.request_repaint();
+                }
+            });
             Ok(Box::new(BackendApp::new(
                 cc,
                 creator_rx,
@@ -467,9 +502,14 @@ fn run_gui(
     drop(instance);
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            log::info("app", "GUI exited normally");
+            ExitCode::SUCCESS
+        }
         Err(err) => {
-            eprintln!("OxidBit: the window could not start: {err}");
+            let msg = format!("the window could not start: {err}");
+            eprintln!("OxidBit: {msg}");
+            log::error("app", &msg);
             ExitCode::from(2)
         }
     }

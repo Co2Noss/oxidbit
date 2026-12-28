@@ -29,8 +29,8 @@ use tokio::task::JoinHandle;
 use crate::config::WgConfig;
 use crate::network::{
     self, CleanupPlan, RouteEntry, add_ip_addresses, add_route, choose_physical_route,
-    configure_interface, query_default_routes, resolve_dns_servers, resolve_endpoint,
-    run_cleanup_async, run_cleanup_sync, tunnel_next_hop,
+    configure_interface, is_our_adapter, query_default_routes, resolve_dns_servers,
+    resolve_endpoint, run_cleanup_async, run_cleanup_sync, tunnel_next_hop,
 };
 use crate::{ADAPTER_DESCRIPTION, ADAPTER_NAME, WgError};
 
@@ -216,11 +216,12 @@ pub async fn connect(
     // Pick the physical default route for the endpoint's address family.
     let routes = query_default_routes().await?;
     // If the host has any IPv6 default route, IPv6 must be routed into the
-    // tunnel without fallback. On IPv4-only hosts an IPv6 setup failure cannot
-    // leak IPv6 traffic, so it is tolerated.
+    // tunnel without fallback. Ignore stale routes on our own adapter. On
+    // IPv4-only hosts an IPv6 setup failure cannot leak IPv6 traffic, so it is
+    // tolerated.
     let physical_ipv6_default_exists = routes
         .iter()
-        .any(|r| r.is_ipv6 && !r.next_hop.trim().is_empty());
+        .any(|r| r.is_ipv6 && !r.next_hop.trim().is_empty() && !is_our_adapter(r));
     let physical = choose_physical_route(&routes, endpoint.is_ipv6())?;
     tracing::debug!(
         endpoint = %endpoint,
@@ -402,13 +403,22 @@ async fn setup_tunnel(
             .map_err(|_| WgError::Config(format!("invalid AllowedIPs CIDR '{allowed}'")))?;
         allowed_nets.push(net);
     }
-    let require_ipv6_routes = allowed_nets.iter().any(|net| net.addr().is_ipv6());
-    let must_route_ipv6 = require_ipv6_routes && physical_ipv6_default_exists;
+    let must_route_ipv6 = ipv6_route_policy(&allowed_nets, physical_ipv6_default_exists)?;
 
-    add_ip_addresses(if_index, &config.interface.addresses).await?;
+    add_ip_addresses(if_index, &config.interface.addresses, plan).await?;
     let mtu = config.interface.mtu.unwrap_or(DEFAULT_MTU);
-    configure_interface(if_index, mtu, TUNNEL_INTERFACE_METRIC, must_route_ipv6).await?;
+    configure_interface(
+        if_index,
+        mtu,
+        TUNNEL_INTERFACE_METRIC,
+        must_route_ipv6,
+        plan,
+    )
+    .await?;
     if !dns_ips.is_empty() {
+        // Record the reset before changing DNS so a partial failure still
+        // restores our adapter to system DNS.
+        plan.reset_dns = true;
         // Wintun's helper uses the native SetInterfaceDnsSettings API on the
         // adapter GUID (with a netsh fallback). It targets only our adapter.
         adapter.set_dns_servers(&dns_ips).map_err(|e| {
@@ -416,7 +426,6 @@ async fn setup_tunnel(
                 "could not set DNS servers on the tunnel adapter: {e}"
             ))
         })?;
-        plan.reset_dns = true;
     }
 
     // 2. UDP socket bound before routes are changed. An ephemeral port is used
@@ -502,6 +511,33 @@ async fn setup_tunnel(
         endpoint,
         tunn,
     })
+}
+
+/// Decide whether IPv6 must be configured and routed inside the tunnel.
+///
+/// A full IPv4 tunnel (`0.0.0.0/0`) on a host with an IPv6 default route would
+/// leak IPv6 unless `::/0` is also routed through the tunnel. Reject that
+/// unsafe config instead of silently leaving IPv6 outside the tunnel. On an
+/// IPv4-only host IPv6 setup may fail without leaking IPv6.
+fn ipv6_route_policy(
+    allowed_nets: &[IpNet],
+    physical_ipv6_default_exists: bool,
+) -> Result<bool, WgError> {
+    let has_v4_default = allowed_nets
+        .iter()
+        .any(|net| net.addr().is_ipv4() && net.prefix_len() == 0);
+    let has_v6_default = allowed_nets
+        .iter()
+        .any(|net| net.addr().is_ipv6() && net.prefix_len() == 0);
+    let has_v6_allowed = allowed_nets.iter().any(|net| net.addr().is_ipv6());
+
+    if physical_ipv6_default_exists && has_v4_default && !has_v6_default {
+        return Err(WgError::Config(
+            "Full-tunnel AllowedIPs (0.0.0.0/0) must also include ::/0 when the host has an IPv6 default route, so IPv6 traffic cannot bypass the tunnel."
+                .into(),
+        ));
+    }
+    Ok(physical_ipv6_default_exists && has_v6_allowed)
 }
 
 fn spawn_receive_thread(
@@ -1020,5 +1056,37 @@ mod tests {
         let plan = CleanupPlan::default();
         assert!(!plan.needs_cleanup());
         run_cleanup_sync(&plan);
+    }
+
+    #[test]
+    fn ipv6_route_policy_rejects_full_ipv4_tunnel_when_host_has_ipv6_default() {
+        let allowed = vec!["0.0.0.0/0".parse::<IpNet>().unwrap()];
+        let err = ipv6_route_policy(&allowed, true).unwrap_err();
+        assert!(
+            err.to_string().contains("::/0"),
+            "expected clear IPv6 leak-guard error, got: {err}"
+        );
+        // On a host with no IPv6 default, IPv6 routes may be skipped safely.
+        assert_eq!(ipv6_route_policy(&allowed, false).unwrap(), false);
+    }
+
+    #[test]
+    fn ipv6_route_policy_requires_both_routes_for_dual_stack_full_tunnel() {
+        let allowed = vec![
+            "0.0.0.0/0".parse::<IpNet>().unwrap(),
+            "::/0".parse::<IpNet>().unwrap(),
+        ];
+        assert_eq!(ipv6_route_policy(&allowed, true).unwrap(), true);
+        assert_eq!(ipv6_route_policy(&allowed, false).unwrap(), false);
+    }
+
+    #[test]
+    fn ipv6_route_policy_routes_configured_ipv6_subnets_when_host_has_ipv6() {
+        let allowed = vec![
+            "10.0.0.0/8".parse::<IpNet>().unwrap(),
+            "2001:db8::/32".parse::<IpNet>().unwrap(),
+        ];
+        assert_eq!(ipv6_route_policy(&allowed, true).unwrap(), true);
+        assert_eq!(ipv6_route_policy(&allowed, false).unwrap(), false);
     }
 }

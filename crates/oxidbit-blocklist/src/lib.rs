@@ -17,12 +17,15 @@ pub use range::{
 };
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +34,9 @@ pub const AUTO_REFRESH_HOURS: u32 = 24;
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LOCAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
+const MAX_CONCURRENT_FETCHES: usize = 4;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(150);
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Generated list of reserved, private and special-purpose ranges (RFC 6890,
 /// RFC 1918, RFC 5737, RFC 6598, RFC 3927, multicast and future-use space).
@@ -163,6 +168,9 @@ pub struct MergeResult {
     pub merged_ranges: usize,
     pub total_entries: usize,
     pub merged_bytes: u64,
+    /// Set when the merged file could not be written. The previous merged
+    /// ranges and fingerprint remain active in that case.
+    pub write_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,6 +183,9 @@ pub struct BlocklistRefresh {
     pub errors: Vec<String>,
     pub duration_ms: u64,
     pub changed: bool,
+    /// Set when merged.p2p or sources.json could not be written. Cached lists
+    /// stay available and the previous merged state stays active.
+    pub write_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -215,18 +226,130 @@ fn canonical_bytes(set: &IpRangeSet) -> Vec<u8> {
     out
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+fn compute_and_write_merged(
+    sources: &[BlocklistSource],
+    merged_file: &Path,
+    prev_hash: u64,
+    prev_len: usize,
+    prev_bytes: u64,
+) -> (IpRangeSet, usize, u64, u64, Result<(), String>) {
+    let mut sets: Vec<&IpRangeSet> = Vec::new();
+    let mut total_entries = 0usize;
+    for source in sources {
+        if source.enabled {
+            sets.push(&source.set);
+            total_entries =
+                total_entries.saturating_add(source.entry_count.max(source.range_count));
+        }
     }
-    let tmp = path.with_extension("p2p.tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    if fs::rename(&tmp, path).is_err() {
+    let merged = IpRangeSet::union_all(sets);
+    let new_hash = merged.content_hash();
+    let changed = new_hash != prev_hash || merged.len() != prev_len;
+    if !changed && merged_file.is_file() {
+        return (merged, total_entries, new_hash, prev_bytes, Ok(()));
+    }
+    let bytes = canonical_bytes(&merged);
+    let bytes_len = bytes.len() as u64;
+    let write_result = write_atomic(merged_file, &bytes);
+    (merged, total_entries, new_hash, bytes_len, write_result)
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn write_atomic_impl(path: &Path, bytes: &[u8], keep_backup: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("invalid file path {}", path.display()))?;
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
+        drop(file);
+        if keep_backup && path.is_file() {
+            // Never overwrite a good backup with a corrupt current file.
+            let valid_json = fs::read(path)
+                .ok()
+                .is_some_and(|old| serde_json::from_slice::<serde_json::Value>(&old).is_ok());
+            if valid_json {
+                let backup = backup_path(path);
+                fs::copy(path, &backup)
+                    .map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
+                if let Ok(backup_file) = File::open(&backup) {
+                    let _ = backup_file.sync_all();
+                }
+            }
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+        sync_parent_dir(path);
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
-    Ok(())
+    result
+}
+
+/// Durable atomic write: write and sync a temp file in the same directory,
+/// then rename it into place. Never falls back to overwriting the target.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_impl(path, bytes, false)
+}
+
+/// Durable atomic write that first copies the current target to `<name>.bak`.
+fn write_atomic_with_backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_impl(path, bytes, true)
+}
+
+fn load_saved_state(base_dir: &Path) -> SavedState {
+    for name in ["sources.json", "sources.json.bak"] {
+        let path = base_dir.join(name);
+        if let Ok(text) = fs::read_to_string(&path)
+            && let Ok(saved) = serde_json::from_str(&text)
+        {
+            return saved;
+        }
+    }
+    SavedState::default()
 }
 
 fn load_canonical(path: &Path) -> Option<IpRangeSet> {
@@ -305,10 +428,7 @@ impl BlocklistManager {
         let local_dir = base_dir.join("local");
         let _ = fs::create_dir_all(&cache_dir);
         let _ = fs::create_dir_all(&local_dir);
-        let saved: SavedState = fs::read_to_string(base_dir.join("sources.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let saved = load_saved_state(&base_dir);
         let saved_by_id: HashMap<String, SavedSource> = saved
             .sources
             .iter()
@@ -548,43 +668,88 @@ impl BlocklistManager {
         };
         let json = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
         let path = self.base_dir.join("sources.json");
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&path, &json).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
-        Ok(())
+        write_atomic_with_backup(&path, &json)
     }
 
-    /// Rebuild the merged ranges from all enabled sources and write the merged
-    /// P2P file used by the torrent engine.
-    pub fn rebuild_merged(&mut self) -> MergeResult {
-        let mut sets: Vec<&IpRangeSet> = Vec::new();
-        let mut total_entries = 0usize;
-        for source in &self.sources {
-            if source.enabled {
-                sets.push(&source.set);
-                total_entries =
-                    total_entries.saturating_add(source.entry_count.max(source.range_count));
-            }
+    fn merge_error_result(&self, err: String) -> MergeResult {
+        MergeResult {
+            changed: false,
+            merged_ranges: self.merged.len(),
+            total_entries: self.total_entries,
+            merged_bytes: self.merged_bytes,
+            write_error: Some(err),
         }
-        let merged = IpRangeSet::union_all(sets);
-        let new_hash = merged.content_hash();
+    }
+
+    fn commit_merged(
+        &mut self,
+        merged: IpRangeSet,
+        total_entries: usize,
+        bytes_len: u64,
+        new_hash: u64,
+        write_result: Result<(), String>,
+    ) -> MergeResult {
+        if let Err(err) = write_result {
+            // Keep the previous merged set and fingerprint: the file on disk
+            // still holds that previous set, so memory and disk stay in step.
+            return self.merge_error_result(err);
+        }
         let changed = new_hash != self.merged_hash || merged.len() != self.merged.len();
-        let bytes = canonical_bytes(&merged);
-        if let Err(err) = write_atomic(&self.merged_file, &bytes) {
-            let _ = writeln!(std::io::stderr(), "oxidbit-blocklist: {err}");
-        }
-        self.merged_bytes = bytes.len() as u64;
-        self.total_entries = total_entries;
         self.merged = merged;
         self.merged_hash = new_hash;
+        self.merged_bytes = bytes_len;
+        self.total_entries = total_entries;
         MergeResult {
             changed,
             merged_ranges: self.merged.len(),
             total_entries: self.total_entries,
             merged_bytes: self.merged_bytes,
+            write_error: None,
+        }
+    }
+
+    /// Rebuild the merged ranges from all enabled sources and write the merged
+    /// P2P file used by the torrent engine.
+    pub fn rebuild_merged(&mut self) -> MergeResult {
+        let (merged, total_entries, new_hash, bytes_len, write_result) = compute_and_write_merged(
+            &self.sources,
+            &self.merged_file,
+            self.merged_hash,
+            self.merged.len(),
+            self.merged_bytes,
+        );
+        self.commit_merged(merged, total_entries, bytes_len, new_hash, write_result)
+    }
+
+    async fn rebuild_merged_async(&mut self) -> MergeResult {
+        let sources = std::mem::take(&mut self.sources);
+        let merged_file = self.merged_file.clone();
+        let prev_hash = self.merged_hash;
+        let prev_len = self.merged.len();
+        let prev_bytes = self.merged_bytes;
+        let task = tokio::task::spawn_blocking(move || {
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                compute_and_write_merged(&sources, &merged_file, prev_hash, prev_len, prev_bytes)
+            }));
+            (sources, outcome)
+        });
+        match task.await {
+            Ok((sources, Ok((merged, total_entries, new_hash, bytes_len, write_result)))) => {
+                self.sources = sources;
+                self.commit_merged(merged, total_entries, bytes_len, new_hash, write_result)
+            }
+            Ok((sources, Err(_panic))) => {
+                self.sources = sources;
+                self.merge_error_result("blocklist merge task panicked".to_string())
+            }
+            Err(join_err) => {
+                // Extremely rare: the blocking task was cancelled. Reload the
+                // persisted state so the manager stays usable.
+                let base_dir = self.base_dir.clone();
+                let err = format!("blocklist merge task failed: {join_err}");
+                *self = BlocklistManager::load(base_dir);
+                self.merge_error_result(err)
+            }
         }
     }
 
@@ -607,9 +772,25 @@ impl BlocklistManager {
             .iter()
             .position(|s| s.id == id)
             .ok_or_else(|| "Unknown blocklist source.".to_string())?;
+        let previous = self.sources[index].enabled;
         self.sources[index].enabled = enabled;
+        if let Err(err) = self.save() {
+            self.sources[index].enabled = previous;
+            return Err(err);
+        }
         let result = self.rebuild_merged();
-        self.save()?;
+        if let Some(err) = result.write_error.clone() {
+            // Restore both the saved source choice and the previous merged file.
+            self.sources[index].enabled = previous;
+            let rollback = self.rebuild_merged();
+            let _ = self.save();
+            if let Some(rollback_err) = rollback.write_error {
+                return Err(format!(
+                    "Could not update the blocklist: {err}; rollback failed: {rollback_err}"
+                ));
+            }
+            return Err(format!("Could not update the blocklist: {err}"));
+        }
         Ok((result, enabled))
     }
 
@@ -649,7 +830,10 @@ impl BlocklistManager {
             set: IpRangeSet::default(),
         };
         self.sources.push(source.clone());
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.sources.pop();
+            return Err(err);
+        }
         Ok(source)
     }
 
@@ -700,8 +884,24 @@ impl BlocklistManager {
         let dest = self.local_dir.join(format!("{id}.p2p"));
         write_atomic(&dest, &canonical_bytes(&source.set))?;
         self.sources.push(source.clone());
-        self.rebuild_merged();
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.sources.pop();
+            let _ = fs::remove_file(&dest);
+            return Err(err);
+        }
+        let result = self.rebuild_merged();
+        if let Some(err) = result.write_error {
+            self.sources.pop();
+            let _ = fs::remove_file(&dest);
+            let rollback = self.rebuild_merged();
+            let _ = self.save();
+            if let Some(rollback_err) = rollback.write_error {
+                return Err(format!(
+                    "Could not update the blocklist: {err}; rollback failed: {rollback_err}"
+                ));
+            }
+            return Err(format!("Could not update the blocklist: {err}"));
+        }
         Ok(source)
     }
 
@@ -729,9 +929,23 @@ impl BlocklistManager {
             return Err("Built-in blocklists cannot be removed. Disable them instead.".to_string());
         }
         let source = self.sources.remove(index);
-        let _ = fs::remove_file(self.cache_path(&source));
+        if let Err(err) = self.save() {
+            self.sources.insert(index, source);
+            return Err(err);
+        }
         let result = self.rebuild_merged();
-        self.save()?;
+        if let Some(err) = result.write_error.clone() {
+            self.sources.insert(index, source);
+            let rollback = self.rebuild_merged();
+            let _ = self.save();
+            if let Some(rollback_err) = rollback.write_error {
+                return Err(format!(
+                    "Could not update the blocklist: {err}; rollback failed: {rollback_err}"
+                ));
+            }
+            return Err(format!("Could not update the blocklist: {err}"));
+        }
+        let _ = fs::remove_file(self.cache_path(&source));
         Ok(result)
     }
 
@@ -751,20 +965,32 @@ impl BlocklistManager {
             .map(|(i, s)| (i, s.name.clone(), s.url.clone()))
             .collect();
 
-        for (index, name, url) in jobs {
-            match fetch_and_parse(client, &url).await {
+        // Fetch up to MAX_CONCURRENT_FETCHES sources at a time. `buffered`
+        // yields results in job order, so source state and messages stay
+        // deterministic regardless of which download finishes first.
+        let results: Vec<Result<(ParsedList, u64), String>> = stream::iter(jobs.clone())
+            .map(|(_index, _name, url)| {
+                let client = client.clone();
+                async move { fetch_and_parse(&client, &url).await }
+            })
+            .buffered(MAX_CONCURRENT_FETCHES)
+            .collect()
+            .await;
+
+        for ((index, name, _url), result) in jobs.into_iter().zip(results) {
+            match result {
                 Ok((parsed, size_bytes)) => {
-                    let cache_path = {
-                        let src = &self.sources[index];
-                        self.cache_path(src)
+                    let cache_path = self.cache_path(&self.sources[index]);
+                    let parsed = match write_cached_ranges(cache_path, parsed).await {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            let src = &mut self.sources[index];
+                            src.last_error = Some(short(&err, 200));
+                            refresh.failed_sources += 1;
+                            refresh.errors.push(format!("{name}: {}", short(&err, 140)));
+                            continue;
+                        }
                     };
-                    let canonical = canonical_bytes(&parsed.ranges);
-                    if let Err(err) = write_atomic(&cache_path, &canonical) {
-                        self.sources[index].last_error = Some(short(&err, 200));
-                        refresh.failed_sources += 1;
-                        refresh.errors.push(format!("{name}: {}", short(&err, 140)));
-                        continue;
-                    }
                     let src = &mut self.sources[index];
                     src.set = parsed.ranges;
                     src.range_count = src.set.len();
@@ -783,9 +1009,13 @@ impl BlocklistManager {
             }
         }
 
-        let merged = self.rebuild_merged();
+        let merged = self.rebuild_merged_async().await;
         self.last_refresh_unix = Some(now);
-        let _ = self.save();
+        let save_error = self
+            .save()
+            .err()
+            .map(|err| format!("could not save blocklist state: {err}"));
+        refresh.write_error = merged.write_error.clone().or(save_error);
         refresh.changed = merged.changed;
         refresh.merged_ranges = merged.merged_ranges;
         refresh.total_entries = merged.total_entries;
@@ -793,6 +1023,16 @@ impl BlocklistManager {
         refresh.duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         refresh
     }
+}
+
+async fn write_cached_ranges(path: PathBuf, parsed: ParsedList) -> Result<ParsedList, String> {
+    tokio::task::spawn_blocking(move || -> Result<ParsedList, String> {
+        let canonical = canonical_bytes(&parsed.ranges);
+        write_atomic(&path, &canonical)?;
+        Ok(parsed)
+    })
+    .await
+    .map_err(|err| format!("cache write task failed: {err}"))?
 }
 
 async fn fetch_and_parse(client: &Client, url: &str) -> Result<(ParsedList, u64), String> {
@@ -845,6 +1085,7 @@ async fn fetch_and_parse(client: &Client, url: &str) -> Result<(ParsedList, u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1056,6 +1297,299 @@ mod tests {
             next >= now + 23 * 3600,
             "next refresh should be daily, got {next}"
         );
+    }
+
+    fn disable_remotes(manager: &mut BlocklistManager) {
+        for id in [
+            "naunter",
+            "robertoschiavone",
+            "colindean",
+            "f1lby-unassigned",
+        ] {
+            manager.set_source_enabled(id, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn write_failure_keeps_previous_merged_state_and_cleans_temp() {
+        let dir = temp_dir("write-failure");
+        let mut manager = BlocklistManager::load(dir.clone());
+        disable_remotes(&mut manager);
+        let before_fp = manager.fingerprint();
+        let before_ranges = manager.merged_ranges();
+        let before_bytes = manager.merged_bytes();
+        assert!(manager.contains("10.0.0.1".parse().unwrap()));
+
+        // A file where the merged-file parent directory should be makes every
+        // write fail on Windows and Unix alike.
+        let blocker = dir.join("not-a-directory");
+        fs::write(&blocker, b"x").unwrap();
+        manager.merged_file = blocker.join("merged.p2p");
+
+        // Enabling a source must fail cleanly and leave the flag unchanged.
+        let mut extra = IpRangeSet::default();
+        extra.insert("45.33.0.0".parse().unwrap(), "45.33.0.255".parse().unwrap());
+        let idx = manager
+            .sources
+            .iter()
+            .position(|s| s.id == "colindean")
+            .unwrap();
+        manager.sources[idx].set = extra;
+        manager.sources[idx].range_count = 1;
+        manager.sources[idx].entry_count = 1;
+        assert!(manager.set_source_enabled("colindean", true).is_err());
+        assert!(!manager.sources[idx].enabled);
+        assert_eq!(manager.fingerprint(), before_fp);
+
+        // A direct rebuild reports the error and does not switch state.
+        let result = manager.rebuild_merged();
+        assert!(result.write_error.is_some());
+        assert!(!result.changed);
+        assert_eq!(result.merged_ranges, before_ranges);
+        assert_eq!(result.merged_bytes, before_bytes);
+        assert_eq!(manager.fingerprint(), before_fp);
+        assert_eq!(manager.merged_ranges(), before_ranges);
+        assert!(manager.contains("10.0.0.1".parse().unwrap()));
+        assert!(!manager.contains("45.33.0.42".parse().unwrap()));
+
+        // The real merged file and the temp directory contain no partial file.
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn refresh_reports_merged_write_error_and_keeps_old_state() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = temp_dir("refresh-write-failure");
+        let mut manager = BlocklistManager::load(dir.clone());
+        disable_remotes(&mut manager);
+        let before_fp = manager.fingerprint();
+        let before_ranges = manager.merged_ranges();
+        let blocker = dir.join("blocked");
+        fs::write(&blocker, b"x").unwrap();
+        manager.merged_file = blocker.join("merged.p2p");
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let report = rt.block_on(manager.refresh(&client));
+        assert!(report.write_error.is_some());
+        assert!(!report.changed);
+        assert_eq!(report.merged_ranges, before_ranges);
+        assert_eq!(manager.fingerprint(), before_fp);
+        assert_eq!(manager.merged_ranges(), before_ranges);
+        assert!(manager.contains("10.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn corrupt_sources_json_falls_back_to_backup() {
+        let dir = temp_dir("backup");
+        let mut manager = BlocklistManager::load(dir.clone());
+        let first = manager
+            .add_remote(Some("First"), "https://example.com/first.p2p")
+            .unwrap();
+        let second = manager
+            .add_remote(Some("Second"), "https://example.com/second.p2p")
+            .unwrap();
+        let backup = dir.join("sources.json.bak");
+        assert!(backup.is_file());
+        fs::write(dir.join("sources.json"), b"{not json").unwrap();
+        let reloaded = BlocklistManager::load(dir);
+        assert!(
+            reloaded
+                .sources()
+                .iter()
+                .any(|s| s.id == first.id && s.name == "First")
+        );
+        assert!(!reloaded.sources().iter().any(|s| s.id == second.id));
+    }
+
+    #[test]
+    fn corrupt_current_state_does_not_overwrite_a_good_backup() {
+        let dir = temp_dir("keep-backup");
+        let mut manager = BlocklistManager::load(dir.clone());
+        let first = manager
+            .add_remote(Some("First"), "https://example.com/first.p2p")
+            .unwrap();
+        let _second = manager
+            .add_remote(Some("Second"), "https://example.com/second.p2p")
+            .unwrap();
+        let backup = dir.join("sources.json.bak");
+        let good_backup = fs::read_to_string(&backup).unwrap();
+        assert!(good_backup.contains(&first.id));
+
+        // Corrupt the main file, then save again. The good backup must stay.
+        fs::write(dir.join("sources.json"), b"{not json").unwrap();
+        let third = manager
+            .add_remote(Some("Third"), "https://example.com/third.p2p")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), good_backup);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(dir.join("sources.json")).unwrap()
+            )
+            .is_ok()
+        );
+        assert!(manager.sources().iter().any(|s| s.id == third.id));
+    }
+
+    #[test]
+    fn source_mutations_roll_back_when_save_fails() {
+        let dir = temp_dir("save-rollback");
+        let mut manager = BlocklistManager::load(dir.clone());
+        disable_remotes(&mut manager);
+        let before_fp = manager.fingerprint();
+        let blocker = dir.join("not-a-base-dir");
+        fs::write(&blocker, b"x").unwrap();
+
+        let idx = manager
+            .sources
+            .iter()
+            .position(|s| s.id == "colindean")
+            .unwrap();
+        manager.base_dir = blocker.clone();
+        assert!(manager.set_source_enabled("colindean", true).is_err());
+        assert!(!manager.sources[idx].enabled);
+
+        let before_len = manager.sources.len();
+        assert!(
+            manager
+                .add_remote(Some("Nope"), "https://example.com/nope.p2p")
+                .is_err()
+        );
+        assert_eq!(manager.sources.len(), before_len);
+
+        let input = dir.join("local.p2p");
+        fs::write(&input, "Test:45.33.9.0-45.33.9.10\n").unwrap();
+        assert!(manager.add_local_file(&input).is_err());
+        assert_eq!(manager.sources.len(), before_len);
+        assert!(
+            fs::read_dir(&manager.local_dir)
+                .map(|rd| rd.count())
+                .unwrap_or(0)
+                == 0
+        );
+
+        manager.base_dir = dir.clone();
+        let custom = manager
+            .add_remote(Some("Custom"), "https://example.com/custom.p2p")
+            .unwrap();
+        let count_with_custom = manager.sources.len();
+        manager.base_dir = blocker;
+        assert!(manager.remove_source(&custom.id).is_err());
+        assert_eq!(manager.sources.len(), count_with_custom);
+        assert!(manager.sources.iter().any(|s| s.id == custom.id));
+        assert_eq!(manager.fingerprint(), before_fp);
+    }
+
+    #[test]
+    fn refresh_fetches_sources_in_parallel_and_applies_in_source_order() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = temp_dir("parallel-refresh");
+        let mut manager = BlocklistManager::load(dir);
+        disable_remotes(&mut manager);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                handlers.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(read) = stream.read(&mut buf) else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..read]);
+                        if request.len() > 16 * 1024 {
+                            return;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let path = text
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let range = match path.as_str() {
+                        "/a" => "A:45.33.1.0-45.33.1.255\n",
+                        "/b" => "B:45.33.2.0-45.33.2.255\n",
+                        _ => "C:45.33.3.0-45.33.3.255\n",
+                    };
+                    std::thread::sleep(Duration::from_millis(400));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n{}",
+                        range.len(),
+                        range
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }));
+            }
+            for handler in handlers {
+                let _ = handler.join();
+            }
+        });
+
+        let mut sources = Vec::new();
+        for (name, path) in [("A", "/a"), ("B", "/b"), ("C", "/c")] {
+            let source = manager
+                .add_remote(
+                    Some(name),
+                    &format!("http://127.0.0.1:{}{}", addr.port(), path),
+                )
+                .unwrap();
+            sources.push(source.id);
+        }
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let report = rt.block_on(manager.refresh(&client));
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert_eq!(report.fetched_sources, 3);
+        assert_eq!(report.failed_sources, 0);
+        assert!(report.write_error.is_none());
+        assert!(report.changed);
+        // Three 400 ms downloads must overlap; serial fetching would take >= 1.2 s.
+        assert!(
+            elapsed < Duration::from_millis(1100),
+            "refresh took {elapsed:?}; downloads did not overlap"
+        );
+        for id in &sources {
+            let idx = manager.sources.iter().position(|s| &s.id == id).unwrap();
+            assert_eq!(manager.sources[idx].range_count, 1);
+            assert!(manager.sources[idx].last_error.is_none());
+        }
+        assert!(manager.contains("45.33.1.5".parse().unwrap()));
+        assert!(manager.contains("45.33.2.5".parse().unwrap()));
+        assert!(manager.contains("45.33.3.5".parse().unwrap()));
+        assert!(manager.merged_file().is_file());
     }
 
     #[test]

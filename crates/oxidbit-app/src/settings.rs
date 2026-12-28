@@ -1,8 +1,10 @@
 //! Persistent application settings, queue storage and WireGuard config import.
 
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use oxidbit_gui::{PeerEncryptionUi, SettingsUi, VpnModeUi};
 use oxidbit_torrent::{MseMode, TorrentConfig};
@@ -154,11 +156,68 @@ impl Default for PersistedSettings {
     }
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ))
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+/// Durable atomic file write: write a temp file in the same folder, flush it,
+/// sync it, rename it over the target, and clean up the temp file on error.
+/// Never falls back to overwriting the target in place.
+pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = temp_path_for(path);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            if let Some(parent) = path.parent() {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
 impl PersistedSettings {
     pub fn load(path: &Path) -> Self {
-        let mut settings = fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+        let parse = |candidate: &Path| {
+            fs::read_to_string(candidate)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+        };
+        let mut settings = parse(path)
+            .or_else(|| parse(&backup_path(path)))
             .unwrap_or_default();
         settings.sanitize();
         settings
@@ -192,17 +251,20 @@ impl PersistedSettings {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        // Keep the last valid file as a backup. Do not overwrite a good backup
+        // with a corrupt main file.
+        if let Ok(existing) = fs::read(path) {
+            if serde_json::from_slice::<Self>(&existing).is_ok() {
+                write_atomic_bytes(&backup_path(path), &existing)?;
+            }
         }
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(path, &json).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
-        Ok(())
+        write_atomic_bytes(path, &json)
     }
 
     pub fn torrent_config(&self) -> TorrentConfig {
@@ -309,7 +371,7 @@ impl PersistedSettings {
         let dir = app_config_dir().join("wireguard");
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let dest = dir.join("nordvpn.conf");
-        fs::write(&dest, text.as_bytes()).map_err(|e| format!("cannot store config: {e}"))?;
+        write_wireguard_config(&dir, &dest, text.as_bytes())?;
         self.wireguard_config_path = Some(dest);
         Ok(config.summary())
     }
@@ -321,6 +383,42 @@ impl PersistedSettings {
         config.validate().ok()?;
         Some(config.summary())
     }
+}
+
+#[cfg(unix)]
+fn write_wireguard_config(dir: &Path, dest: &Path, text: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // The config holds the WireGuard private key. Keep the folder and file
+    // readable only by the current user. Write atomically with mode 0600.
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let tmp = temp_path_for(dest);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(text)?;
+        file.sync_all()?;
+        drop(file);
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        fs::rename(&tmp, dest)?;
+        if let Ok(dir_handle) = fs::File::open(dir) {
+            let _ = dir_handle.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot store config: {err}"));
+    }
+    let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_wireguard_config(_dir: &Path, dest: &Path, text: &[u8]) -> Result<(), String> {
+    write_atomic_bytes(dest, text).map_err(|e| format!("cannot store config: {e}"))
 }
 
 pub fn wireguard_summary_line(summary: &WgSummary) -> String {
@@ -435,6 +533,44 @@ mod tests {
             serde_json::from_str(r#"{"listen_port": 51515, "peerblock_enabled": false}"#).unwrap();
         assert!(!off.peerblock_enabled);
         assert!(PersistedSettings::default().peerblock_enabled);
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_cleans_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_atomic_bytes(&path, b"first").unwrap();
+        write_atomic_bytes(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn save_keeps_backup_and_load_recovers_from_corrupt_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut first = PersistedSettings::default();
+        first.listen_port = 51515;
+        first.save(&path).unwrap();
+        let mut second = first.clone();
+        second.listen_port = 51516;
+        second.save(&path).unwrap();
+        assert!(dir.path().join("settings.json.bak").is_file());
+        assert_eq!(PersistedSettings::load(&path).listen_port, 51516);
+        fs::write(&path, b"{ broken").unwrap();
+        assert_eq!(PersistedSettings::load(&path).listen_port, 51515);
+        // A corrupt main file must not overwrite a valid backup on the next save.
+        let mut third = second.clone();
+        third.listen_port = 51517;
+        third.save(&path).unwrap();
+        fs::write(&path, b"{ broken").unwrap();
+        assert_eq!(PersistedSettings::load(&path).listen_port, 51515);
     }
 
     #[test]

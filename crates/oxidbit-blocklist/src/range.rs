@@ -1,5 +1,7 @@
 //! IP range sets, PeerBlock/PeerGuardian P2P list parsing, and canonical export.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -79,14 +81,30 @@ impl IpRangeSet {
     }
 
     /// Union of many sets, sorted and merged.
+    ///
+    /// Normalized sets are merged with a k-way merge in `O(total log k)` time
+    /// without copying every range into one array first. Sets with unsorted
+    /// public fields fall back to the reference concatenate-and-sort path.
     pub fn union_all<'a>(sets: impl IntoIterator<Item = &'a IpRangeSet>) -> IpRangeSet {
-        let mut out = IpRangeSet::default();
-        for set in sets {
-            out.v4.extend_from_slice(&set.v4);
-            out.v6.extend_from_slice(&set.v6);
+        let sets: Vec<&IpRangeSet> = sets.into_iter().collect();
+        let sorted = sets
+            .iter()
+            .all(|set| is_sorted_pairs(&set.v4) && is_sorted_pairs(&set.v6));
+        if !sorted {
+            let mut out = IpRangeSet::default();
+            for set in sets {
+                out.v4.extend_from_slice(&set.v4);
+                out.v6.extend_from_slice(&set.v6);
+            }
+            out.merge();
+            return out;
         }
-        out.merge();
-        out
+        let v4_sets: Vec<&[(u32, u32)]> = sets.iter().map(|set| set.v4.as_slice()).collect();
+        let v6_sets: Vec<&[(u128, u128)]> = sets.iter().map(|set| set.v6.as_slice()).collect();
+        IpRangeSet {
+            v4: kway_union(&v4_sets),
+            v6: kway_union(&v6_sets),
+        }
     }
 
     /// FNV-1a hash over the merged ranges, for change detection.
@@ -122,6 +140,45 @@ impl IpRangeSet {
         }
         Ok(())
     }
+}
+
+fn is_sorted_pairs<T: Ord + Copy>(pairs: &[(T, T)]) -> bool {
+    pairs.iter().all(|&(start, end)| start <= end)
+        && pairs.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+}
+
+fn kway_union<T: Ord + Copy + Into<u128> + TryFrom<u128>>(sets: &[&[(T, T)]]) -> Vec<(T, T)> {
+    let total: usize = sets.iter().map(|set| set.len()).sum();
+    let mut out: Vec<(T, T)> = Vec::with_capacity(total);
+    let mut heap: BinaryHeap<Reverse<(T, T, usize)>> = BinaryHeap::new();
+    let mut cursors = vec![0usize; sets.len()];
+    for (index, set) in sets.iter().enumerate() {
+        if let Some(&(start, end)) = set.first() {
+            heap.push(Reverse((start, end, index)));
+            cursors[index] = 1;
+        }
+    }
+    while let Some(Reverse((start, end, index))) = heap.pop() {
+        if let Some(&(next_start, next_end)) = sets[index].get(cursors[index]) {
+            cursors[index] += 1;
+            heap.push(Reverse((next_start, next_end, index)));
+        }
+        if let Some(last) = out.last_mut() {
+            let last_end: u128 = last.1.into();
+            let start_n: u128 = start.into();
+            if start_n <= last_end.saturating_add(1) {
+                let end_n: u128 = end.into();
+                if end_n > last_end {
+                    if let Ok(value) = T::try_from(end_n) {
+                        last.1 = value;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out
 }
 
 fn merge_pairs<T: Ord + Copy + Into<u128> + TryFrom<u128>>(pairs: &mut Vec<(T, T)>) {
@@ -481,6 +538,109 @@ not an ip line
         assert!(zipped.ranges.contains("203.0.113.5".parse().unwrap()));
         assert!(parse_bytes(&[]).is_err());
         assert!(parse_bytes(b"no ranges here").unwrap().ranges.is_empty());
+    }
+
+    #[test]
+    fn union_all_matches_reference_merge() {
+        fn reference(sets: &[IpRangeSet]) -> IpRangeSet {
+            let mut out = IpRangeSet::default();
+            for set in sets {
+                out.v4.extend_from_slice(&set.v4);
+                out.v6.extend_from_slice(&set.v6);
+            }
+            out.merge();
+            out
+        }
+
+        fn set_from_ranges(v4: &[(&str, &str)], v6: &[(&str, &str)]) -> IpRangeSet {
+            let mut set = IpRangeSet::default();
+            for &(start, end) in v4 {
+                set.insert(start.parse().unwrap(), end.parse().unwrap());
+            }
+            for &(start, end) in v6 {
+                set.insert(start.parse().unwrap(), end.parse().unwrap());
+            }
+            set.merge();
+            set
+        }
+
+        let sets = vec![
+            set_from_ranges(
+                &[
+                    ("10.0.0.0", "10.0.0.10"),
+                    ("10.0.0.20", "10.0.0.40"),
+                    ("192.0.2.5", "192.0.2.5"),
+                ],
+                &[("2001:db8::", "2001:db8::ff")],
+            ),
+            set_from_ranges(
+                &[
+                    ("10.0.0.11", "10.0.0.19"),
+                    ("10.0.0.40", "10.0.0.80"),
+                    ("198.51.100.0", "198.51.100.255"),
+                ],
+                &[("2001:db8::100", "2001:db8::1ff")],
+            ),
+            set_from_ranges(
+                &[("10.0.0.50", "10.0.0.60"), ("203.0.113.9", "203.0.113.20")],
+                &[("2001:db8:1::", "2001:db8:1::ffff")],
+            ),
+            IpRangeSet::default(),
+        ];
+        let union = IpRangeSet::union_all(sets.iter());
+        assert_eq!(union, reference(&sets));
+        assert_eq!(
+            union.v4,
+            vec![
+                (0x0a000000, 0x0a000050),
+                (0xc0000205, 0xc0000205),
+                (0xc6336400, 0xc63364ff),
+                (0xcb007109, 0xcb007114),
+            ]
+        );
+        assert_eq!(union.v6.len(), 2);
+
+        // Deterministic pseudo-random sets exercise overlap, adjacency and many
+        // sources against the simple reference implementation.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as u32
+        };
+        let mut random_sets = Vec::new();
+        for _ in 0..12 {
+            let mut set = IpRangeSet::default();
+            for _ in 0..80 {
+                let start = next() % 10_000;
+                let end = start.saturating_add(next() % 40);
+                set.insert(
+                    IpAddr::V4(Ipv4Addr::from(start)),
+                    IpAddr::V4(Ipv4Addr::from(end)),
+                );
+                let start6 = (next() as u128) << 64 | next() as u128;
+                let end6 = start6.saturating_add((next() % 80) as u128);
+                set.insert(
+                    IpAddr::V6(Ipv6Addr::from(start6)),
+                    IpAddr::V6(Ipv6Addr::from(end6)),
+                );
+            }
+            set.merge();
+            random_sets.push(set);
+        }
+        assert_eq!(
+            IpRangeSet::union_all(random_sets.iter()),
+            reference(&random_sets)
+        );
+
+        // Unsorted public fields still produce the same normalized union.
+        let unsorted = IpRangeSet {
+            v4: vec![(20, 30), (0, 5), (4, 10)],
+            v6: vec![(50, 60), (10, 15)],
+        };
+        let sorted = set_from_ranges(&[("2.0.0.0", "2.0.0.5")], &[]);
+        let union = IpRangeSet::union_all([&unsorted, &sorted]);
+        assert_eq!(union.v4, vec![(0, 10), (20, 30), (0x02000000, 0x02000005)]);
+        assert_eq!(union.v6, vec![(10, 15), (50, 60)]);
     }
 
     #[test]

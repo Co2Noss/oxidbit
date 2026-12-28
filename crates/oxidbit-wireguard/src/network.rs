@@ -380,7 +380,7 @@ pub(crate) async fn query_default_routes() -> Result<Vec<RouteEntry>, WgError> {
     parse_routes_json(&text)
 }
 
-fn is_our_adapter(route: &RouteEntry) -> bool {
+pub(crate) fn is_our_adapter(route: &RouteEntry) -> bool {
     route.alias.eq_ignore_ascii_case(ADAPTER_NAME)
         || route
             .description
@@ -446,7 +446,13 @@ pub(crate) fn choose_physical_route(
 
 /// Apply IP addresses (CIDR) to the Wintun adapter. Existing addresses on our
 /// own adapter are treated as success so a stale adapter can be reused.
-pub(crate) async fn add_ip_addresses(if_index: u32, addresses: &[String]) -> Result<(), WgError> {
+/// Every configured address is recorded in `plan` so cleanup removes it again
+/// from our adapter only.
+pub(crate) async fn add_ip_addresses(
+    if_index: u32,
+    addresses: &[String],
+    plan: &mut CleanupPlan,
+) -> Result<(), WgError> {
     for cidr in addresses {
         let net: IpNet = cidr
             .parse()
@@ -474,6 +480,7 @@ pub(crate) async fn add_ip_addresses(if_index: u32, addresses: &[String]) -> Res
                 )));
             }
         }
+        plan.record_address(ip);
     }
     Ok(())
 }
@@ -488,6 +495,7 @@ pub(crate) async fn configure_interface(
     mtu: u16,
     interface_metric: u32,
     require_ipv6: bool,
+    plan: &mut CleanupPlan,
 ) -> Result<(), WgError> {
     let script = format!(
         "$ErrorActionPreference='Stop'; Set-NetIPInterface -InterfaceIndex {if_index} -AddressFamily IPv4 -NlMtuBytes {mtu} -InterfaceMetric {interface_metric} -AutomaticMetric Disabled -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
@@ -495,6 +503,9 @@ pub(crate) async fn configure_interface(
     run_powershell(&script)
         .await
         .map_err(|e| WgError::Network(format!("could not configure the tunnel interface: {e}")))?;
+    // The IPv4 metric/MTU changed; record it so cleanup restores automatic
+    // interface settings even if the IPv6 command below fails.
+    plan.reset_interface = true;
 
     let script6 = format!(
         "$ErrorActionPreference='Stop'; Set-NetIPInterface -InterfaceIndex {if_index} -AddressFamily IPv6 -NlMtuBytes {mtu} -InterfaceMetric {interface_metric} -AutomaticMetric Disabled -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"
@@ -582,9 +593,11 @@ pub(crate) struct RouteRemoval {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CleanupPlan {
     pub routes: Vec<RouteRemoval>,
+    pub added_addresses: Vec<String>,
     pub wintun_if_index: Option<u32>,
     pub wintun_alias: String,
     pub reset_dns: bool,
+    pub reset_interface: bool,
 }
 
 impl CleanupPlan {
@@ -599,8 +612,16 @@ impl CleanupPlan {
         }
     }
 
+    pub(crate) fn record_address(&mut self, ip: String) {
+        if !self.added_addresses.contains(&ip) {
+            self.added_addresses.push(ip);
+        }
+    }
+
     pub(crate) fn needs_cleanup(&self) -> bool {
-        !self.routes.is_empty() || (self.reset_dns && self.wintun_if_index.is_some())
+        !self.routes.is_empty()
+            || (self.wintun_if_index.is_some()
+                && (self.reset_dns || self.reset_interface || !self.added_addresses.is_empty()))
     }
 }
 
@@ -618,14 +639,46 @@ fn cleanup_script(plan: &CleanupPlan) -> String {
             idx = route.if_index
         ));
     }
-    if plan.reset_dns
-        && let Some(idx) = plan.wintun_if_index
-    {
-        script.push_str(&format!(
-            "Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses -ErrorAction SilentlyContinue | Out-Null; "
-        ));
+    if let Some(idx) = plan.wintun_if_index {
+        for ip in &plan.added_addresses {
+            script.push_str(&format!(
+                "Remove-NetIPAddress -InterfaceIndex {idx} -IPAddress {ip_q} -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; ",
+                ip_q = ps_quote(ip)
+            ));
+        }
+        if plan.reset_dns {
+            script.push_str(&format!(
+                "Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses -ErrorAction SilentlyContinue | Out-Null; "
+            ));
+        }
+        if plan.reset_interface {
+            script.push_str(&format!(
+                "Set-NetIPInterface -InterfaceIndex {idx} -AddressFamily IPv4 -AutomaticMetric Enabled -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null; Set-NetIPInterface -InterfaceIndex {idx} -AddressFamily IPv6 -AutomaticMetric Enabled -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null; "
+            ));
+        }
     }
     script
+}
+
+/// Script that removes stale state left only by the OxidBit Wintun adapter
+/// after a crash. It filters by both the exact adapter name and description,
+/// and never touches NordVPN, TAP, OpenVPN or physical adapters.
+pub(crate) fn stale_cleanup_script() -> String {
+    format!(
+        "$ErrorActionPreference='SilentlyContinue'; $a = Get-NetAdapter -Name {name} -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceDescription -eq {desc} }} | Select-Object -First 1; if ($a) {{ $idx = [int]$a.ifIndex; Get-NetRoute -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; Get-NetIPAddress -InterfaceIndex $idx -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses -ErrorAction SilentlyContinue | Out-Null; Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -AutomaticMetric Enabled -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null; Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv6 -AutomaticMetric Enabled -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null; Remove-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction SilentlyContinue | Out-Null }}",
+        name = ps_quote(ADAPTER_NAME),
+        desc = ps_quote(ADAPTER_DESCRIPTION)
+    )
+}
+
+/// Remove stale routes, addresses, DNS and the Wintun adapter left by a
+/// previous crashed OxidBit session. Only the exact OxidBit adapter is touched.
+pub async fn cleanup_stale_state() -> Result<(), WgError> {
+    if !is_elevated() {
+        return Err(WgError::NotElevated);
+    }
+    let script = stale_cleanup_script();
+    run_powershell(&script).await.map(|_| ())
 }
 
 /// Remove routes and DNS entries added by setup. Safe to call more than once.
@@ -792,6 +845,9 @@ mod tests {
         assert_eq!(plan.routes.len(), 2);
         plan.wintun_if_index = Some(40);
         plan.reset_dns = true;
+        plan.reset_interface = true;
+        plan.record_address("10.7.0.2".into());
+        plan.record_address("10.7.0.2".into());
         let script = cleanup_script(&plan);
         let endpoint_pos = script.find("1.2.3.4/32").unwrap();
         let tunnel_pos = script.find("0.0.0.0/0").unwrap();
@@ -801,10 +857,52 @@ mod tests {
         );
         assert!(script.contains("ResetServerAddresses"));
         assert!(script.contains("-NextHop '10.0.0.1'"));
+        assert!(script.contains(
+            "Remove-NetIPAddress -InterfaceIndex 40 -IPAddress '10.7.0.2'"
+        ));
+        assert_eq!(script.matches("10.7.0.2").count(), 1);
+        assert!(script.contains(
+            "Set-NetIPInterface -InterfaceIndex 40 -AddressFamily IPv4 -AutomaticMetric Enabled"
+        ));
         // Tunnel route has no pinned next hop.
         let tunnel_fragment =
             &script[tunnel_pos..tunnel_pos + script[tunnel_pos..].find("; ").unwrap()];
         assert!(!tunnel_fragment.contains("-NextHop"));
+        // Cleanup only touches interface 40 (our adapter) and interface 5
+        // (the endpoint bypass route). No other adapters or VPNs are touched.
+        for foreign in ["NordLynx", "NordVPN", "TAP-", "OpenVPN", "Ethernet"] {
+            assert!(!script.contains(foreign), "cleanup script touched {foreign}");
+        }
+        assert!(!script.contains("-InterfaceIndex 5 -AddressFamily"));
+    }
+
+    #[test]
+    fn cleanup_plan_requires_interface_for_address_and_dns_cleanup() {
+        let mut plan = CleanupPlan::default();
+        plan.reset_dns = true;
+        plan.reset_interface = true;
+        plan.record_address("10.7.0.2".into());
+        assert!(!plan.needs_cleanup());
+        plan.wintun_if_index = Some(40);
+        assert!(plan.needs_cleanup());
+    }
+
+    #[test]
+    fn stale_cleanup_script_targets_only_the_oxidbit_adapter() {
+        let script = stale_cleanup_script();
+        assert!(script.contains("Get-NetAdapter -Name 'OxidBit VPN'"));
+        assert!(script.contains("$_.InterfaceDescription -eq 'OxidBit WireGuard'"));
+        assert!(script.contains("Select-Object -First 1"));
+        assert!(script.contains("if ($a)"));
+        assert!(script.contains("Remove-NetAdapter -Name $a.Name"));
+        assert!(script.contains("Get-NetRoute -InterfaceIndex $idx"));
+        assert!(script.contains("Get-NetIPAddress -InterfaceIndex $idx"));
+        assert!(script.contains("Set-DnsClientServerAddress -InterfaceIndex $idx"));
+        for foreign in ["NordLynx", "NordVPN", "TAP-", "OpenVPN", "Ethernet"] {
+            assert!(!script.contains(foreign), "stale cleanup touched {foreign}");
+        }
+        assert!(!script.contains("Remove-NetRoute -DestinationPrefix"));
+        assert!(!script.contains("Get-NetRoute -AddressFamily"));
     }
 
     #[test]

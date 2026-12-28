@@ -81,11 +81,14 @@ pub use config::{
     sample_config_text,
 };
 #[cfg(windows)]
-pub use network::wintun_dll_path;
+pub use network::{cleanup_stale_state, wintun_dll_path};
 #[cfg(windows)]
 pub use tunnel::{DEFAULT_MTU, TunnelHandle, TunnelState, TunnelStatus, connect};
 #[cfg(not(windows))]
-pub use stub::{DEFAULT_MTU, TunnelHandle, TunnelState, TunnelStatus, connect, wintun_dll_path};
+pub use stub::{
+    DEFAULT_MTU, TunnelHandle, TunnelState, TunnelStatus, cleanup_stale_state, connect,
+    wintun_dll_path,
+};
 
 /// Friendly name of the Wintun adapter created by this crate.
 pub const ADAPTER_NAME: &str = "OxidBit VPN";

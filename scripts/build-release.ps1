@@ -32,7 +32,9 @@ try {
     $exe = Join-Path $repoRoot "target\$Configuration\oxidbit.exe"
     if (Test-Path -LiteralPath $exe) {
         $sizeMb = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 2)
+        $sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         Write-Host "Built: $exe ($sizeMb MB)"
+        Write-Host "SHA-256: $sha256"
         Write-Host "Register magnet links with: .\scripts\register-magnet.ps1 -ExePath `"$exe`""
     }
     else {
