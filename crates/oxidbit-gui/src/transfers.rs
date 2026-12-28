@@ -1570,7 +1570,9 @@ fn pending_row(
         clear_torrent_selection(state);
         state.selected_pending_id = Some(pending.id);
         state.last_requested_id = None;
-        if needs_review {
+        // A right-click opens the context menu. Only a primary click opens the
+        // safety dialog directly; the menu item does that from the menu.
+        if needs_review && row_resp.clicked() {
             state.review_request = Some(pending.id);
         }
     }

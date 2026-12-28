@@ -3163,6 +3163,34 @@ mod tests {
         );
     }
 
+    fn run_ui_frame(
+        ctx: &egui::Context,
+        ui_id: &str,
+        screen: Rect,
+        events: Vec<egui::Event>,
+        draw: impl FnOnce(&egui::Context, &mut Ui),
+    ) {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut draw = Some(draw);
+        let output = ctx.run_pass(raw, |ctx| {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::unique(ui_id),
+                UiBuilder::new()
+                    .max_rect(screen)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            if let Some(draw) = draw.take() {
+                draw(ctx, &mut ui);
+            }
+        });
+        output.drop_without_applying_deltas();
+    }
+
     fn run_transfers_frame(
         ctx: &egui::Context,
         model: &UiModel,
@@ -3171,22 +3199,9 @@ mod tests {
         screen: Rect,
         events: Vec<egui::Event>,
     ) {
-        let raw = egui::RawInput {
-            screen_rect: Some(screen),
-            events,
-            ..Default::default()
-        };
-        let output = ctx.run_pass(raw, |ctx| {
-            let mut ui = Ui::new(
-                ctx.clone(),
-                Id::unique("ox_transfers_test_ui"),
-                UiBuilder::new()
-                    .max_rect(screen)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            transfers_view(&mut ui, model, state, actions);
+        run_ui_frame(ctx, "ox_transfers_test_ui", screen, events, |_, ui| {
+            transfers_view(ui, model, state, actions);
         });
-        output.drop_without_applying_deltas();
     }
 
     fn pending_model(id: u64) -> UiModel {
@@ -4757,6 +4772,192 @@ mod tests {
         );
         assert_eq!(app.review_modal_id, None, "Escape must close the dialog");
         assert!(app.review_dismissed.contains(&7));
+    }
+
+    fn run_app_frame(
+        ctx: &egui::Context,
+        app: &mut OxidBitApp,
+        screen: Rect,
+        events: Vec<egui::Event>,
+    ) {
+        let model = Arc::clone(&app.model);
+        run_ui_frame(ctx, "ox_app_test_ui", screen, events, |ctx, ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                transfers_view(ui, &model, &mut app.transfers, &mut app.actions);
+            });
+            app.sync_review_state();
+            app.draw_safety_modal(ctx);
+        });
+    }
+
+    fn pointer_button_event(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn click_in_app_frame(
+        ctx: &egui::Context,
+        app: &mut OxidBitApp,
+        screen: Rect,
+        pos: Pos2,
+        button: egui::PointerButton,
+    ) {
+        run_app_frame(
+            ctx,
+            app,
+            screen,
+            vec![
+                egui::Event::PointerMoved(pos),
+                pointer_button_event(pos, button, true),
+            ],
+        );
+        run_app_frame(
+            ctx,
+            app,
+            screen,
+            vec![pointer_button_event(pos, button, false)],
+        );
+    }
+
+    fn right_click_held_row(
+        ctx: &egui::Context,
+        app: &mut OxidBitApp,
+        screen: Rect,
+        row_id: Id,
+    ) -> Rect {
+        let row = ctx
+            .read_response(row_id)
+            .expect("held pending row must exist");
+        let pos = Pos2::new(row.rect.left() + 140.0, row.rect.center().y);
+        click_in_app_frame(ctx, app, screen, pos, egui::PointerButton::Secondary);
+        // Let the popup finish its sizing pass before reading its rect.
+        for _ in 0..2 {
+            run_app_frame(ctx, app, screen, Vec::new());
+        }
+        ctx.memory(|m| m.area_rect(row_id.with("popup")))
+            .expect("right-click on a held row must open its context menu")
+    }
+
+    #[test]
+    fn secondary_click_held_pending_row_opens_review_context_menu() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let mut app = test_app(safety_model());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        // The new held row opens its dialog once; Escape dismisses it.
+        run_app_frame(&ctx, &mut app, screen, Vec::new());
+        assert_eq!(app.review_modal_id, Some(7));
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        run_app_frame(&ctx, &mut app, screen, Vec::new());
+        assert_eq!(app.review_modal_id, None, "Escape must dismiss the dialog");
+
+        let row_id = Id::unique(("ox_pending_row", 7u64));
+        let popup = right_click_held_row(&ctx, &mut app, screen, row_id);
+        assert_eq!(
+            app.review_modal_id, None,
+            "right-click must show the menu, not open the dialog"
+        );
+        assert_eq!(app.transfers.selected_pending_id, Some(7));
+        assert!(app.transfers.review_request.is_none());
+        assert!(
+            popup.height() >= 60.0,
+            "menu must list Review safety and Remove from queue, got {popup:?}"
+        );
+
+        // The first menu item opens the safety dialog.
+        click_in_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            first_menu_item_pos(popup),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(
+            app.review_modal_id,
+            Some(7),
+            "Review safety must open the dialog"
+        );
+        assert!(app.transfers.review_request.is_none());
+
+        // Escape closes the dialog; the second menu item removes the row.
+        run_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        run_app_frame(&ctx, &mut app, screen, Vec::new());
+        assert_eq!(app.review_modal_id, None);
+        let popup = right_click_held_row(&ctx, &mut app, screen, row_id);
+        click_in_app_frame(
+            &ctx,
+            &mut app,
+            screen,
+            second_menu_item_pos(popup),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            app.actions
+                .iter()
+                .any(|a| matches!(a, UiAction::RemovePending { id: 7 })),
+            "Remove from queue must emit RemovePending, got {:?}",
+            app.actions
+        );
+    }
+
+    #[test]
+    fn pending_row_without_review_has_only_remove_in_context_menu() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = pending_model(42);
+        let mut state = TransfersState::default();
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+        let row_id = Id::unique(("ox_pending_row", 42u64));
+        let popup = open_row_context_menu(&ctx, &model, &mut state, &mut actions, screen, row_id);
+        assert!(
+            popup.height() < 60.0,
+            "a row without review must not show Review safety, got {popup:?}"
+        );
+        assert!(state.review_request.is_none());
+        // The only menu item is Remove from queue.
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            first_menu_item_pos(popup),
+            egui::PointerButton::Primary,
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::RemovePending { id: 42 })),
+            "Remove from queue must emit RemovePending, got {actions:?}"
+        );
     }
 
     #[test]
