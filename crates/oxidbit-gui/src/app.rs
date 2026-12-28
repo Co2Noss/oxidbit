@@ -393,6 +393,8 @@ pub struct OxidBitApp {
     add_input: String,
     add_error: Option<String>,
     remove_target: Option<RemoveTarget>,
+    review_modal_id: Option<u64>,
+    review_dismissed: BTreeSet<u64>,
     close_requested: bool,
     ctx: egui::Context,
 }
@@ -414,6 +416,8 @@ impl OxidBitApp {
             add_input: String::new(),
             add_error: None,
             remove_target: None,
+            review_modal_id: None,
+            review_dismissed: BTreeSet::new(),
             close_requested: false,
             ctx: cc.egui_ctx.clone(),
         };
@@ -1295,8 +1299,18 @@ impl OxidBitApp {
                             .color(FAINT),
                     );
                 });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    paint_icon(ui.painter(), Rect::from_center_size(ui.cursor().left_center() + Vec2::new(7.0, 0.0), Vec2::splat(13.0)), Icon::ShieldAlert, FAINT);
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new("Each torrent is checked against its source before download. Risky items wait for your review.")
+                            .font(f_reg(11.0))
+                            .color(FAINT),
+                    );
+                });
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 32.0),
                     Layout::right_to_left(Align::Center),
@@ -1489,6 +1503,237 @@ impl OxidBitApp {
             t.delete_files = delete_files;
         }
     }
+
+    /// Keep the safety dialog in sync with held pending rows. A newly held
+    /// torrent opens the dialog once; closing it lets the user reopen it by
+    /// clicking the row.
+    fn sync_review_state(&mut self) {
+        let reviewable: BTreeSet<u64> = self
+            .model
+            .pending
+            .iter()
+            .filter(|p| p.needs_review)
+            .map(|p| p.id)
+            .collect();
+        self.review_dismissed.retain(|id| reviewable.contains(id));
+        if self.review_modal_id.is_some_and(|id| !reviewable.contains(&id)) {
+            self.review_modal_id = None;
+        }
+        if let Some(id) = self.transfers.review_request.take() {
+            if reviewable.contains(&id) {
+                self.review_dismissed.remove(&id);
+                self.review_modal_id = Some(id);
+            }
+        }
+        if self.review_modal_id.is_none() && self.remove_target.is_none() && !self.add_modal_open {
+            self.review_modal_id = reviewable
+                .iter()
+                .copied()
+                .find(|id| !self.review_dismissed.contains(id));
+        }
+    }
+
+    fn draw_safety_modal(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.review_modal_id else {
+            return;
+        };
+        let Some(safety) = self
+            .model
+            .pending
+            .iter()
+            .find(|p| p.id == id && p.needs_review)
+            .and_then(|p| p.safety.clone())
+        else {
+            self.review_modal_id = None;
+            return;
+        };
+        let mut approve = false;
+        let mut remove = false;
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("ox_safety_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(2, 5, 9, 195))
+            .frame(
+                Frame::NONE
+                    .fill(PANEL2)
+                    .stroke(Stroke::new(1.0, RED_BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(margin(22, 22, 18, 18))
+                    .shadow(Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(580.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 40.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                        ui.painter().rect_filled(ir, CornerRadius::same(8), RED_SOFT);
+                        ui.painter().rect_stroke(
+                            ir,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0, RED_BORDER),
+                            StrokeKind::Inside,
+                        );
+                        paint_icon(ui.painter(), ir.shrink(8.0), Icon::ShieldAlert, RED);
+                        ui.add_space(2.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(-3.0);
+                            ui.label(
+                                RichText::new("Safety check")
+                                    .font(f_bold(18.0))
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                RichText::new("Review the warnings before this torrent is added.")
+                                    .font(f_reg(12.0))
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                Icon::Close,
+                                Some("Close"),
+                                ButtonKind::Ghost,
+                                true,
+                                28.0,
+                            )
+                            .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    },
+                );
+                ui.add_space(10.0);
+                banner(
+                    ui,
+                    Icon::ShieldAlert,
+                    RED,
+                    RED_SOFT,
+                    RED_BORDER,
+                    &safety.headline,
+                    "OxidBit held this torrent before download. It has not downloaded any payload data.",
+                );
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ox_safety_scroll")
+                    .max_height(330.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Why it was stopped")
+                                .font(f_semi(11.5))
+                                .color(TEXT),
+                        );
+                        ui.add_space(3.0);
+                        for finding in &safety.findings {
+                            safety_finding_row(ui, finding);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Compare the source with the torrent")
+                                .font(f_semi(11.5))
+                                .color(TEXT),
+                        );
+                        ui.add_space(3.0);
+                        safety_detail_line(ui, "Came from", &safety.origin);
+                        if let Some(host) = &safety.source_host {
+                            safety_detail_line(ui, "Source host", host);
+                        }
+                        safety_detail_line(ui, "Torrent name", &safety.torrent_name);
+                        safety_detail_line(ui, "Files", &safety.file_summary);
+                        let hosts = |list: &[String]| {
+                            if list.is_empty() {
+                                "None listed in the metadata".to_string()
+                            } else {
+                                list.join(", ")
+                            }
+                        };
+                        safety_detail_line(ui, "Trackers", &hosts(&safety.tracker_hosts));
+                        safety_detail_line(ui, "Web seeds", &hosts(&safety.web_seed_hosts));
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Files in this torrent")
+                                .font(f_mono(9.5))
+                                .color(FAINT),
+                        );
+                        for file in &safety.files {
+                            ui.label(
+                                RichText::new(format!("• {file}"))
+                                    .font(f_mono(10.5))
+                                    .color(MUTED),
+                            );
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Only add this torrent if you trust where it came from.")
+                        .font(f_reg(11.0))
+                        .color(MUTED),
+                );
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 32.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let add = button_sized(
+                            ui,
+                            "Add anyway",
+                            Some(Icon::Download),
+                            ButtonKind::Danger,
+                            true,
+                            32.0,
+                            12.5,
+                            112.0,
+                        );
+                        #[cfg(test)]
+                        ui.ctx().memory_mut(|m| {
+                            m.data
+                                .insert_temp(Id::unique("ox_test_safety_add"), add.rect);
+                        });
+                        if add.clicked() {
+                            approve = true;
+                        }
+                        let rem = button_sized(
+                            ui,
+                            "Remove",
+                            Some(Icon::Trash),
+                            ButtonKind::Secondary,
+                            true,
+                            32.0,
+                            12.5,
+                            96.0,
+                        );
+                        #[cfg(test)]
+                        ui.ctx().memory_mut(|m| {
+                            m.data
+                                .insert_temp(Id::unique("ox_test_safety_remove"), rem.rect);
+                        });
+                        if rem.clicked() {
+                            remove = true;
+                        }
+                        if button(ui, "Close", None, ButtonKind::Ghost, true).clicked() {
+                            close = true;
+                        }
+                    },
+                );
+            });
+        if approve || remove || close || modal.should_close() {
+            self.review_dismissed.insert(id);
+            self.review_modal_id = None;
+            if approve {
+                self.actions.push(UiAction::ApprovePending { id });
+            } else if remove {
+                self.actions.push(UiAction::RemovePending { id });
+            }
+        }
+    }
 }
 
 impl eframe::App for OxidBitApp {
@@ -1589,8 +1834,10 @@ impl eframe::App for OxidBitApp {
             self.view = View::Settings;
         }
 
+        self.sync_review_state();
         self.draw_add_modal(&ctx);
         self.draw_remove_modal(&ctx);
+        self.draw_safety_modal(&ctx);
         draw_toasts(&ctx, &self.model);
 
         // Repaint quickly only while something is animating. A running engine
@@ -2679,6 +2926,30 @@ pub(crate) fn banner(
         });
 }
 
+fn safety_detail_line(ui: &mut Ui, label: &str, value: &str) {
+    ui.label(
+        RichText::new(label)
+            .font(f_mono(9.5))
+            .color(FAINT),
+    );
+    ui.add(
+        egui::Label::new(RichText::new(value).font(f_reg(11.5)).color(TEXT_SOFT)).wrap(),
+    );
+    ui.add_space(4.0);
+}
+
+fn safety_finding_row(ui: &mut Ui, finding: &str) {
+    ui.horizontal(|ui| {
+        let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+        paint_icon(ui.painter(), ir, Icon::Alert, RED);
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(RichText::new(finding).font(f_reg(11.5)).color(TEXT_SOFT)).wrap(),
+        );
+    });
+    ui.add_space(2.0);
+}
+
 /// Helper used by views to paint a page title with subtitle.
 pub(crate) fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.label(RichText::new(title).font(f_bold(21.0)).color(TEXT));
@@ -2757,6 +3028,8 @@ mod tests {
             add_input: String::new(),
             add_error: None,
             remove_target: None,
+            review_modal_id: None,
+            review_dismissed: BTreeSet::new(),
             close_requested: false,
             ctx: egui::Context::default(),
         }
@@ -2776,6 +3049,7 @@ mod tests {
         let output = ctx.run_pass(raw, |ctx| {
             app.draw_add_modal(ctx);
             app.draw_remove_modal(ctx);
+            app.draw_safety_modal(ctx);
         });
         output.drop_without_applying_deltas();
     }
@@ -4391,5 +4665,124 @@ mod tests {
             avg_ms.is_finite() && avg_ms < 500.0,
             "average frame time is too high: {avg_ms:.2} ms"
         );
+    }
+
+    fn safety_model() -> UiModel {
+        let mut model = UiModel::default();
+        model.pending.push(PendingUi {
+            id: 7,
+            label: "Show.S01E01.1080p.WEB.h264-GROUP.zip".to_owned(),
+            state: "Needs review".to_owned(),
+            error: None,
+            needs_review: true,
+            safety: Some(PendingSafetyUi {
+                headline: "This torrent holds an archive instead of a video file.".to_owned(),
+                origin: "Local file · Show.S01E01.1080p.WEB.h264-GROUP.torrent".to_owned(),
+                torrent_name: "Show.S01E01.1080p.WEB.h264-GROUP.zip".to_owned(),
+                file_summary: "1 file · 1.0 KB".to_owned(),
+                files: vec!["Show.S01E01.1080p.WEB.h264-GROUP.zip".to_owned()],
+                findings: vec![
+                    "The torrent contains an archive (.zip) instead of the expected video."
+                        .to_owned(),
+                ],
+                source_host: None,
+                tracker_hosts: vec!["tracker.example".to_owned()],
+                web_seed_hosts: Vec::new(),
+            }),
+        });
+        model
+    }
+
+    #[test]
+    fn safety_modal_opens_for_held_pending_and_add_anyway_emits_approve() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let mut app = test_app(safety_model());
+        app.sync_review_state();
+        assert_eq!(app.review_modal_id, Some(7));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 720.0));
+        for _ in 0..3 {
+            run_modal_frame(&ctx, &mut app, screen, Vec::new());
+        }
+        let area = modal_rect(&ctx, "ox_safety_modal");
+        assert!(
+            screen.contains_rect(area),
+            "safety modal {area:?} must stay inside the {screen:?} window"
+        );
+        let add_rect = ctx
+            .memory(|m| m.data.get_temp::<Rect>(Id::unique("ox_test_safety_add")))
+            .expect("Add anyway button must exist");
+        let pos = add_rect.center();
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        run_modal_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::PointerMoved(pos), press],
+        );
+        run_modal_frame(&ctx, &mut app, screen, vec![release]);
+        assert!(
+            matches!(app.actions.as_slice(), [UiAction::ApprovePending { id: 7 }]),
+            "Add anyway must emit ApprovePending, got {:?}",
+            app.actions
+        );
+        assert_eq!(app.review_modal_id, None);
+        assert!(app.review_dismissed.contains(&7));
+        // The row can reopen the dismissed dialog.
+        app.transfers.review_request = Some(7);
+        app.sync_review_state();
+        assert_eq!(app.review_modal_id, Some(7));
+        run_modal_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(app.review_modal_id, None, "Escape must close the dialog");
+        assert!(app.review_dismissed.contains(&7));
+    }
+
+    #[test]
+    fn clicking_held_pending_row_requests_safety_review() {
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let model = safety_model();
+        let mut state = TransfersState::default();
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        run_transfers_frame(&ctx, &model, &mut state, &mut actions, screen, Vec::new());
+        let row = ctx
+            .read_response(Id::unique(("ox_pending_row", 7u64)))
+            .expect("held pending row must exist");
+        let pos = Pos2::new(row.rect.left() + 140.0, row.rect.center().y);
+        click_pointer(
+            &ctx,
+            &model,
+            &mut state,
+            &mut actions,
+            screen,
+            pos,
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(state.selected_pending_id, Some(7));
+        assert_eq!(state.review_request, Some(7));
+        assert!(actions.is_empty());
     }
 }

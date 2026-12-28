@@ -231,6 +231,8 @@ pub struct TransfersState {
     pub(crate) peer_sort: Option<PeerSortKey>,
     /// True when the active Peers-tab sort is ascending.
     pub(crate) peer_sort_asc: bool,
+    /// Set when a held pending row is clicked; the app opens the safety dialog.
+    pub(crate) review_request: Option<u64>,
     pub(crate) open_add_modal: bool,
     /// Pending Remove dialog: torrent ids and a short label.
     pub(crate) remove_request: Option<(Vec<usize>, String)>,
@@ -260,6 +262,7 @@ impl Default for TransfersState {
             detail_tab: DetailTab::General,
             peer_sort: None,
             peer_sort_asc: true,
+            review_request: None,
             open_add_modal: false,
             remove_request: None,
             goto_settings: false,
@@ -1431,6 +1434,11 @@ fn pending_row(
         Id::unique(("ox_pending_row", pending.id)),
         Sense::click(),
     );
+    let row_resp = if pending.needs_review {
+        row_resp.on_hover_text("Click to review the safety warnings")
+    } else {
+        row_resp
+    };
     let selected = state.selected_pending_id == Some(pending.id);
     let hovered = row_resp.hovered();
     let p = ui.painter().clone();
@@ -1447,9 +1455,14 @@ fn pending_row(
     } else if hovered {
         p.rect_filled(rect, CornerRadius::ZERO, ROW_HOVER);
     }
-    let col = if pending.error.is_some() { RED } else { ACCENT };
+    let needs_review = pending.needs_review;
+    let col = if pending.error.is_some() || needs_review {
+        RED
+    } else {
+        ACCENT
+    };
     let cy = rect.center().y;
-    if pending.error.is_some() {
+    if pending.error.is_some() || needs_review {
         let ir = Rect::from_center_size(Pos2::new(rect.left() + 22.0, cy), Vec2::splat(14.0));
         paint_icon(&p, ir, Icon::Alert, RED);
     } else {
@@ -1512,7 +1525,24 @@ fn pending_row(
     }
 
     let mut menu_remove = false;
+    let mut menu_review = false;
     row_resp.context_menu(|ui| {
+        if needs_review
+            && button_sized(
+                ui,
+                "Review safety",
+                Some(Icon::ShieldAlert),
+                ButtonKind::Secondary,
+                true,
+                26.0,
+                12.0,
+                176.0,
+            )
+            .clicked()
+        {
+            menu_review = true;
+            ui.close();
+        }
         if button_sized(
             ui,
             "Remove from queue",
@@ -1534,10 +1564,15 @@ fn pending_row(
             state.selected_pending_id = None;
         }
         actions.push(UiAction::RemovePending { id: pending.id });
+    } else if menu_review {
+        state.review_request = Some(pending.id);
     } else if (row_resp.clicked() || row_resp.secondary_clicked()) && !remove_resp.hovered() {
         clear_torrent_selection(state);
         state.selected_pending_id = Some(pending.id);
         state.last_requested_id = None;
+        if needs_review {
+            state.review_request = Some(pending.id);
+        }
     }
     if hovered || remove_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
