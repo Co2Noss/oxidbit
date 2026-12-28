@@ -21,15 +21,16 @@ use oxidbit_blocklist::{AUTO_REFRESH_HOURS, BlocklistManager, BlocklistRefresh, 
 use oxidbit_gui::{
     BlockSourceUi, CategoryUi, ExternalIpSourceUi, FilePriorityUi, FileUi, HostCountUi,
     NoticeLevel, NoticeUi,
-    PeerBlockUi, PeerCountryUi, PeerUi, PendingUi, PlatformUi, SessionUi, SettingsUi, SpeedPoint,
+    PeerBlockUi, PeerCountryUi, PeerUi, PendingSafetyUi, PendingUi, PlatformUi, SessionUi,
+    SettingsUi, SpeedPoint,
     TorrentStateUi, TorrentUi, TrackerSourceUi, TrackerStatusUi, TrackerUi, TrackersUi, UiAction,
     UiModel, VpnCheckUi, VpnModeUi, VpnUi,
 };
 use oxidbit_platform as platform;
 use oxidbit_torrent::{
-    AddOptions, AddOutcome, AddSource, EngineSnapshot, FilePriority, PeerView, SessionView,
-    TorrentCategory, TorrentConfig, TorrentFileView, TorrentManager, TorrentState, TorrentView,
-    TrackerStateView, TrackerView,
+    AddOptions, AddOutcome, AddSource, EngineSnapshot, FilePriority, InspectedTorrent, PeerView,
+    SessionView, TorrentCategory, TorrentConfig, TorrentFileView, TorrentManager, TorrentState,
+    TorrentView, TrackerStateView, TrackerView,
 };
 use oxidbit_trackers::{TrackerManager, TrackerRefresh};
 use oxidbit_vpn::{
@@ -43,6 +44,7 @@ use tokio::time::timeout;
 
 use crate::gate::{GateShared, spawn_gate_loop};
 use crate::parse::{AddJobInfo, parse_add_input, truncate_chars};
+use crate::safety;
 use crate::settings::{
     MAX_PENDING_INPUTS, PersistedSettings, VpnModeSetting, wireguard_summary_line,
 };
@@ -130,6 +132,11 @@ pub enum InternalEvent {
         manager_gen: u64,
         result: Result<AddOutcome, String>,
     },
+    InspectDone {
+        pending_id: u64,
+        manager_gen: u64,
+        result: Result<InspectedTorrent, String>,
+    },
     BaselineProbe {
         ip: Option<IpAddr>,
         epoch: u64,
@@ -163,7 +170,13 @@ pub enum InternalEvent {
 
 enum PendingState {
     Waiting,
-    Resolving { loading: &'static str },
+    Inspecting,
+    NeedsReview {
+        safety: PendingSafetyUi,
+        inspected: InspectedTorrent,
+    },
+    ReadyToAdd(InspectedTorrent),
+    Adding(InspectedTorrent),
 }
 
 struct PendingEntry {
@@ -1551,9 +1564,12 @@ impl Backend {
             abort.abort();
         }
         for entry in &mut self.pending {
-            if matches!(entry.state, PendingState::Resolving { .. }) {
-                entry.state = PendingState::Waiting;
-            }
+            let state = std::mem::replace(&mut entry.state, PendingState::Waiting);
+            entry.state = match state {
+                PendingState::Adding(inspected) => PendingState::ReadyToAdd(inspected),
+                PendingState::Inspecting => PendingState::Waiting,
+                other => other,
+            };
         }
     }
 
@@ -2120,6 +2136,9 @@ impl Backend {
         match action {
             UiAction::AddInput { input } => {
                 self.enqueue_lines(&input);
+            }
+            UiAction::ApprovePending { id } => {
+                self.approve_pending(id);
             }
             UiAction::RemovePending { id } => {
                 self.remove_pending(id).await;
@@ -3168,29 +3187,63 @@ impl Backend {
         {
             return;
         }
-        let mut resolving = self
+        let mut active = self
             .pending
             .iter()
-            .filter(|p| matches!(p.state, PendingState::Resolving { .. }))
+            .filter(|p| matches!(p.state, PendingState::Inspecting | PendingState::Adding(_)))
             .count();
-        let mut to_start: Vec<(u64, AddSource)> = Vec::new();
+        let mut to_inspect: Vec<(u64, AddSource)> = Vec::new();
+        let mut to_add: Vec<(u64, Vec<u8>)> = Vec::new();
         for entry in &mut self.pending {
-            if resolving >= MAX_CONCURRENT_ADDS {
+            if active >= MAX_CONCURRENT_ADDS {
                 break;
             }
-            if matches!(entry.state, PendingState::Waiting) {
-                entry.state = PendingState::Resolving {
-                    loading: entry.info.loading_label,
-                };
-                to_start.push((entry.ui_id, entry.source.clone()));
-                resolving += 1;
-            }
+            let state = std::mem::replace(&mut entry.state, PendingState::Waiting);
+            entry.state = match state {
+                PendingState::Waiting => {
+                    to_inspect.push((entry.ui_id, entry.source.clone()));
+                    active += 1;
+                    PendingState::Inspecting
+                }
+                PendingState::ReadyToAdd(inspected) => {
+                    to_add.push((entry.ui_id, inspected.torrent_bytes.clone()));
+                    active += 1;
+                    PendingState::Adding(inspected)
+                }
+                other => other,
+            };
         }
-        if to_start.is_empty() {
+        if to_inspect.is_empty() && to_add.is_empty() {
             return;
         }
         let trackers = self.trackers.trackers_for_add();
-        for (pending_id, source) in to_start {
+        for (pending_id, source) in to_inspect {
+            let manager = self.torrent.clone();
+            let tx = self.input_tx.clone();
+            let manager_gen = self.manager_gen;
+            let trackers = trackers.clone();
+            let task = tokio::spawn(async move {
+                let result = match timeout(
+                    Duration::from_secs(ADD_TIMEOUT_SECS),
+                    manager.inspect(source, trackers),
+                )
+                .await
+                {
+                    Ok(Ok(inspected)) => Ok(inspected),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(_) => Err(format!(
+                        "timed out checking torrent safety after {ADD_TIMEOUT_SECS}s"
+                    )),
+                };
+                let _ = tx.send(Input::Internal(InternalEvent::InspectDone {
+                    pending_id,
+                    manager_gen,
+                    result,
+                }));
+            });
+            self.add_aborts.insert(pending_id, task.abort_handle());
+        }
+        for (pending_id, bytes) in to_add {
             let manager = self.torrent.clone();
             let tx = self.input_tx.clone();
             let manager_gen = self.manager_gen;
@@ -3206,7 +3259,7 @@ impl Backend {
                 // inside `TorrentManager::add` handles aborts during the add.
                 let result = match timeout(
                     Duration::from_secs(ADD_TIMEOUT_SECS),
-                    manager.add(source, opts),
+                    manager.add(AddSource::TorrentBytes(bytes), opts),
                 )
                 .await
                 {
@@ -3224,6 +3277,81 @@ impl Backend {
             });
             self.add_aborts.insert(pending_id, task.abort_handle());
         }
+    }
+
+    fn approve_pending(&mut self, id: u64) {
+        let Some(entry) = self.pending.iter_mut().find(|p| p.ui_id == id) else {
+            return;
+        };
+        let state = std::mem::replace(&mut entry.state, PendingState::Waiting);
+        if let PendingState::NeedsReview { inspected, .. } = state {
+            entry.state = PendingState::ReadyToAdd(inspected);
+            self.pump_pending();
+        } else {
+            entry.state = state;
+        }
+    }
+
+    fn handle_inspect_done(
+        &mut self,
+        pending_id: u64,
+        manager_gen: u64,
+        result: Result<InspectedTorrent, String>,
+    ) {
+        let Some(index) = self.pending.iter().position(|p| p.ui_id == pending_id) else {
+            return;
+        };
+        // Ignore a stale result from an older engine generation or a task that
+        // was already requeued/removed. Do not touch the current task's abort
+        // handle or state in that case.
+        if manager_gen != self.manager_gen
+            || !matches!(self.pending[index].state, PendingState::Inspecting)
+        {
+            return;
+        }
+        self.add_aborts.remove(&pending_id);
+        let engine_usable = self.gate_open
+            && self.gate_shared.local_ok()
+            && self.torrent.is_running();
+        if !engine_usable {
+            self.pending[index].state = PendingState::Waiting;
+            self.persist_pending();
+            return;
+        }
+        match result {
+            Ok(inspected) => {
+                let safety = safety::assess(&self.pending[index].info.origin, &inspected.summary);
+                if safety.findings.is_empty() {
+                    self.pending[index].state = PendingState::ReadyToAdd(inspected);
+                } else {
+                    let label = self.pending[index].info.label.clone();
+                    let message = format!(
+                        "Safety check: '{}' needs review — {}",
+                        truncate_chars(&label, 50),
+                        safety.headline
+                    );
+                    self.pending[index].state =
+                        PendingState::NeedsReview { safety, inspected };
+                    self.notice(NoticeLevel::Warning, message);
+                }
+            }
+            Err(err) => {
+                let label = self.pending[index].info.label.clone();
+                self.pending.remove(index);
+                self.persist_pending();
+                self.notice(
+                    NoticeLevel::Error,
+                    format!(
+                        "Could not add '{}': {}",
+                        truncate_chars(&label, 50),
+                        truncate_chars(&err, 170)
+                    ),
+                );
+                self.pump_pending();
+                return;
+            }
+        }
+        self.pump_pending();
     }
 
     async fn handle_add_done(
@@ -3244,13 +3372,21 @@ impl Backend {
             }
             return;
         };
-        let engine_usable = manager_gen == self.manager_gen
-            && self.gate_open
+        // A result from an older engine generation must not reset a newer task.
+        if manager_gen != self.manager_gen {
+            return;
+        }
+        let engine_usable = self.gate_open
             && self.gate_shared.local_ok()
             && self.torrent.is_running();
         if !engine_usable {
-            // Gate closed or the engine was replaced while resolving: requeue.
-            self.pending[index].state = PendingState::Waiting;
+            // Gate closed or the engine was replaced while adding: requeue
+            // with the cached metadata so the add can start again.
+            let state = std::mem::replace(&mut self.pending[index].state, PendingState::Waiting);
+            self.pending[index].state = match state {
+                PendingState::Adding(inspected) => PendingState::ReadyToAdd(inspected),
+                other => other,
+            };
             self.persist_pending();
             return;
         }
@@ -3796,6 +3932,13 @@ impl Backend {
             } => {
                 self.handle_add_done(pending_id, manager_gen, result).await;
             }
+            InternalEvent::InspectDone {
+                pending_id,
+                manager_gen,
+                result,
+            } => {
+                self.handle_inspect_done(pending_id, manager_gen, result);
+            }
             InternalEvent::BaselineProbe { ip, epoch } => {
                 self.handle_baseline_probe(ip, epoch);
             }
@@ -4105,7 +4248,7 @@ impl Backend {
             .iter()
             .map(|p| {
                 let state = match &p.state {
-                    PendingState::Waiting => {
+                    PendingState::Waiting | PendingState::ReadyToAdd(_) => {
                         if self.gate_open && self.torrent.is_running() {
                             "Queued…".to_string()
                         } else if self.gate_open || self.settings.vpn_mode == VpnModeSetting::Direct {
@@ -4114,13 +4257,21 @@ impl Backend {
                             "Waiting for VPN".to_string()
                         }
                     }
-                    PendingState::Resolving { loading } => (*loading).to_string(),
+                    PendingState::Inspecting => "Checking safety…".to_string(),
+                    PendingState::Adding(_) => "Adding torrent…".to_string(),
+                    PendingState::NeedsReview { .. } => "Needs review".to_string(),
+                };
+                let (needs_review, safety_ui) = match &p.state {
+                    PendingState::NeedsReview { safety, .. } => (true, Some(safety.clone())),
+                    _ => (false, None),
                 };
                 PendingUi {
                     id: p.ui_id,
                     label: truncate_chars(&p.info.label, 80),
                     state,
                     error: None,
+                    needs_review,
+                    safety: safety_ui,
                 }
             })
             .collect();
@@ -4716,6 +4867,69 @@ mod tests {
             info,
             state: PendingState::Waiting,
         }
+    }
+
+    #[tokio::test]
+    async fn safety_review_holds_risky_torrent_until_user_approves() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let mut backend = test_backend(root.path(), manager.clone());
+        let name = "Show.S01E01.1080p.WEB.h264-GROUP.zip";
+        let bytes = minimal_torrent(name);
+        let file_path = root
+            .path()
+            .join("Show.S01E01.1080p.WEB.h264-GROUP.torrent");
+        std::fs::write(&file_path, &bytes).unwrap();
+        backend.enqueue_lines(&file_path.display().to_string());
+        assert_eq!(backend.pending.len(), 1);
+        let id = backend.pending[0].ui_id;
+        let summary = oxidbit_torrent::parse_torrent_summary(&bytes).unwrap();
+        // A stale result from an older engine generation must not disturb the
+        // current inspection task or its state.
+        let stale = InspectedTorrent {
+            summary: summary.clone(),
+            torrent_bytes: bytes.clone(),
+        };
+        backend.pending[0].state = PendingState::Inspecting;
+        backend.handle_inspect_done(id, 0, Ok(stale));
+        assert!(matches!(backend.pending[0].state, PendingState::Inspecting));
+
+        let inspected = InspectedTorrent {
+            summary,
+            torrent_bytes: bytes,
+        };
+        backend.handle_inspect_done(id, 1, Ok(inspected));
+        let PendingState::NeedsReview { safety: report, .. } = &backend.pending[0].state else {
+            panic!("held torrent must have a safety report");
+        };
+        assert!(
+            report.findings.iter().any(|f| f.contains("Archive or disk image")),
+            "findings: {:?}",
+            report.findings
+        );
+
+        let model = backend.build_model();
+        let pending = &model.pending[0];
+        assert!(pending.needs_review);
+        assert_eq!(pending.state, "Needs review");
+        let safety = pending.safety.as_ref().expect("safety UI");
+        assert!(safety.origin.contains("Local file"));
+        assert!(safety.files.iter().any(|f| f.contains(name)));
+
+        backend.approve_pending(id);
+        assert!(matches!(backend.pending[0].state, PendingState::Adding(_)));
+        let mut added = false;
+        for _ in 0..80 {
+            if let Ok(snapshot) = timeout(Duration::from_millis(250), manager.snapshot()).await {
+                if snapshot.torrents.iter().any(|t| t.name == name) {
+                    added = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(added, "approved torrent should be added from cached metadata");
+        manager.stop().await;
     }
 
     #[tokio::test]

@@ -426,11 +426,30 @@ pub struct PeerUi {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct PendingSafetyUi {
+    /// One-line reason the torrent was held for review.
+    pub headline: String,
+    /// Where the torrent came from: local file, URL or magnet display name.
+    pub origin: String,
+    pub torrent_name: String,
+    pub file_summary: String,
+    pub files: Vec<String>,
+    pub findings: Vec<String>,
+    pub source_host: Option<String>,
+    pub tracker_hosts: Vec<String>,
+    pub web_seed_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PendingUi {
     pub id: u64,
     pub label: String,
     pub state: String,
     pub error: Option<String>,
+    /// True while the pre-add safety check waits for the user's decision.
+    pub needs_review: bool,
+    /// Safety findings shown in the review dialog.
+    pub safety: Option<PendingSafetyUi>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -543,6 +562,7 @@ pub enum NoticeLevel {
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     AddInput { input: String },
+    ApprovePending { id: u64 },
     RemovePending { id: u64 },
     AddDroppedFiles(Vec<String>),
     PickTorrentFile,

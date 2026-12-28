@@ -1,17 +1,28 @@
 //! Parsing for user-supplied magnets, .torrent URLs and local .torrent files.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use oxidbit_torrent::{AddSource, is_bare_info_hash, prepare_magnet_link};
+use oxidbit_torrent::{
+    AddSource, MagnetInfo, is_bare_info_hash, parse_magnet_info, prepare_magnet_link,
+};
 
 const MAX_INPUT_LEN: usize = 16 * 1024;
 const MAX_LOCAL_TORRENT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Where a new torrent came from, kept with the pending add so the safety
+/// check can compare the source name and host with the resolved payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddOrigin {
+    Magnet(MagnetInfo),
+    TorrentUrl { url: String },
+    LocalFile { path: PathBuf },
+}
+
 #[derive(Clone, Debug)]
 pub struct AddJobInfo {
     pub label: String,
-    pub loading_label: &'static str,
+    pub origin: AddOrigin,
 }
 
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -65,11 +76,12 @@ pub fn parse_add_input(raw: &str) -> Result<(AddSource, AddJobInfo), String> {
         // The same normalized magnet goes to the engine, so the pending label
         // and the requested info hash can never disagree.
         let prepared = prepare_magnet_link(input)?;
+        let origin = AddOrigin::Magnet(parse_magnet_info(&prepared.magnet));
         return Ok((
             AddSource::Magnet(prepared.magnet),
             AddJobInfo {
                 label: magnet_label(&prepared.info_hash),
-                loading_label: "Resolving magnet metadata…",
+                origin,
             },
         ));
     }
@@ -82,18 +94,21 @@ pub fn parse_add_input(raw: &str) -> Result<(AddSource, AddJobInfo), String> {
             AddSource::TorrentUrl(input.to_string()),
             AddJobInfo {
                 label: url_label(input),
-                loading_label: "Fetching .torrent file…",
+                origin: AddOrigin::TorrentUrl {
+                    url: input.to_string(),
+                },
             },
         ));
     }
 
     if is_bare_info_hash(input) {
         let prepared = prepare_magnet_link(input)?;
+        let origin = AddOrigin::Magnet(parse_magnet_info(&prepared.magnet));
         return Ok((
             AddSource::Magnet(prepared.magnet),
             AddJobInfo {
                 label: magnet_label(&prepared.info_hash),
-                loading_label: "Resolving magnet metadata…",
+                origin,
             },
         ));
     }
@@ -127,7 +142,9 @@ pub fn parse_add_input(raw: &str) -> Result<(AddSource, AddJobInfo), String> {
             AddSource::TorrentBytes(bytes),
             AddJobInfo {
                 label: truncate_chars(&name, 70),
-                loading_label: "Preparing torrent…",
+                origin: AddOrigin::LocalFile {
+                    path: path.to_path_buf(),
+                },
             },
         ));
     }
@@ -148,6 +165,10 @@ mod tests {
         let (src, info) = parse_add_input(hex).unwrap();
         assert!(matches!(src, AddSource::Magnet(m) if m == hex));
         assert_eq!(info.label, "Magnet 01234567");
+        assert!(matches!(
+            &info.origin,
+            AddOrigin::Magnet(magnet) if magnet.display_name.as_deref() == Some("Test")
+        ));
         let b32 = "MAGNET:?XT=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
         let (src, info) = parse_add_input(b32).unwrap();
         assert!(matches!(
@@ -206,7 +227,10 @@ mod tests {
             parse_add_input("https://example.org/files/ubuntu.iso.torrent?x=1").unwrap();
         assert!(matches!(src, AddSource::TorrentUrl(u) if u.contains("ubuntu.iso.torrent")));
         assert_eq!(info.label, "ubuntu.iso.torrent");
-        assert_eq!(info.loading_label, "Fetching .torrent file…");
+        assert!(matches!(
+            &info.origin,
+            AddOrigin::TorrentUrl { url } if url.contains("ubuntu.iso.torrent")
+        ));
     }
 
     #[test]

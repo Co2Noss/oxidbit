@@ -9,6 +9,7 @@ mod backend;
 mod gate;
 mod log;
 mod parse;
+mod safety;
 mod settings;
 
 use std::path::Path;

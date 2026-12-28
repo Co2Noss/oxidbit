@@ -2726,6 +2726,7 @@ mod tests {
             label: "magnet".to_owned(),
             state: "Resolving".to_owned(),
             error: None,
+            ..Default::default()
         });
         assert!(needs_animation_repaint(&model));
         model.pending.clear();
@@ -2921,6 +2922,7 @@ mod tests {
             label: "Magnet 75CEC5EF".to_owned(),
             state: "Resolving magnet metadata…".to_owned(),
             error: None,
+            ..Default::default()
         });
         model
     }
@@ -3258,6 +3260,7 @@ mod tests {
             label: "Magnet 75CEC5EF".to_owned(),
             state: "Waiting for VPN".to_owned(),
             error: None,
+            ..Default::default()
         });
         model.torrents.push(TorrentUi {
             id: 7,
