@@ -32,7 +32,7 @@ Run commands from the repository root. On Windows Git Bash, put Cargo on `PATH` 
 | GUI demo example | `cargo test -p oxidbit-gui --example demo` |
 | Benchmark / soak checks | `cargo run --release -p oxidbit-blocklist --locked --example bench_merge -- 1000000`; `cargo test -p oxidbit-gui --locked perf_bench_1000_torrents -- --ignored --nocapture`; `cargo test -p oxidbit-torrent --locked --test soak -- --ignored --nocapture` |
 
-- Current baseline: 321 unit tests plus 1 doc test pass, with 6 tests ignored by design (4 live tests plus the GUI performance benchmark and the torrent soak test). Do not delete, skip or weaken tests to make a check pass.
+- Current baseline: 330 unit tests plus 1 doc test pass, with 6 tests ignored by design (4 live tests plus the GUI performance benchmark and the torrent soak test). Do not delete, skip or weaken tests to make a check pass.
 - Tests added or removed change counts written in `README.md` and `docs/CONTRACTS.md`. Update both so they stay true.
 - Do not claim a UI change is visually verified from compilation or unit tests. If you did not open the app, say so.
 - Keep edits to the files the task needs. Do not run whole-repo formatting over unrelated code.
