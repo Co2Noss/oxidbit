@@ -9,7 +9,7 @@
 //! 0.25 s after the helper starts); any failure closes the gate immediately,
 //! stops and replaces the torrent manager, and requeues in-flight additions.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,9 @@ const ADD_TIMEOUT_SECS: u64 = 180;
 const PUBLISH_INTERVAL_MS: u64 = 180;
 const DETAIL_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(35);
+/// Minimum time between disk saves of the per-torrent upload totals while
+/// uploads are active. Stops, pauses, removal and app exit save at once.
+const TORRENT_STATS_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a finished add can still be cancelled by a click on its old
 /// pending row (the UI sees the model a few frames behind the backend).
 const RECENT_ADD_GRACE: Duration = Duration::from_secs(5);
@@ -279,18 +282,116 @@ impl FilePriorityStore {
     }
 
     fn get(&self, info_hash: &str) -> Option<&Vec<FilePriority>> {
-        self.torrents.get(&info_hash.trim().to_ascii_lowercase())
+        self.torrents.get(&info_hash_key(info_hash))
     }
 
     fn set(&mut self, info_hash: &str, levels: Vec<FilePriority>) {
-        self.torrents
-            .insert(info_hash.trim().to_ascii_lowercase(), levels);
+        self.torrents.insert(info_hash_key(info_hash), levels);
     }
 
     fn remove(&mut self, info_hash: &str) -> bool {
-        self.torrents
-            .remove(&info_hash.trim().to_ascii_lowercase())
-            .is_some()
+        self.torrents.remove(&info_hash_key(info_hash)).is_some()
+    }
+}
+
+fn info_hash_key(info_hash: &str) -> String {
+    info_hash.trim().to_ascii_lowercase()
+}
+
+/// Saved upload total for one torrent, keyed by its lower-case info hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedTorrentStats {
+    #[serde(default)]
+    uploaded_bytes: u64,
+}
+
+/// Per-torrent transfer totals saved across engine and app sessions.
+///
+/// The engine reports uploaded bytes only while a torrent is live, and it
+/// starts that counter at zero again for every new live session: pause and
+/// resume, an engine restart, a VPN gate cycle, app relaunch and an app update.
+/// OxidBit records the growth of the engine counter here so the uploaded total
+/// and share ratio of a torrent do not go back to zero.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TorrentStatsStore {
+    #[serde(default)]
+    torrents: BTreeMap<String, SavedTorrentStats>,
+}
+
+impl TorrentStatsStore {
+    fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn to_json(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec_pretty(self).map_err(|e| e.to_string())
+    }
+
+    fn get(&self, info_hash: &str) -> Option<&SavedTorrentStats> {
+        self.torrents.get(&info_hash_key(info_hash))
+    }
+
+    /// Total uploaded bytes for one torrent across all sessions.
+    fn uploaded_bytes(&self, info_hash: &str) -> u64 {
+        self.get(info_hash)
+            .map(|entry| entry.uploaded_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Add `delta` uploaded bytes to one torrent. Returns true when the total changed.
+    fn add_uploaded(&mut self, info_hash: &str, delta: u64) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let entry = self.torrents.entry(info_hash_key(info_hash)).or_default();
+        entry.uploaded_bytes = entry.uploaded_bytes.saturating_add(delta);
+        true
+    }
+
+    fn remove(&mut self, info_hash: &str) -> bool {
+        self.torrents.remove(&info_hash_key(info_hash)).is_some()
+    }
+}
+
+/// Add the growth of each torrent's engine upload counter to the saved total.
+/// The engine reports uploaded bytes only for a live torrent and starts at
+/// zero for each new live session, so a raw count below the last one seen
+/// marks a new session and counts from zero. Torrents that are no longer in
+/// the snapshot are dropped from `seen`. Returns true when a saved total changed.
+fn record_upload_growth(
+    store: &mut TorrentStatsStore,
+    seen: &mut HashMap<String, u64>,
+    torrents: &[TorrentView],
+) -> bool {
+    let mut changed = false;
+    let mut live: HashSet<String> = HashSet::with_capacity(torrents.len());
+    for t in torrents {
+        let key = info_hash_key(&t.info_hash);
+        let raw = t.uploaded_bytes;
+        let previous = seen.get(&key).copied().unwrap_or(0);
+        let delta = if raw >= previous { raw - previous } else { raw };
+        seen.insert(key.clone(), raw);
+        live.insert(key.clone());
+        changed |= store.add_uploaded(&key, delta);
+    }
+    seen.retain(|key, _| live.contains(key));
+    changed
+}
+
+/// Show each torrent's saved uploaded total and the share ratio computed from
+/// it instead of the engine's session-only counter.
+fn apply_saved_upload_totals(torrents: &mut [TorrentUi], store: &TorrentStatsStore) {
+    for t in torrents {
+        let uploaded = store.uploaded_bytes(&t.info_hash);
+        t.uploaded_bytes = uploaded;
+        t.ratio = if t.downloaded_bytes > 0 {
+            uploaded as f64 / t.downloaded_bytes as f64
+        } else {
+            0.0
+        };
     }
 }
 
@@ -868,6 +969,13 @@ pub struct Backend {
     trackers_path: PathBuf,
     file_priorities_path: PathBuf,
     file_priorities: FilePriorityStore,
+    torrent_stats_path: PathBuf,
+    torrent_stats: TorrentStatsStore,
+    torrent_stats_dirty: bool,
+    last_torrent_stats_save: Option<Instant>,
+    /// Last raw engine upload counter seen for each torrent in the current
+    /// live spell, keyed by lower-case info hash.
+    uploaded_seen: HashMap<String, u64>,
     settings: PersistedSettings,
     settings_rev: u64,
 
@@ -968,6 +1076,8 @@ impl Backend {
             .unwrap_or_else(TrackerManager::new);
         let file_priorities_path = trackers_path.with_file_name("file-priorities.json");
         let file_priorities = FilePriorityStore::load(&file_priorities_path);
+        let torrent_stats_path = trackers_path.with_file_name("torrent-stats.json");
+        let torrent_stats = TorrentStatsStore::load(&torrent_stats_path);
 
         let mut pending = Vec::new();
         for raw in &settings.pending_inputs {
@@ -1040,6 +1150,11 @@ impl Backend {
             trackers_path,
             file_priorities_path,
             file_priorities,
+            torrent_stats_path,
+            torrent_stats,
+            torrent_stats_dirty: false,
+            last_torrent_stats_save: None,
+            uploaded_seen: HashMap::new(),
             settings,
             settings_rev,
             pending,
@@ -1312,6 +1427,77 @@ impl Backend {
         }
     }
 
+    fn persist_torrent_stats(&mut self) {
+        self.torrent_stats_dirty = false;
+        self.last_torrent_stats_save = Some(Instant::now());
+        match self.torrent_stats.to_json() {
+            Ok(bytes) => {
+                self.persistence
+                    .write(self.torrent_stats_path.clone(), "torrent stats", bytes)
+            }
+            Err(err) => {
+                crate::log::write(
+                    "error",
+                    "persistence",
+                    &format!("Could not encode torrent stats: {err}"),
+                );
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Could not save torrent stats: {err}"),
+                );
+            }
+        }
+    }
+
+    /// Add the growth of the engine upload counters to the saved per-torrent
+    /// totals. Disk saves are throttled while uploads are active.
+    fn absorb_upload_growth(&mut self, torrents: &[TorrentView]) {
+        let changed = record_upload_growth(
+            &mut self.torrent_stats,
+            &mut self.uploaded_seen,
+            torrents,
+        );
+        self.finish_upload_absorb(changed);
+    }
+
+    /// Same as `absorb_upload_growth`, using the current engine snapshot.
+    fn absorb_engine_uploads(&mut self) {
+        let changed = record_upload_growth(
+            &mut self.torrent_stats,
+            &mut self.uploaded_seen,
+            &self.engine_snapshot.torrents,
+        );
+        self.finish_upload_absorb(changed);
+    }
+
+    fn finish_upload_absorb(&mut self, changed: bool) {
+        if !changed {
+            return;
+        }
+        self.torrent_stats_dirty = true;
+        if self
+            .last_torrent_stats_save
+            .is_none_or(|at| at.elapsed() >= TORRENT_STATS_SAVE_INTERVAL)
+        {
+            self.persist_torrent_stats();
+        }
+    }
+
+    /// Save any upload growth right now, before an action resets or replaces
+    /// the engine's live upload counters.
+    async fn flush_upload_growth(&mut self) {
+        if self.torrent.is_running() {
+            if let Ok(snapshot) =
+                timeout(Duration::from_secs(2), self.torrent.snapshot_summary()).await
+            {
+                self.absorb_upload_growth(&snapshot.torrents);
+            }
+        }
+        if self.torrent_stats_dirty {
+            self.persist_torrent_stats();
+        }
+    }
+
     /// Wait for queued background state writes to reach disk.
     fn flush_persistence(&self) {
         self.persistence.flush();
@@ -1442,6 +1628,7 @@ impl Backend {
             match timeout(Duration::from_secs(2), self.torrent.snapshot()).await {
                 Ok(snapshot) => {
                     self.engine_snapshot = snapshot;
+                    self.absorb_engine_uploads();
                     self.library = self.engine_snapshot.torrents.clone();
                     self.last_detail_refresh = now;
                     self.pending_full_snapshot = false;
@@ -1475,6 +1662,7 @@ impl Backend {
             let old = std::mem::take(&mut self.engine_snapshot.torrents);
             self.engine_snapshot.session = summary.session;
             self.engine_snapshot.torrents = merge_summary_torrents(summary.torrents, old);
+            self.absorb_engine_uploads();
         }
     }
 
@@ -1532,6 +1720,8 @@ impl Backend {
                         "Torrent engine started behind the VPN gate"
                     },
                 );
+                // A new engine session starts every upload counter at zero.
+                self.uploaded_seen.clear();
                 self.refresh_engine_view_full().await;
                 self.apply_cancel_hashes().await;
                 self.apply_saved_file_priorities().await;
@@ -1577,6 +1767,10 @@ impl Backend {
         self.reset_add_tasks();
         if self.torrent.is_running() {
             if let Ok(snapshot) = timeout(Duration::from_secs(2), self.torrent.snapshot()).await {
+                self.absorb_upload_growth(&snapshot.torrents);
+                if self.torrent_stats_dirty {
+                    self.persist_torrent_stats();
+                }
                 self.library = snapshot.torrents;
                 self.settings.total_downloaded_base = self
                     .settings
@@ -1605,6 +1799,7 @@ impl Backend {
             }
         }
         self.manager_gen = self.manager_gen.wrapping_add(1).max(1);
+        self.uploaded_seen.clear();
         self.torrent = TorrentManager::new(engine_config(&self.settings, &self.blocklists));
         self.engine_snapshot = stopped_snapshot(&self.settings);
         self.pending_full_snapshot = false;
@@ -1618,6 +1813,7 @@ impl Backend {
         } else {
             self.reset_add_tasks();
             self.manager_gen = self.manager_gen.wrapping_add(1).max(1);
+            self.uploaded_seen.clear();
             self.torrent = TorrentManager::new(engine_config(&self.settings, &self.blocklists));
             self.engine_snapshot = stopped_snapshot(&self.settings);
             self.pending_full_snapshot = false;
@@ -1829,6 +2025,9 @@ impl Backend {
             self.refresh_engine_view().await;
             return;
         }
+        // The engine drops a torrent's live upload counter when it pauses, so
+        // save the latest count first.
+        self.flush_upload_growth().await;
         let mut first_error = None;
         for &id in ids {
             if let Err(err) = self.torrent.pause(id).await {
@@ -1946,12 +2145,15 @@ impl Backend {
         let mut removed = 0usize;
         let mut first_error = None;
         let mut priorities_changed = false;
+        let mut stats_changed = false;
         for &id in ids {
             match self.torrent.remove(id, delete_files).await {
                 Ok(()) => {
                     self.library.retain(|t| t.id != id);
                     if let Some(hash) = hashes.get(&id) {
                         priorities_changed |= self.file_priorities.remove(hash);
+                        stats_changed |= self.torrent_stats.remove(hash);
+                        self.uploaded_seen.remove(&info_hash_key(hash));
                     }
                     removed += 1;
                 }
@@ -1964,6 +2166,9 @@ impl Backend {
         }
         if priorities_changed {
             self.persist_file_priorities();
+        }
+        if stats_changed {
+            self.persist_torrent_stats();
         }
         if let Some(err) = first_error {
             let failed = ids.len().saturating_sub(removed);
@@ -2201,11 +2406,14 @@ impl Backend {
                             "The torrent engine is not running. Reconnect the VPN or wait for it to start."
                         },
                     );
-                } else if let Err(err) = self.torrent.pause_all().await {
-                    self.notice(
-                        NoticeLevel::Error,
-                        format!("Could not pause torrents: {err}"),
-                    );
+                } else {
+                    self.flush_upload_growth().await;
+                    if let Err(err) = self.torrent.pause_all().await {
+                        self.notice(
+                            NoticeLevel::Error,
+                            format!("Could not pause torrents: {err}"),
+                        );
+                    }
                 }
                 self.refresh_engine_view().await;
             }
@@ -3118,6 +3326,12 @@ impl Backend {
     /// If the engine is stopped or being replaced, keep the hash and delete the
     /// torrent after the next engine start restores the saved session.
     async fn discard_added_torrent(&mut self, info_hash: &str) {
+        // A cancelled add is removed like any other torrent: it must not keep
+        // saved upload totals for a later re-add of the same torrent.
+        if self.torrent_stats.remove(info_hash) {
+            self.persist_torrent_stats();
+        }
+        self.uploaded_seen.remove(&info_hash_key(info_hash));
         if self.torrent.is_running() {
             if let Some(id) = self.torrent.info_hash_to_id(info_hash) {
                 match self.torrent.remove(id, false).await {
@@ -3156,12 +3370,17 @@ impl Backend {
         }
         let hashes = std::mem::take(&mut self.cancel_hashes);
         let mut changed = false;
+        let mut stats_changed = false;
         for hash in hashes {
             let Some(id) = self.torrent.info_hash_to_id(&hash) else {
                 continue;
             };
             match self.torrent.remove(id, false).await {
-                Ok(()) => changed = true,
+                Ok(()) => {
+                    changed = true;
+                    stats_changed |= self.torrent_stats.remove(&hash);
+                    self.uploaded_seen.remove(&info_hash_key(&hash));
+                }
                 Err(err) => {
                     self.notice(
                         NoticeLevel::Warning,
@@ -3173,6 +3392,9 @@ impl Backend {
                     self.cancel_hashes.push(hash);
                 }
             }
+        }
+        if stats_changed {
+            self.persist_torrent_stats();
         }
         if changed {
             self.refresh_engine_view().await;
@@ -3800,11 +4022,25 @@ impl Backend {
             return;
         }
         let mut removed = 0usize;
+        let mut stats_changed = false;
         for id in finished {
+            let hash = self
+                .engine_snapshot
+                .torrents
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.info_hash.clone());
             if self.torrent.remove(id, false).await.is_ok() {
                 self.library.retain(|t| t.id != id);
+                if let Some(hash) = hash {
+                    stats_changed |= self.torrent_stats.remove(&hash);
+                    self.uploaded_seen.remove(&info_hash_key(&hash));
+                }
                 removed += 1;
             }
+        }
+        if stats_changed {
+            self.persist_torrent_stats();
         }
         if removed > 0 {
             self.notice(
@@ -4046,6 +4282,7 @@ impl Backend {
     async fn graceful_shutdown(&mut self) {
         if self.torrent.is_running() {
             if let Ok(snapshot) = timeout(Duration::from_secs(2), self.torrent.snapshot()).await {
+                self.absorb_upload_growth(&snapshot.torrents);
                 self.library = snapshot.torrents;
                 self.settings.total_downloaded_base = self
                     .settings
@@ -4076,6 +4313,9 @@ impl Backend {
         }
         // Queue the newest in-memory state, then wait for all writes to finish.
         self.persist_file_priorities();
+        if self.torrent_stats_dirty {
+            self.persist_torrent_stats();
+        }
         self.persist_trackers();
         self.persistence.shutdown();
     }
@@ -4092,6 +4332,7 @@ impl Backend {
         } else {
             self.library.iter().cloned().map(held_view).collect()
         };
+        apply_saved_upload_totals(&mut torrents, &self.torrent_stats);
 
         let (down_bps, up_bps) = self.session_rates();
         let (session_dl, session_ul) = if running {
@@ -4998,6 +5239,11 @@ mod tests {
             trackers_path: root.join("trackers.json"),
             file_priorities_path: root.join("file-priorities.json"),
             file_priorities: FilePriorityStore::load(&root.join("file-priorities.json")),
+            torrent_stats_path: root.join("torrent-stats.json"),
+            torrent_stats: TorrentStatsStore::load(&root.join("torrent-stats.json")),
+            torrent_stats_dirty: false,
+            last_torrent_stats_save: None,
+            uploaded_seen: HashMap::new(),
             settings,
             settings_rev: 1,
             pending: Vec::new(),
@@ -5619,6 +5865,287 @@ mod tests {
         let merged = merge_summary_torrents(vec![replacement], vec![merged[0].clone()]);
         assert!(merged[0].files.is_empty());
         assert!(merged[0].peers_detail.is_empty());
+    }
+
+    #[test]
+    fn torrent_stats_store_round_trips_and_accumulates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torrent-stats.json");
+        let mut store = TorrentStatsStore::load(&path);
+        assert!(store.get("AAbbCC").is_none());
+        assert!(!store.add_uploaded("AAbbCC", 0));
+        assert!(store.add_uploaded("AAbbCC", 1_000));
+        assert!(store.add_uploaded("aabbcc", 250));
+        assert_eq!(store.uploaded_bytes("aabbcc"), 1_250);
+        assert_eq!(store.get("AABBCC").map(|e| e.uploaded_bytes), Some(1_250));
+        assert_eq!(store.uploaded_bytes("missing"), 0);
+
+        std::fs::write(&path, store.to_json().unwrap()).unwrap();
+        let mut loaded = TorrentStatsStore::load(&path);
+        assert_eq!(loaded.uploaded_bytes("AABBCC"), 1_250);
+        assert!(loaded.remove("AABBCC"));
+        assert!(!loaded.remove("aabbcc"));
+        assert_eq!(loaded.uploaded_bytes("aabbcc"), 0);
+
+        // A corrupt store loads as empty instead of blocking startup.
+        std::fs::write(&path, b"{ broken").unwrap();
+        assert_eq!(TorrentStatsStore::load(&path).uploaded_bytes("aabbcc"), 0);
+    }
+
+    #[test]
+    fn upload_growth_counts_new_live_sessions() {
+        let mut store = TorrentStatsStore::default();
+        let mut seen = HashMap::new();
+        let mut view = sample_view(TorrentState::Seeding, 1.0);
+        view.info_hash = "AaBb".into();
+        view.uploaded_bytes = 100;
+        assert!(record_upload_growth(
+            &mut store,
+            &mut seen,
+            std::slice::from_ref(&view)
+        ));
+        assert_eq!(store.uploaded_bytes("aabb"), 100);
+
+        // Growth inside one live session adds only the difference.
+        view.uploaded_bytes = 350;
+        assert!(record_upload_growth(
+            &mut store,
+            &mut seen,
+            std::slice::from_ref(&view)
+        ));
+        assert_eq!(store.uploaded_bytes("aabb"), 350);
+        assert!(!record_upload_growth(
+            &mut store,
+            &mut seen,
+            std::slice::from_ref(&view)
+        ));
+
+        // A pause or engine restart reports zero, then a new live spell starts
+        // at zero again. The saved total must not go down or count twice.
+        view.uploaded_bytes = 0;
+        assert!(!record_upload_growth(
+            &mut store,
+            &mut seen,
+            std::slice::from_ref(&view)
+        ));
+        assert_eq!(store.uploaded_bytes("aabb"), 350);
+        assert_eq!(seen.get("aabb"), Some(&0));
+        view.uploaded_bytes = 40;
+        assert!(record_upload_growth(
+            &mut store,
+            &mut seen,
+            std::slice::from_ref(&view)
+        ));
+        assert_eq!(store.uploaded_bytes("aabb"), 390);
+
+        // A smaller count than the last seen one is also a new spell.
+        view.uploaded_bytes = 30;
+        assert!(record_upload_growth(
+            &mut store,
+            &mut seen,
+            std::slice::from_ref(&view)
+        ));
+        assert_eq!(store.uploaded_bytes("aabb"), 420);
+
+        // A torrent that is no longer in the snapshot leaves the seen map and
+        // keeps its saved total.
+        assert!(!record_upload_growth(&mut store, &mut seen, &[]));
+        assert!(seen.is_empty());
+        assert_eq!(store.uploaded_bytes("aabb"), 420);
+    }
+
+    #[test]
+    fn model_shows_saved_upload_total_and_ratio() {
+        let root = tempfile::tempdir().unwrap();
+        let stopped = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("downloads"),
+            state_dir: root.path().join("state"),
+            ..Default::default()
+        });
+        let mut backend = test_backend(root.path(), stopped);
+        let mut view = sample_view(TorrentState::Seeding, 1.0);
+        view.info_hash = "AaBbCc".into();
+        view.downloaded_bytes = 2_000;
+        view.uploaded_bytes = 50;
+        view.ratio = 0.025;
+        assert!(backend.torrent_stats.add_uploaded(&view.info_hash, 6_000));
+        backend.library = vec![view];
+        let model = backend.build_model();
+        let t = &model.torrents[0];
+        assert_eq!(t.uploaded_bytes, 6_000);
+        assert!((t.ratio - 3.0).abs() < 1e-9, "ratio was {}", t.ratio);
+        assert_eq!(t.downloaded_bytes, 2_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_upload_total_survives_restart_and_clears_on_remove() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        let added = manager
+            .add(
+                AddSource::TorrentBytes(minimal_torrent("stats-test")),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut backend = test_backend(root.path(), manager.clone());
+        backend.refresh_engine_view().await;
+        let view = backend
+            .engine_snapshot
+            .torrents
+            .iter()
+            .find(|t| t.id == added.id)
+            .unwrap()
+            .clone();
+        assert_eq!(view.uploaded_bytes, 0, "new engine counter starts at zero");
+
+        // Count uploads for this torrent, as the live refresh does while seeding.
+        backend.absorb_upload_growth(&[TorrentView {
+            uploaded_bytes: 3_000,
+            ..view.clone()
+        }]);
+        backend.flush_persistence();
+        let saved = TorrentStatsStore::load(&backend.torrent_stats_path);
+        assert_eq!(saved.uploaded_bytes(&added.info_hash), 3_000);
+        let model = backend.build_model();
+        let t = model.torrents.iter().find(|t| t.id == added.id).unwrap();
+        assert_eq!(t.uploaded_bytes, 3_000);
+
+        // App restart: a fresh engine and a fresh backend load the saved total,
+        // and the engine's zero counter does not overwrite it.
+        manager.stop().await;
+        manager.start().await.unwrap();
+        let mut restarted = test_backend(root.path(), manager.clone());
+        restarted.refresh_engine_view().await;
+        let raw = restarted
+            .engine_snapshot
+            .torrents
+            .iter()
+            .find(|t| t.id == added.id)
+            .unwrap()
+            .clone();
+        assert_eq!(raw.uploaded_bytes, 0);
+        let model = restarted.build_model();
+        let t = model.torrents.iter().find(|t| t.id == added.id).unwrap();
+        assert_eq!(t.uploaded_bytes, 3_000, "saved total must survive a restart");
+
+        // New uploads after the restart add to the saved total.
+        restarted.absorb_upload_growth(&[TorrentView {
+            uploaded_bytes: 500,
+            ..raw.clone()
+        }]);
+        let model = restarted.build_model();
+        let t = model.torrents.iter().find(|t| t.id == added.id).unwrap();
+        assert_eq!(t.uploaded_bytes, 3_500);
+
+        // A snapshot with the engine's zero counter never lowers the total.
+        restarted.refresh_engine_view().await;
+        let model = restarted.build_model();
+        let t = model.torrents.iter().find(|t| t.id == added.id).unwrap();
+        assert_eq!(t.uploaded_bytes, 3_500);
+
+        // Removing the torrent clears its saved total.
+        restarted
+            .handle_ui(UiAction::Remove {
+                id: added.id,
+                delete_files: false,
+            })
+            .await;
+        restarted.flush_persistence();
+        let saved = TorrentStatsStore::load(&restarted.torrent_stats_path);
+        assert!(saved.get(&added.info_hash).is_none());
+        assert_eq!(saved.uploaded_bytes(&added.info_hash), 0);
+        assert!(restarted.build_model().torrents.is_empty());
+        manager.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_finished_and_cancelled_adds_remove_saved_totals() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("downloads")).unwrap();
+        std::fs::write(root.path().join("downloads/done.bin"), [0u8; 4]).unwrap();
+        // A one-piece 4-byte torrent whose piece hash matches done.bin, so the
+        // engine finishes checking it and marks it complete at once.
+        let mut torrent =
+            b"d4:infod6:lengthi4e4:name8:done.bin12:piece lengthi16384e6:pieces20:".to_vec();
+        torrent.extend_from_slice(&[
+            0x90, 0x69, 0xca, 0x78, 0xe7, 0x45, 0x0a, 0x28, 0x51, 0x73, 0x43, 0x1b, 0x3e, 0x52,
+            0xc5, 0xc2, 0x52, 0x99, 0xe4, 0x73,
+        ]);
+        torrent.extend_from_slice(b"ee");
+        let manager = test_manager(root.path()).await;
+        let done = manager
+            .add(AddSource::TorrentBytes(torrent), AddOptions::default())
+            .await
+            .unwrap();
+        let mut backend = test_backend(root.path(), manager.clone());
+        let mut last_state = None;
+        for _ in 0..200 {
+            let snap = manager.snapshot().await;
+            last_state = snap.torrents.iter().find(|t| t.id == done.id).map(|t| t.state);
+            if matches!(
+                last_state,
+                Some(TorrentState::Seeding | TorrentState::Completed | TorrentState::Paused)
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            last_state,
+            Some(TorrentState::Seeding),
+            "test torrent did not finish checking"
+        );
+        manager.pause(done.id).await.unwrap();
+        backend.refresh_engine_view().await;
+        let view = backend
+            .engine_snapshot
+            .torrents
+            .iter()
+            .find(|t| t.id == done.id)
+            .unwrap()
+            .clone();
+        assert_eq!(view.state, TorrentState::Completed);
+        assert!(backend.torrent_stats.add_uploaded(&view.info_hash, 777));
+        backend.persist_torrent_stats();
+        backend.flush_persistence();
+
+        backend.handle_ui(UiAction::ClearFinished).await;
+        backend.flush_persistence();
+        let saved = TorrentStatsStore::load(&backend.torrent_stats_path);
+        assert!(saved.get(&view.info_hash).is_none());
+        assert!(backend.build_model().torrents.is_empty());
+
+        // Cancelling a just-added torrent also clears its saved upload total.
+        let cancelled = manager
+            .add(
+                AddSource::TorrentBytes(minimal_torrent("cancel-stats")),
+                AddOptions::default(),
+            )
+            .await
+            .unwrap();
+        backend.refresh_engine_view().await;
+        assert!(backend.torrent_stats.add_uploaded(&cancelled.info_hash, 1_234));
+        backend
+            .uploaded_seen
+            .insert(info_hash_key(&cancelled.info_hash), 99);
+        backend.discard_added_torrent(&cancelled.info_hash).await;
+        backend.flush_persistence();
+        let saved = TorrentStatsStore::load(&backend.torrent_stats_path);
+        assert!(saved.get(&cancelled.info_hash).is_none());
+        assert!(
+            !backend
+                .uploaded_seen
+                .contains_key(&info_hash_key(&cancelled.info_hash))
+        );
+        assert!(
+            backend
+                .build_model()
+                .torrents
+                .iter()
+                .all(|t| t.id != cancelled.id)
+        );
+        manager.stop().await;
     }
 
     #[test]
