@@ -2714,6 +2714,14 @@ impl Backend {
             UiAction::SaveSettings(draft) => {
                 self.save_settings_from_ui(draft).await;
             }
+            UiAction::SetHealthColumn(enabled) => {
+                if self.settings.show_health_column != enabled {
+                    self.settings.show_health_column = enabled;
+                    self.settings_rev = self.settings_rev.wrapping_add(1).max(1);
+                    self.settings.settings_rev = self.settings_rev;
+                    self.save_settings_now();
+                }
+            }
             UiAction::PickDownloadDir => {
                 self.spawn_pick_download_dir();
             }
@@ -6146,6 +6154,37 @@ mod tests {
                 .all(|t| t.id != cancelled.id)
         );
         manager.stop().await;
+    }
+
+    #[tokio::test]
+    async fn set_health_column_saves_setting_without_engine_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let stopped = TorrentManager::new(TorrentConfig {
+            download_dir: root.path().join("downloads"),
+            state_dir: root.path().join("state"),
+            ..Default::default()
+        });
+        let mut backend = test_backend(root.path(), stopped);
+        assert!(!backend.settings.show_health_column);
+        assert!(!backend.build_model().settings.show_health_column);
+        let rev = backend.settings_rev;
+
+        backend.handle_ui(UiAction::SetHealthColumn(true)).await;
+        assert!(backend.settings.show_health_column);
+        assert_eq!(backend.settings_rev, rev + 1);
+        assert_eq!(backend.settings.settings_rev, rev + 1);
+        assert_eq!(backend.manager_gen, 1, "column choice must not restart the engine");
+        assert!(backend.build_model().settings.show_health_column);
+        assert!(PersistedSettings::load(&backend.settings_path).show_health_column);
+
+        // Choosing the same value again does not bump the revision or save again.
+        backend.handle_ui(UiAction::SetHealthColumn(true)).await;
+        assert_eq!(backend.settings_rev, rev + 1);
+
+        backend.handle_ui(UiAction::SetHealthColumn(false)).await;
+        assert_eq!(backend.settings_rev, rev + 2);
+        assert!(!backend.build_model().settings.show_health_column);
+        assert!(!PersistedSettings::load(&backend.settings_path).show_health_column);
     }
 
     #[test]

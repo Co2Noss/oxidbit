@@ -386,6 +386,8 @@ pub struct OxidBitApp {
     actions: Vec<UiAction>,
     view: View,
     transfers: TransfersState,
+    /// Settings revision last applied to `transfers.show_health_column`.
+    health_column_rev: Option<u64>,
     peerblock: PeerBlockState,
     trackers: TrackersState,
     settings: SettingsState,
@@ -409,6 +411,7 @@ impl OxidBitApp {
             actions: Vec::new(),
             view: View::Transfers,
             transfers: TransfersState::default(),
+            health_column_rev: None,
             peerblock: PeerBlockState::default(),
             trackers: TrackersState::default(),
             settings,
@@ -421,6 +424,7 @@ impl OxidBitApp {
             close_requested: false,
             ctx: cc.egui_ctx.clone(),
         };
+        app.sync_health_column_from_model();
         if let Ok(demo_view) = std::env::var("OXIDBIT_DEMO_VIEW") {
             app.set_view_by_name(&demo_view);
         }
@@ -430,7 +434,18 @@ impl OxidBitApp {
     /// Replace the UI snapshot pushed by the backend.
     pub fn set_model(&mut self, model: Arc<UiModel>) {
         self.model = model;
+        self.sync_health_column_from_model();
         self.ctx.request_repaint();
+    }
+
+    /// Apply the saved Torrent Health column choice when the backend settings
+    /// changed. Between a click and the echoing model, the local toggle stays.
+    fn sync_health_column_from_model(&mut self) {
+        if self.health_column_rev == Some(self.model.settings_rev) {
+            return;
+        }
+        self.health_column_rev = Some(self.model.settings_rev);
+        self.transfers.show_health_column = self.model.settings.show_health_column;
     }
 
     /// Drain actions produced by user interaction.
@@ -3022,6 +3037,7 @@ mod tests {
             actions: Vec::new(),
             view: View::Transfers,
             transfers: TransfersState::default(),
+            health_column_rev: None,
             peerblock: PeerBlockState::default(),
             trackers: TrackersState::default(),
             add_modal_open: false,
@@ -4325,6 +4341,12 @@ mod tests {
             state.show_health_column,
             "clicking the menu item must turn on the Torrent Health column"
         );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::SetHealthColumn(true))),
+            "turning on the column must save the choice in the settings"
+        );
     }
 
     #[test]
@@ -4377,6 +4399,42 @@ mod tests {
             !state.show_health_column,
             "the header context menu must turn off the Torrent Health column"
         );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, UiAction::SetHealthColumn(false))),
+            "turning off the column must save the choice in the settings"
+        );
+    }
+
+    #[test]
+    fn health_column_setting_syncs_from_model_and_keeps_local_toggle() {
+        let mut model = toolbar_test_model();
+        model.settings_rev = 3;
+        model.settings.show_health_column = true;
+        let mut app = test_app(model);
+
+        // The first model applies the saved column choice.
+        app.set_model(app.model.clone());
+        assert!(app.transfers.show_health_column);
+
+        // A local toggle stays until a model with a new settings revision arrives.
+        app.transfers.show_health_column = false;
+        app.set_model(app.model.clone());
+        assert!(!app.transfers.show_health_column);
+
+        // The backend echo keeps the chosen value and a later change is applied.
+        let mut echoed = (*app.model).clone();
+        echoed.settings_rev = 4;
+        echoed.settings.show_health_column = false;
+        app.set_model(Arc::new(echoed));
+        assert!(!app.transfers.show_health_column);
+
+        let mut turned_on = (*app.model).clone();
+        turned_on.settings_rev = 5;
+        turned_on.settings.show_health_column = true;
+        app.set_model(Arc::new(turned_on));
+        assert!(app.transfers.show_health_column);
     }
 
     fn sidebar_test_rect() -> Rect {

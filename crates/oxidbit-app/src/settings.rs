@@ -119,6 +119,9 @@ pub struct PersistedSettings {
     /// Show the external IP in the bottom-right status bar. On by default.
     #[serde(default = "default_true")]
     pub show_external_ip: bool,
+    /// Show the Torrent Health column in the transfers table. Off by default.
+    #[serde(default)]
+    pub show_health_column: bool,
     pub start_minimized: bool,
     pub vpn_mode: VpnModeSetting,
     pub baseline_direct_ip: Option<IpAddr>,
@@ -144,6 +147,7 @@ impl Default for PersistedSettings {
             peer_encryption: PeerEncryptionSetting::On,
             peerblock_enabled: true,
             show_external_ip: true,
+            show_health_column: false,
             start_minimized: false,
             vpn_mode: VpnModeSetting::Direct,
             baseline_direct_ip: None,
@@ -306,6 +310,7 @@ impl PersistedSettings {
             start_minimized: self.start_minimized,
             magnet_handler_registered: magnet_registered,
             show_external_ip: self.show_external_ip,
+            show_health_column: self.show_health_column,
         }
     }
 
@@ -348,8 +353,9 @@ impl PersistedSettings {
         self.tracker_refresh_hours = ui.tracker_refresh_hours;
         self.peer_encryption = PeerEncryptionSetting::from_ui(ui.peer_encryption);
         self.start_minimized = ui.start_minimized;
-        // UI-only option: no engine restart.
+        // UI-only options: no engine restart.
         self.show_external_ip = ui.show_external_ip;
+        self.show_health_column = ui.show_health_column;
         Ok(engine_changed)
     }
 
@@ -485,6 +491,29 @@ mod tests {
         let back: PersistedSettings = serde_json::from_str(&json).unwrap();
         assert!(!back.show_external_ip);
         assert!(PersistedSettings::default().show_external_ip);
+    }
+
+    #[test]
+    fn health_column_setting_defaults_off_and_round_trips() {
+        let old: PersistedSettings = serde_json::from_str(r#"{"listen_port": 51515}"#).unwrap();
+        assert!(!old.show_health_column);
+        let on: PersistedSettings =
+            serde_json::from_str(r#"{"show_health_column": true}"#).unwrap();
+        assert!(on.show_health_column);
+        assert!(on.to_settings_ui(false).show_health_column);
+
+        // Saving settings copies the column choice and does not restart the engine.
+        let mut s = PersistedSettings::default();
+        let mut ui = s.to_settings_ui(false);
+        assert!(!ui.show_health_column);
+        ui.show_health_column = true;
+        assert!(!s.apply_settings_ui(&ui).unwrap());
+        assert!(s.show_health_column);
+        assert!(s.to_settings_ui(false).show_health_column);
+        let back: PersistedSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.show_health_column);
+        assert!(!PersistedSettings::default().show_health_column);
     }
 
     #[test]

@@ -213,6 +213,8 @@ pub struct SettingsUi {
     pub magnet_handler_registered: bool,
     /// Show the external IP in the bottom-right status bar.
     pub show_external_ip: bool,
+    /// Show the Torrent Health column in the transfers table.
+    pub show_health_column: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -600,6 +602,8 @@ pub enum UiAction {
     ImportBlocklistFile,
     TestBlocklistIp { ip: String },
     SaveSettings(SettingsUi),
+    /// Save the Torrent Health column choice from the Columns menu.
+    SetHealthColumn(bool),
     PickDownloadDir,
     OpenPath(String),
     OpenUrl(String),

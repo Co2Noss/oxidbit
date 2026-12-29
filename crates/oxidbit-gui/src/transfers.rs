@@ -225,6 +225,8 @@ pub struct TransfersState {
     sort_asc: bool,
     /// Optional Torrent Health column in the transfers table. Off by default;
     /// toggled from the toolbar Columns menu or a right-click on the header.
+    /// The choice is saved in `SettingsUi::show_health_column` and synced back
+    /// from the model when the backend settings revision changes.
     pub(crate) show_health_column: bool,
     pub(crate) detail_tab: DetailTab,
     /// Peers-tab sort key. `None` keeps the engine's order.
@@ -568,7 +570,7 @@ pub(crate) fn toolbar(
                     columns_resp.rect,
                 );
             });
-            egui::Popup::menu(&columns_resp).show(|ui| column_menu(ui, state));
+            egui::Popup::menu(&columns_resp).show(|ui| column_menu(ui, state, actions));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 search_box(ui, &mut state.search);
@@ -929,7 +931,7 @@ fn health_tooltip(t: &TorrentUi) -> String {
     lines.join("\n")
 }
 
-fn column_menu(ui: &mut Ui, state: &mut TransfersState) {
+fn column_menu(ui: &mut Ui, state: &mut TransfersState, actions: &mut Vec<UiAction>) {
     ui.set_min_width(196.0);
     let icon = if state.show_health_column {
         Icon::Check
@@ -952,7 +954,9 @@ fn column_menu(ui: &mut Ui, state: &mut TransfersState) {
             .insert_temp(Id::unique("ox_test_column_menu_item_rect"), item.rect);
     });
     if item.clicked() {
-        state.show_health_column = !state.show_health_column;
+        let show = !state.show_health_column;
+        state.show_health_column = show;
+        actions.push(UiAction::SetHealthColumn(show));
         ui.close();
     }
 }
@@ -1233,7 +1237,7 @@ fn table_panel(
     // Header row.
     ui.painter().rect_filled(header_rect, CornerRadius::ZERO, PANEL);
     let cols = Columns::new(header_rect, state.show_health_column);
-    paint_table_header(ui, header_rect, &cols, state);
+    paint_table_header(ui, header_rect, &cols, state, actions);
     let line_y = header_rect.bottom() - 0.5;
     ui.painter().line_segment(
         [
@@ -1298,7 +1302,13 @@ fn table_panel(
     );
 }
 
-fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut TransfersState) {
+fn paint_table_header(
+    ui: &mut Ui,
+    rect: Rect,
+    cols: &Columns,
+    state: &mut TransfersState,
+    actions: &mut Vec<UiAction>,
+) {
     let mut entries: Vec<(&str, Rect, Align2, SortKey)> = vec![
         ("Name", cols.name, Align2::LEFT_CENTER, SortKey::Name),
         ("Size", cols.size, Align2::RIGHT_CENTER, SortKey::Size),
@@ -1392,7 +1402,7 @@ fn paint_table_header(ui: &mut Ui, rect: Rect, cols: &Columns, state: &mut Trans
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         // Right-click on any header cell opens the column chooser too.
-        resp.context_menu(|ui| column_menu(ui, state));
+        resp.context_menu(|ui| column_menu(ui, state, actions));
     }
     for r in [
         cols.name,

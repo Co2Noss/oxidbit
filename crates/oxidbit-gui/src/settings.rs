@@ -145,6 +145,9 @@ impl SettingsState {
             if new.show_external_ip != old.show_external_ip {
                 self.draft.show_external_ip = new.show_external_ip;
             }
+            if new.show_health_column != old.show_health_column {
+                self.draft.show_health_column = new.show_health_column;
+            }
             self.base = new.clone();
             self.rev = model.settings_rev;
         }
@@ -879,4 +882,37 @@ fn switch_row(ui: &mut Ui, width: f32, title: &str, desc: &str, value: &mut bool
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_column_change_syncs_into_the_settings_draft() {
+        let mut model = UiModel::default();
+        model.settings.download_dir = "C:/Downloads".to_owned();
+        model.settings.listen_port = 51413;
+        model.settings.show_external_ip = true;
+        model.settings.show_health_column = false;
+        model.settings_rev = 1;
+        let mut state = SettingsState::new(&model);
+        state.apply_model(&model);
+        assert!(!state.dirty());
+
+        // Toggling the column in the transfers table bumps the settings
+        // revision. The draft must take the new value so that opening Settings
+        // does not look dirty and Save Changes does not turn the column off.
+        model.settings_rev = 2;
+        model.settings.show_health_column = true;
+        state.apply_model(&model);
+        assert!(!state.dirty());
+        assert!(state.collect().unwrap().show_health_column);
+        let mut actions = Vec::new();
+        state.save(&mut actions);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::SaveSettings(s)] if s.show_health_column),
+            "unexpected actions: {actions:?}"
+        );
+    }
 }
