@@ -17,10 +17,10 @@
 ; updates while the old app is still exiting.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.1"
+  #define AppVersion "0.3.2"
 #endif
 #ifndef AppVersion4
-  #define AppVersion4 "0.3.1.0"
+  #define AppVersion4 "0.3.2.0"
 #endif
 
 #define AppName "OxidBit"
