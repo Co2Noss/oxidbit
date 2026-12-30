@@ -28,6 +28,10 @@
 //! a handler that belongs to another application. The Linux desktop entry uses
 //! `X-OxidBit-Owned=true` for the same reason.
 
+mod tray;
+
+pub use tray::{TrayIcon, TrayOptions};
+
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
@@ -1471,6 +1475,8 @@ fn has_running_oxidbit_window() -> bool {
 pub struct SingleInstance {
     queue: Arc<Mutex<VecDeque<String>>>,
     stop: Arc<AtomicBool>,
+    /// Set when a second launch asks this instance to show its window.
+    activation: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     _mutex: Option<NamedMutex>,
 }
@@ -1649,8 +1655,10 @@ impl SingleInstance {
     fn start_listener(listener: TcpListener, mutex: Option<NamedMutex>) -> io::Result<Self> {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let activation = Arc::new(AtomicBool::new(false));
         let thread_queue = Arc::clone(&queue);
         let thread_stop = Arc::clone(&stop);
+        let thread_activation = Arc::clone(&activation);
         let handle = thread::Builder::new()
             .name("oxidbit-single-instance".to_string())
             .spawn(move || {
@@ -1658,6 +1666,7 @@ impl SingleInstance {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
                             // Any second launch, with or without inputs, raises the window.
+                            thread_activation.store(true, Ordering::SeqCst);
                             request_activation();
                             handle_connection(stream, &thread_queue);
                         }
@@ -1673,6 +1682,7 @@ impl SingleInstance {
         Ok(Self {
             queue,
             stop,
+            activation,
             thread: Some(handle),
             _mutex: mutex,
         })
@@ -1683,9 +1693,16 @@ impl SingleInstance {
         Self {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             stop: Arc::new(AtomicBool::new(false)),
+            activation: Arc::new(AtomicBool::new(false)),
             thread: None,
             _mutex: mutex,
         }
+    }
+
+    /// True when another OxidBit launch asked this instance to show its main
+    /// window since the last call. Clears the request.
+    pub fn take_activation_request(&self) -> bool {
+        self.activation.swap(false, Ordering::SeqCst)
     }
 
     /// Drain magnet links forwarded by other OxidBit launches since the last poll.
@@ -2516,6 +2533,34 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(received, vec![link]);
+    }
+
+    #[test]
+    fn single_instance_reports_activation_requests_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral listener");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let primary =
+            SingleInstance::start_listener(listener, None).expect("start listener thread");
+        assert!(!primary.take_activation_request());
+
+        forward_to(addr, &[]).expect("forward second launch");
+        let mut activated = false;
+        for _ in 0..80 {
+            if primary.take_activation_request() {
+                activated = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            activated,
+            "a second launch must ask the primary window to show"
+        );
+        assert!(
+            !primary.take_activation_request(),
+            "an activation request is consumed once"
+        );
     }
 
     #[test]
