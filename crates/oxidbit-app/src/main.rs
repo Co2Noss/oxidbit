@@ -14,12 +14,12 @@ mod settings;
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use oxidbit_gui::{OxidBitApp, VpnModeUi};
-use oxidbit_platform::{InstanceRole, SingleInstance};
+use oxidbit_platform::{InstanceRole, SingleInstance, TrayIcon, TrayOptions};
 use oxidbit_vpn::check_gate;
 use tokio::sync::mpsc;
 
@@ -98,7 +98,7 @@ OPTIONS:\n\
                          Exit code 0 when the final state matches the mode: Direct\n\
                          needs gate open + engine running; VPN modes need closed + stopped.\n\
     --smoke-seconds=N    Duration of the headless run in seconds (3 to 600, default 10).\n\
-    --minimized          Start with the main window minimized.\n\
+    --minimized          Start minimized in the tray (Windows) or minimized (other systems).\n\
     -h, --help           Show this help.\n\
     -V, --version        Show the version.\n\
 \n\
@@ -314,6 +314,145 @@ fn run_smoke(cli: Cli, settings_path: &Path, trackers_path: &Path) -> ExitCode {
     }
 }
 
+/// Viewport actions chosen by the window shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellCommand {
+    Minimize,
+    Unminimize,
+    Hide,
+    Show,
+    Focus,
+    CancelClose,
+}
+
+fn apply_shell_commands(ctx: &egui::Context, commands: &[ShellCommand]) {
+    for command in commands {
+        let command = match command {
+            ShellCommand::Minimize => egui::ViewportCommand::Minimized(true),
+            ShellCommand::Unminimize => egui::ViewportCommand::Minimized(false),
+            ShellCommand::Hide => egui::ViewportCommand::Visible(false),
+            ShellCommand::Show => egui::ViewportCommand::Visible(true),
+            ShellCommand::Focus => egui::ViewportCommand::Focus,
+            ShellCommand::CancelClose => egui::ViewportCommand::CancelClose,
+        };
+        ctx.send_viewport_cmd(command);
+    }
+}
+
+/// Visibility state of the main window. With the tray icon, minimize and close
+/// hide the window in the notification area; without one, the old taskbar
+/// minimize and close-to-exit behavior stays.
+#[derive(Clone, Copy, Debug)]
+struct TrayWindowState {
+    tray: bool,
+    hidden: bool,
+    /// After Show, wait until the OS reports the window is no longer minimized
+    /// before a native minimize can hide it again.
+    awaiting_restore: bool,
+    prev_minimized: bool,
+    quit_requested: bool,
+}
+
+impl TrayWindowState {
+    fn new(tray: bool, start_hidden: bool) -> Self {
+        Self {
+            tray,
+            hidden: tray && start_hidden,
+            awaiting_restore: false,
+            prev_minimized: false,
+            quit_requested: false,
+        }
+    }
+
+    fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    fn request_quit(&mut self) {
+        self.quit_requested = true;
+    }
+
+    /// Title-bar Minimize: hide to the tray, or minimize normally without one.
+    fn minimize_requested(&mut self) -> Vec<ShellCommand> {
+        if self.tray {
+            self.hide_in_tray()
+        } else {
+            vec![ShellCommand::Minimize]
+        }
+    }
+
+    /// Hide the window in the tray without closing it.
+    fn hide_in_tray(&mut self) -> Vec<ShellCommand> {
+        if self.hidden {
+            return Vec::new();
+        }
+        self.hidden = true;
+        vec![ShellCommand::Hide]
+    }
+
+    /// Tray Show (left-click, double-click, Show menu item, or a second launch).
+    fn show_requested(&mut self) -> Vec<ShellCommand> {
+        if !self.tray {
+            return Vec::new();
+        }
+        self.hidden = false;
+        self.awaiting_restore = true;
+        self.prev_minimized = true;
+        vec![
+            ShellCommand::Unminimize,
+            ShellCommand::Show,
+            ShellCommand::Focus,
+        ]
+    }
+
+    /// Native minimize (taskbar button, Win+Down) hides to the tray once.
+    fn observe_minimized(&mut self, minimized: bool) -> Vec<ShellCommand> {
+        let mut commands = Vec::new();
+        if self.awaiting_restore {
+            if !minimized {
+                self.awaiting_restore = false;
+                self.prev_minimized = false;
+            }
+        } else if self.tray && !self.hidden && minimized && !self.prev_minimized {
+            commands = self.hide_in_tray();
+        }
+        self.prev_minimized = minimized;
+        commands
+    }
+
+    /// Close request from the title-bar Close button (`from_system` false) or
+    /// from Windows (Alt+F4, taskbar Close). Returns commands when the app
+    /// stays in the tray, or `None` when the app must shut down and exit. A
+    /// close that exits latches `quit_requested` so the shell keeps driving
+    /// the shutdown until the window closes.
+    fn close_requested(&mut self, exit: bool, from_system: bool) -> Option<Vec<ShellCommand>> {
+        if exit || !self.tray {
+            if !exit {
+                self.quit_requested = true;
+            }
+            return None;
+        }
+        let mut commands = Vec::new();
+        if from_system {
+            commands.push(ShellCommand::CancelClose);
+        }
+        commands.extend(self.hide_in_tray());
+        Some(commands)
+    }
+}
+
+fn tray_signal(
+    flag: Arc<AtomicBool>,
+    wake: Arc<OnceLock<egui::Context>>,
+) -> Box<dyn Fn() + Send + Sync> {
+    Box::new(move || {
+        flag.store(true, Ordering::SeqCst);
+        if let Some(ctx) = wake.get() {
+            ctx.request_repaint();
+        }
+    })
+}
+
 struct BackendApp {
     app: OxidBitApp,
     model_rx: tokio::sync::watch::Receiver<Arc<oxidbit_gui::UiModel>>,
@@ -323,6 +462,11 @@ struct BackendApp {
     shutdown_sent_at: Option<Instant>,
     started: bool,
     start_minimized: bool,
+    start_in_tray: bool,
+    tray: Option<TrayIcon>,
+    tray_show: Arc<AtomicBool>,
+    tray_exit: Arc<AtomicBool>,
+    shell: TrayWindowState,
 }
 
 impl BackendApp {
@@ -331,8 +475,13 @@ impl BackendApp {
         model_rx: tokio::sync::watch::Receiver<Arc<oxidbit_gui::UiModel>>,
         input_tx: mpsc::UnboundedSender<Input>,
         start_minimized: bool,
+        start_in_tray: bool,
+        tray: Option<TrayIcon>,
+        tray_show: Arc<AtomicBool>,
+        tray_exit: Arc<AtomicBool>,
     ) -> Self {
         let initial = model_rx.borrow().clone();
+        let shell = TrayWindowState::new(tray.is_some(), start_in_tray);
         Self {
             app: OxidBitApp::new(cc, initial),
             model_rx,
@@ -342,49 +491,111 @@ impl BackendApp {
             shutdown_sent_at: None,
             started: false,
             start_minimized,
+            start_in_tray,
+            tray,
+            tray_show,
+            tray_exit,
+            shell,
+        }
+    }
+
+    fn sync_model(&mut self) {
+        if self.model_rx.has_changed().unwrap_or(false) {
+            let model = self.model_rx.borrow_and_update().clone();
+            self.app.set_model(model);
+        }
+    }
+
+    /// Tell the backend to shut down, then close the window when it finishes.
+    fn drive_exit(&mut self, ctx: &egui::Context, close_requested: bool) {
+        if !self.shutting_down {
+            self.shutting_down = true;
+            self.shutdown_sent_at = Some(Instant::now());
+            let _ = self
+                .input_tx
+                .send(Input::Shutdown(self.shutdown_done.clone()));
+        }
+        let finished = self.shutdown_done.load(Ordering::SeqCst)
+            || self
+                .shutdown_sent_at
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(6));
+        if finished {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            if close_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
 }
 
 impl eframe::App for BackendApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    /// Runs before `ui` on visible frames and alone while the window is hidden
+    /// in the tray, so tray clicks and exit requests work while hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_model();
         if !self.started {
             self.started = true;
             if self.start_minimized {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                if self.start_in_tray {
+                    // eframe shows the window after painting its first frame;
+                    // this command runs after that show in the same pass, so a
+                    // tray start with --minimized stays hidden.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
+                    apply_shell_commands(ctx, &[ShellCommand::Minimize]);
+                }
             }
         }
-
-        if self.model_rx.has_changed().unwrap_or(false) {
-            let model = self.model_rx.borrow_and_update().clone();
-            self.app.set_model(model);
+        if self.tray.is_some() {
+            if self.tray_exit.swap(false, Ordering::SeqCst) {
+                self.shell.request_quit();
+            }
+            if self.tray_show.swap(false, Ordering::SeqCst) {
+                let commands = self.shell.show_requested();
+                apply_shell_commands(ctx, &commands);
+            }
         }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let commands = self.shell.observe_minimized(minimized);
+        apply_shell_commands(ctx, &commands);
 
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let exit = self.shell.quit_requested() || self.app.is_exit_requested();
+        if exit || self.shutting_down {
+            self.drive_exit(ctx, close_requested);
+        } else if close_requested {
+            if let Some(commands) = self.shell.close_requested(false, true) {
+                apply_shell_commands(ctx, &commands);
+            } else {
+                self.drive_exit(ctx, true);
+            }
+        } else if self.tray.is_none() && self.app.is_close_requested() {
+            // Title-bar Close on a platform without a tray.
+            self.drive_exit(ctx, false);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         <OxidBitApp as eframe::App>::ui(&mut self.app, ui, frame);
 
         for action in self.app.take_actions() {
             let _ = self.input_tx.send(Input::Ui(action));
         }
 
+        let ctx = ui.ctx().clone();
+        if self.app.take_minimize_request() {
+            let commands = self.shell.minimize_requested();
+            apply_shell_commands(&ctx, &commands);
+        }
         if self.app.is_close_requested() {
-            if !self.shutting_down {
-                self.shutting_down = true;
-                self.shutdown_sent_at = Some(Instant::now());
-                let _ = self
-                    .input_tx
-                    .send(Input::Shutdown(self.shutdown_done.clone()));
-            }
-            let finished = self.shutdown_done.load(Ordering::SeqCst)
-                || self
-                    .shutdown_sent_at
-                    .is_some_and(|t| t.elapsed() > Duration::from_secs(6));
-            if finished {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            let exit = self.shell.quit_requested() || self.app.is_exit_requested();
+            if let Some(commands) = self.shell.close_requested(exit, false) {
+                self.app.clear_close_request();
+                apply_shell_commands(&ctx, &commands);
             } else {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ui.ctx().request_repaint_after(Duration::from_millis(80));
+                self.drive_exit(&ctx, false);
             }
         }
 
@@ -442,10 +653,17 @@ fn run_gui(
     );
     let backend_task = rt.spawn(backend.run(input_rx));
 
-    // Forward magnet links sent by later OxidBit launches.
+    let wake_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    let tray_show = Arc::new(AtomicBool::new(false));
+    let tray_exit = Arc::new(AtomicBool::new(false));
+
+    // Forward magnet links sent by later OxidBit launches, and show the window
+    // when another launch arrives, even while it is hidden in the tray.
     if let Some(instance) = &instance {
         let weak = Arc::downgrade(instance);
         let tx = input_tx.clone();
+        let show = tray_show.clone();
+        let wake = wake_ctx.clone();
         let _ = std::thread::Builder::new()
             .name("oxidbit-forward".to_string())
             .spawn(move || {
@@ -457,9 +675,37 @@ fn run_gui(
                     for item in instance.poll_forwarded() {
                         let _ = tx.send(Input::ForwardedMagnet(item));
                     }
+                    if instance.take_activation_request() {
+                        show.store(true, Ordering::SeqCst);
+                        if let Some(ctx) = wake.get() {
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             });
     }
+
+    let tray = match TrayIcon::spawn(TrayOptions {
+        tooltip: "OxidBit".to_string(),
+        show_label: "Show OxidBit".to_string(),
+        exit_label: "Exit OxidBit".to_string(),
+        on_show: tray_signal(tray_show.clone(), wake_ctx.clone()),
+        on_exit: tray_signal(tray_exit.clone(), wake_ctx.clone()),
+    }) {
+        Ok(tray) => Some(tray),
+        Err(err) => {
+            log::info("app", &format!("tray icon not available: {err}"));
+            None
+        }
+    };
+    let start_in_tray = start_minimized && tray.is_some();
+    log::info(
+        "app",
+        &format!(
+            "tray icon {} (start in tray: {start_in_tray})",
+            if tray.is_some() { "enabled" } else { "disabled" }
+        ),
+    );
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -468,6 +714,7 @@ fn run_gui(
             .with_icon(oxidbit_gui::window_icon())
             .with_decorations(false)
             .with_resizable(true)
+            .with_visible(!start_in_tray)
             .with_inner_size([1600.0, 900.0])
             .with_min_inner_size([1180.0, 720.0]),
         ..Default::default()
@@ -476,10 +723,14 @@ fn run_gui(
     let creator_rx = model_rx;
     let creator_tx = input_tx.clone();
     let wake_handle = rt.handle().clone();
+    let creator_wake = wake_ctx.clone();
+    let creator_show = tray_show.clone();
+    let creator_exit = tray_exit.clone();
     let result = eframe::run_native(
         "OxidBit",
         native_options,
         Box::new(move |cc| {
+            let _ = creator_wake.set(cc.egui_ctx.clone());
             let mut wake_rx = creator_rx.clone();
             let wake_ctx = cc.egui_ctx.clone();
             wake_handle.spawn(async move {
@@ -492,6 +743,10 @@ fn run_gui(
                 creator_rx,
                 creator_tx,
                 start_minimized,
+                start_in_tray,
+                tray,
+                creator_show,
+                creator_exit,
             )))
         }),
     );
@@ -514,4 +769,98 @@ fn run_gui(
             ExitCode::from(2)
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ShellCommand, TrayWindowState};
+
+    #[test]
+    fn minimize_hides_to_tray_and_show_restores() {
+        let mut state = TrayWindowState::new(true, false);
+        assert_eq!(state.minimize_requested(), vec![ShellCommand::Hide]);
+        assert!(state.hidden);
+        // A second minimize cannot run while hidden.
+        assert!(state.minimize_requested().is_empty());
+        assert_eq!(
+            state.show_requested(),
+            vec![
+                ShellCommand::Unminimize,
+                ShellCommand::Show,
+                ShellCommand::Focus
+            ]
+        );
+        assert!(!state.hidden);
+        // Show is a no-op without a tray.
+        let mut plain = TrayWindowState::new(false, false);
+        assert!(plain.show_requested().is_empty());
+    }
+
+    #[test]
+    fn native_minimize_hides_once_and_restore_waits_for_unminimize() {
+        let mut state = TrayWindowState::new(true, false);
+        assert!(state.observe_minimized(false).is_empty());
+        assert_eq!(state.observe_minimized(true), vec![ShellCommand::Hide]);
+        assert!(state.hidden);
+        // Staying minimized while hidden does not send another Hide.
+        assert!(state.observe_minimized(true).is_empty());
+        // Show restores the window, but a stale "minimized" report must not
+        // hide it again before Windows reports the restore.
+        let _ = state.show_requested();
+        assert!(state.observe_minimized(true).is_empty());
+        assert!(!state.hidden);
+        assert!(state.observe_minimized(false).is_empty());
+        // Once the window is visible again, a new native minimize hides it.
+        assert_eq!(state.observe_minimized(true), vec![ShellCommand::Hide]);
+        assert!(state.hidden);
+    }
+
+    #[test]
+    fn close_hides_to_tray_unless_exit_is_requested() {
+        let mut state = TrayWindowState::new(true, false);
+        assert_eq!(
+            state.close_requested(false, false),
+            Some(vec![ShellCommand::Hide])
+        );
+        assert!(state.hidden);
+        // A system close while hidden is cancelled without another Hide.
+        assert_eq!(
+            state.close_requested(false, true),
+            Some(vec![ShellCommand::CancelClose])
+        );
+        // A system close while visible cancels the close and hides.
+        let mut visible = TrayWindowState::new(true, false);
+        assert_eq!(
+            visible.close_requested(false, true),
+            Some(vec![ShellCommand::CancelClose, ShellCommand::Hide])
+        );
+        assert!(visible.hidden);
+        // Update installer exit and tray Exit always exit.
+        assert_eq!(visible.close_requested(true, false), None);
+        let mut quitting = TrayWindowState::new(true, false);
+        quitting.request_quit();
+        assert!(quitting.quit_requested());
+        assert_eq!(quitting.close_requested(true, true), None);
+    }
+
+    #[test]
+    fn without_tray_minimize_and_close_keep_taskbar_behavior() {
+        let mut state = TrayWindowState::new(false, false);
+        assert_eq!(state.minimize_requested(), vec![ShellCommand::Minimize]);
+        assert!(!state.hidden);
+        assert_eq!(state.close_requested(false, false), None);
+        assert!(state.quit_requested());
+        assert_eq!(state.close_requested(false, true), None);
+        assert_eq!(state.observe_minimized(true), Vec::<ShellCommand>::new());
+        assert!(!state.hidden);
+    }
+
+    #[test]
+    fn start_minimized_starts_hidden_only_with_a_tray() {
+        let tray = TrayWindowState::new(true, true);
+        assert!(tray.hidden);
+        let plain = TrayWindowState::new(false, true);
+        assert!(!plain.hidden);
+    }
+
 }
