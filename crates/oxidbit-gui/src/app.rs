@@ -121,14 +121,15 @@ impl WindowControlLayout {
     }
 }
 
+/// Viewport command sent directly by the title bar. Minimize and Close are
+/// requests to the app shell instead, so it can hide the window to the tray.
 fn window_control_command(
     control: WindowControl,
     maximized: bool,
-) -> egui::ViewportCommand {
+) -> Option<egui::ViewportCommand> {
     match control {
-        WindowControl::Minimize => egui::ViewportCommand::Minimized(true),
-        WindowControl::Maximize => egui::ViewportCommand::Maximized(!maximized),
-        WindowControl::Close => egui::ViewportCommand::Close,
+        WindowControl::Minimize | WindowControl::Close => None,
+        WindowControl::Maximize => Some(egui::ViewportCommand::Maximized(!maximized)),
     }
 }
 
@@ -329,8 +330,13 @@ fn paint_window_control_icon(
     }
 }
 
-fn paint_window_controls(ui: &Ui, layout: &WindowControlLayout, maximized: bool) {
+fn paint_window_controls(
+    ui: &Ui,
+    layout: &WindowControlLayout,
+    maximized: bool,
+) -> Option<WindowControl> {
     let painter = ui.painter();
+    let mut clicked = None;
     for (i, (control, rect)) in layout.items().into_iter().enumerate() {
         let resp = ui.interact(
             rect,
@@ -374,11 +380,14 @@ fn paint_window_controls(ui: &Ui, layout: &WindowControlLayout, maximized: bool)
             background,
         );
         if resp.clicked() {
-            ui.ctx()
-                .send_viewport_cmd(window_control_command(control, maximized));
+            clicked = Some(control);
+            if let Some(command) = window_control_command(control, maximized) {
+                ui.ctx().send_viewport_cmd(command);
+            }
         }
         let _ = resp.on_hover_text(control.tooltip(maximized));
     }
+    clicked
 }
 
 pub struct OxidBitApp {
@@ -397,6 +406,9 @@ pub struct OxidBitApp {
     remove_target: Option<RemoveTarget>,
     review_modal_id: Option<u64>,
     review_dismissed: BTreeSet<u64>,
+    /// Title-bar Minimize was clicked. The app shell hides to the tray or minimizes.
+    minimize_requested: bool,
+    /// Title-bar Close was clicked. The app shell hides to the tray or exits.
     close_requested: bool,
     ctx: egui::Context,
 }
@@ -421,6 +433,7 @@ impl OxidBitApp {
             remove_target: None,
             review_modal_id: None,
             review_dismissed: BTreeSet::new(),
+            minimize_requested: false,
             close_requested: false,
             ctx: cc.egui_ctx.clone(),
         };
@@ -453,8 +466,26 @@ impl OxidBitApp {
         std::mem::take(&mut self.actions)
     }
 
+    /// True when the title-bar Close button was clicked or the updater asked
+    /// the app to exit. The app shell decides whether that hides to the tray.
     pub fn is_close_requested(&self) -> bool {
         self.close_requested || self.model.update.exit_requested
+    }
+
+    /// True only when the update installer asked the app to exit.
+    pub fn is_exit_requested(&self) -> bool {
+        self.model.update.exit_requested
+    }
+
+    /// Clear the close-button latch after the shell hid the window to the tray.
+    pub fn clear_close_request(&mut self) {
+        self.close_requested = false;
+    }
+
+    /// Take the title-bar Minimize request. The shell hides the window to the
+    /// tray when it is available, otherwise it minimizes the window.
+    pub fn take_minimize_request(&mut self) -> bool {
+        std::mem::take(&mut self.minimize_requested)
     }
 
     /// Select a top-level view by name (used by the demo screenshot harness).
@@ -881,7 +912,13 @@ impl OxidBitApp {
                 maximized,
             );
         }
-        paint_window_controls(ui, &controls, maximized);
+        if let Some(clicked) = paint_window_controls(ui, &controls, maximized) {
+            match clicked {
+                WindowControl::Minimize => self.minimize_requested = true,
+                WindowControl::Close => self.close_requested = true,
+                WindowControl::Maximize => {}
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1754,9 +1791,6 @@ impl OxidBitApp {
 impl eframe::App for OxidBitApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.close_requested = true;
-        }
         self.handle_dropped(&ctx);
         self.sync_selection();
 
@@ -3046,6 +3080,7 @@ mod tests {
             remove_target: None,
             review_modal_id: None,
             review_dismissed: BTreeSet::new(),
+            minimize_requested: false,
             close_requested: false,
             ctx: egui::Context::default(),
         }
@@ -3716,21 +3751,16 @@ mod tests {
 
     #[test]
     fn window_controls_emit_expected_viewport_commands() {
-        assert_eq!(
-            window_control_command(WindowControl::Minimize, false),
-            egui::ViewportCommand::Minimized(true)
-        );
+        // Minimize and Close are requests to the app shell (tray or exit).
+        assert_eq!(window_control_command(WindowControl::Minimize, false), None);
+        assert_eq!(window_control_command(WindowControl::Close, false), None);
         assert_eq!(
             window_control_command(WindowControl::Maximize, false),
-            egui::ViewportCommand::Maximized(true)
+            Some(egui::ViewportCommand::Maximized(true))
         );
         assert_eq!(
             window_control_command(WindowControl::Maximize, true),
-            egui::ViewportCommand::Maximized(false)
-        );
-        assert_eq!(
-            window_control_command(WindowControl::Close, false),
-            egui::ViewportCommand::Close
+            Some(egui::ViewportCommand::Maximized(false))
         );
         assert_eq!(WindowControl::Maximize.tooltip(false), "Maximize");
         assert_eq!(WindowControl::Maximize.tooltip(true), "Restore");
@@ -3795,9 +3825,11 @@ mod tests {
         let layout = WindowControlLayout::new(bar);
         let commands = click(&ctx, &mut app, layout.minimize.center());
         assert!(
-            commands.contains(&egui::ViewportCommand::Minimized(true)),
-            "minimize click commands: {commands:?}"
+            !commands.contains(&egui::ViewportCommand::Minimized(true)),
+            "minimize click must go through the shell: {commands:?}"
         );
+        assert!(app.take_minimize_request(), "minimize click must raise a request");
+        assert!(!app.take_minimize_request(), "the request is consumed once");
         let commands = click(&ctx, &mut app, layout.maximize.center());
         assert!(
             commands.contains(&egui::ViewportCommand::Maximized(true)),
@@ -3805,9 +3837,10 @@ mod tests {
         );
         let commands = click(&ctx, &mut app, layout.close.center());
         assert!(
-            commands.contains(&egui::ViewportCommand::Close),
-            "close click commands: {commands:?}"
+            !commands.contains(&egui::ViewportCommand::Close),
+            "close click must go through the shell: {commands:?}"
         );
+        assert!(app.is_close_requested(), "close click must raise a request");
     }
 
     #[test]
@@ -3871,9 +3904,25 @@ mod tests {
     #[test]
     fn update_exit_request_closes_window() {
         let mut model = UiModel::default();
-        assert!(!test_app(model.clone()).is_close_requested());
+        let app = test_app(model.clone());
+        assert!(!app.is_close_requested());
+        assert!(!app.is_exit_requested());
         model.update.exit_requested = true;
-        assert!(test_app(model).is_close_requested());
+        let app = test_app(model);
+        assert!(app.is_close_requested());
+        assert!(app.is_exit_requested());
+    }
+
+    #[test]
+    fn shell_requests_clear_after_handling() {
+        let mut app = test_app(UiModel::default());
+        app.minimize_requested = true;
+        assert!(app.take_minimize_request());
+        assert!(!app.take_minimize_request());
+        app.close_requested = true;
+        assert!(app.is_close_requested());
+        app.clear_close_request();
+        assert!(!app.is_close_requested());
     }
 
     #[test]
