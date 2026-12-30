@@ -6,7 +6,7 @@ OxidBit is a Rust 2024 workspace for a BitTorrent client with a VPN gate. Window
 
 - `crates/oxidbit-app` owns the backend state machine, engine and VPN gate lifecycle, persistence, updater, CLI and the eframe entry point. State changes belong here.
 - `crates/oxidbit-gui` owns egui views and `UiAction` values. It has no dependency on the engine, VPN, platform or app crates. UI code sends `UiAction` to the backend and renders `UiModel`; do not add backend calls or state transitions to draw code. Put display rules in small helpers with unit tests.
-- `crates/oxidbit-vpn` owns gate checks (including Direct mode) and depends on `oxidbit-wireguard`. `oxidbit-wireguard` owns the WireGuard parser and Windows tunnel. `oxidbit-torrent` wraps the torrent engine. `crates/oxidbit-trackers` owns tracker source lists, URL validation and refresh; `crates/oxidbit-blocklist` owns blocklist parsing, merging and the bundled reserved list; `crates/oxidbit-platform` owns OS integration (paths, file dialogs, handlers, single-instance forwarding, elevation and external open).
+- `crates/oxidbit-vpn` owns gate checks (including Direct mode) and depends on `oxidbit-wireguard`. `oxidbit-wireguard` owns the WireGuard parser and Windows tunnel. `oxidbit-torrent` wraps the torrent engine. `crates/oxidbit-trackers` owns tracker source lists, URL validation and refresh; `crates/oxidbit-blocklist` owns blocklist parsing, merging and the bundled reserved list; `crates/oxidbit-platform` owns OS integration (paths, file dialogs, handlers, single-instance forwarding, tray icon, elevation and external open).
 - Dependencies point inward: `oxidbit-app` may depend on the other crates; lower crates must not depend on `oxidbit-gui` or `oxidbit-app`. `docs/CONTRACTS.md` lists public items that must not be renamed or removed.
 - `vendor/librqbit` (patched librqbit 9.1.0 with MSE/PE) and `vendor/librqbit-tracker-comms` are outside the workspace. Put engine or tracker fixes there when the behavior lives in vendored code. Keep patches small and do not copy vendored files into `crates/`.
 
@@ -32,7 +32,7 @@ Run commands from the repository root. On Windows Git Bash, put Cargo on `PATH` 
 | GUI demo example | `cargo test -p oxidbit-gui --example demo` |
 | Benchmark / soak checks | `cargo run --release -p oxidbit-blocklist --locked --example bench_merge -- 1000000`; `cargo test -p oxidbit-gui --locked perf_bench_1000_torrents -- --ignored --nocapture`; `cargo test -p oxidbit-torrent --locked --test soak -- --ignored --nocapture` |
 
-- Current baseline: 330 unit tests plus 1 doc test pass, with 6 tests ignored by design (4 live tests plus the GUI performance benchmark and the torrent soak test). Do not delete, skip or weaken tests to make a check pass.
+- Current baseline: 342 unit tests plus 1 doc test pass, with 6 tests ignored by design (4 live tests plus the GUI performance benchmark and the torrent soak test). Do not delete, skip or weaken tests to make a check pass.
 - Tests added or removed change counts written in `README.md` and `docs/CONTRACTS.md`. Update both so they stay true.
 - Do not claim a UI change is visually verified from compilation or unit tests. If you did not open the app, say so.
 - Keep edits to the files the task needs. Do not run whole-repo formatting over unrelated code.
