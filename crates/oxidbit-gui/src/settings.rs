@@ -132,6 +132,12 @@ impl SettingsState {
             if new.start_minimized != old.start_minimized {
                 self.draft.start_minimized = new.start_minimized;
             }
+            if new.minimize_to_tray != old.minimize_to_tray {
+                self.draft.minimize_to_tray = new.minimize_to_tray;
+            }
+            if new.close_to_tray != old.close_to_tray {
+                self.draft.close_to_tray = new.close_to_tray;
+            }
             // The backend bumps settings_rev after a handler action. Sync the
             // draft from the real platform state even when the result is still
             // false (for example if only one of the two handlers registered).
@@ -706,11 +712,36 @@ fn windows_card(
             Stroke::new(1.0, BORDER_SOFT),
         );
         ui.add_space(4.0);
+        if cfg!(windows) {
+            switch_row(
+                ui,
+                w,
+                "Minimize to tray",
+                "Hide OxidBit in the tray when minimized. Turn off to minimize to the taskbar.",
+                &mut state.draft.minimize_to_tray,
+            );
+            switch_row(
+                ui,
+                w,
+                "Close to tray",
+                "Hide OxidBit in the tray when closed. Turn off to exit when you close the window.",
+                &mut state.draft.close_to_tray,
+            );
+        }
+        let start_minimized_hint = if cfg!(windows) {
+            if state.draft.minimize_to_tray {
+                "Launch OxidBit in the tray instead of showing the main window."
+            } else {
+                "Launch OxidBit minimized to the taskbar instead of showing the main window."
+            }
+        } else {
+            "Launch OxidBit minimized instead of showing the main window."
+        };
         switch_row(
             ui,
             w,
             "Start minimized",
-            "Launch OxidBit minimized instead of showing the main window.",
+            start_minimized_hint,
             &mut state.draft.start_minimized,
         );
         ui.add_space(6.0);
@@ -728,6 +759,14 @@ fn windows_card(
             "Shows your public IP at the bottom right when it is known, including Direct connection mode.",
             &mut state.draft.show_external_ip,
         );
+        if cfg!(windows) {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Minimize to tray and Close to tray apply to the title-bar buttons, Win+Down, Alt+F4 and the taskbar menu. The tray icon menu always has Show OxidBit and Exit OxidBit.")
+                    .font(f_reg(10.5))
+                    .color(FAINT),
+            );
+        }
     });
 }
 
@@ -887,6 +926,39 @@ fn switch_row(ui: &mut Ui, width: f32, title: &str, desc: &str, value: &mut bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_switches_sync_into_the_settings_draft() {
+        let mut model = UiModel::default();
+        model.settings.download_dir = "C:/Downloads".to_owned();
+        model.settings.listen_port = 51413;
+        model.settings.minimize_to_tray = true;
+        model.settings.close_to_tray = true;
+        model.settings_rev = 1;
+        let mut state = SettingsState::new(&model);
+        assert!(!state.dirty());
+
+        // Turning both tray options off saves them in the draft; the backend
+        // stores them without an engine restart.
+        state.draft.minimize_to_tray = false;
+        state.draft.close_to_tray = false;
+        let mut actions = Vec::new();
+        state.save(&mut actions);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::SaveSettings(s)] if !s.minimize_to_tray && !s.close_to_tray),
+            "unexpected actions: {actions:?}"
+        );
+
+        // A model snapshot with the new saved values syncs into the draft.
+        model.settings_rev = 2;
+        model.settings.minimize_to_tray = false;
+        model.settings.close_to_tray = false;
+        state.apply_model(&model);
+        assert!(!state.dirty());
+        let saved = state.collect().unwrap();
+        assert!(!saved.minimize_to_tray);
+        assert!(!saved.close_to_tray);
+    }
 
     #[test]
     fn health_column_change_syncs_into_the_settings_draft() {

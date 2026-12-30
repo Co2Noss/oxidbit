@@ -98,7 +98,7 @@ OPTIONS:\n\
                          Exit code 0 when the final state matches the mode: Direct\n\
                          needs gate open + engine running; VPN modes need closed + stopped.\n\
     --smoke-seconds=N    Duration of the headless run in seconds (3 to 600, default 10).\n\
-    --minimized          Start minimized in the tray (Windows) or minimized (other systems).\n\
+    --minimized          Start minimized. On Windows, starts in the tray when Minimize to tray is on.\n\
     -h, --help           Show this help.\n\
     -V, --version        Show the version.\n\
 \n\
@@ -339,13 +339,16 @@ fn apply_shell_commands(ctx: &egui::Context, commands: &[ShellCommand]) {
     }
 }
 
-/// Visibility state of the main window. With the tray icon, minimize and close
-/// hide the window in the notification area; without one, the old taskbar
-/// minimize and close-to-exit behavior stays.
+/// Visibility state of the main window. With the tray icon, the Minimize to
+/// tray and Close to tray settings choose whether minimize and close hide the
+/// window in the notification area or keep the normal taskbar minimize and
+/// close-to-exit behavior. Without a tray, the old behavior always stays.
 #[derive(Clone, Copy, Debug)]
 struct TrayWindowState {
     tray: bool,
     hidden: bool,
+    minimize_to_tray: bool,
+    close_to_tray: bool,
     /// After Show, wait until the OS reports the window is no longer minimized
     /// before a native minimize can hide it again.
     awaiting_restore: bool,
@@ -358,10 +361,19 @@ impl TrayWindowState {
         Self {
             tray,
             hidden: tray && start_hidden,
+            minimize_to_tray: true,
+            close_to_tray: true,
             awaiting_restore: false,
             prev_minimized: false,
             quit_requested: false,
         }
+    }
+
+    /// Follow the saved Minimize to tray and Close to tray settings. A change
+    /// applies at once without a restart.
+    fn set_preferences(&mut self, minimize_to_tray: bool, close_to_tray: bool) {
+        self.minimize_to_tray = minimize_to_tray;
+        self.close_to_tray = close_to_tray;
     }
 
     fn quit_requested(&self) -> bool {
@@ -372,9 +384,10 @@ impl TrayWindowState {
         self.quit_requested = true;
     }
 
-    /// Title-bar Minimize: hide to the tray, or minimize normally without one.
+    /// Title-bar Minimize: hide to the tray when Minimize to tray is on,
+    /// otherwise minimize normally to the taskbar.
     fn minimize_requested(&mut self) -> Vec<ShellCommand> {
-        if self.tray {
+        if self.tray && self.minimize_to_tray {
             self.hide_in_tray()
         } else {
             vec![ShellCommand::Minimize]
@@ -405,7 +418,8 @@ impl TrayWindowState {
         ]
     }
 
-    /// Native minimize (taskbar button, Win+Down) hides to the tray once.
+    /// Native minimize (taskbar button, Win+Down) hides to the tray once when
+    /// Minimize to tray is on.
     fn observe_minimized(&mut self, minimized: bool) -> Vec<ShellCommand> {
         let mut commands = Vec::new();
         if self.awaiting_restore {
@@ -413,7 +427,12 @@ impl TrayWindowState {
                 self.awaiting_restore = false;
                 self.prev_minimized = false;
             }
-        } else if self.tray && !self.hidden && minimized && !self.prev_minimized {
+        } else if self.tray
+            && self.minimize_to_tray
+            && !self.hidden
+            && minimized
+            && !self.prev_minimized
+        {
             commands = self.hide_in_tray();
         }
         self.prev_minimized = minimized;
@@ -421,12 +440,12 @@ impl TrayWindowState {
     }
 
     /// Close request from the title-bar Close button (`from_system` false) or
-    /// from Windows (Alt+F4, taskbar Close). Returns commands when the app
-    /// stays in the tray, or `None` when the app must shut down and exit. A
-    /// close that exits latches `quit_requested` so the shell keeps driving
-    /// the shutdown until the window closes.
+    /// from Windows (Alt+F4, taskbar Close). Returns commands when Close to
+    /// tray is on and the app stays in the tray, or `None` when the app must
+    /// shut down and exit. A close that exits latches `quit_requested` so the
+    /// shell keeps driving the shutdown until the window closes.
     fn close_requested(&mut self, exit: bool, from_system: bool) -> Option<Vec<ShellCommand>> {
-        if exit || !self.tray {
+        if exit || !self.tray || !self.close_to_tray {
             if !exit {
                 self.quit_requested = true;
             }
@@ -476,12 +495,15 @@ impl BackendApp {
         input_tx: mpsc::UnboundedSender<Input>,
         start_minimized: bool,
         start_in_tray: bool,
+        minimize_to_tray: bool,
+        close_to_tray: bool,
         tray: Option<TrayIcon>,
         tray_show: Arc<AtomicBool>,
         tray_exit: Arc<AtomicBool>,
     ) -> Self {
         let initial = model_rx.borrow().clone();
-        let shell = TrayWindowState::new(tray.is_some(), start_in_tray);
+        let mut shell = TrayWindowState::new(tray.is_some(), start_in_tray);
+        shell.set_preferences(minimize_to_tray, close_to_tray);
         Self {
             app: OxidBitApp::new(cc, initial),
             model_rx,
@@ -535,6 +557,13 @@ impl eframe::App for BackendApp {
     /// in the tray, so tray clicks and exit requests work while hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_model();
+        {
+            let model = self.model_rx.borrow();
+            self.shell.set_preferences(
+                model.settings.minimize_to_tray,
+                model.settings.close_to_tray,
+            );
+        }
         if !self.started {
             self.started = true;
             if self.start_minimized {
@@ -698,11 +727,13 @@ fn run_gui(
             None
         }
     };
-    let start_in_tray = start_minimized && tray.is_some();
+    let minimize_to_tray = prefs.minimize_to_tray;
+    let close_to_tray = prefs.close_to_tray;
+    let start_in_tray = start_minimized && tray.is_some() && minimize_to_tray;
     log::info(
         "app",
         &format!(
-            "tray icon {} (start in tray: {start_in_tray})",
+            "tray icon {} (minimize to tray: {minimize_to_tray}, close to tray: {close_to_tray}, start in tray: {start_in_tray})",
             if tray.is_some() { "enabled" } else { "disabled" }
         ),
     );
@@ -744,6 +775,8 @@ fn run_gui(
                 creator_tx,
                 start_minimized,
                 start_in_tray,
+                minimize_to_tray,
+                close_to_tray,
                 tray,
                 creator_show,
                 creator_exit,
@@ -849,7 +882,6 @@ mod tests {
         assert_eq!(state.minimize_requested(), vec![ShellCommand::Minimize]);
         assert!(!state.hidden);
         assert_eq!(state.close_requested(false, false), None);
-        assert!(state.quit_requested());
         assert_eq!(state.close_requested(false, true), None);
         assert_eq!(state.observe_minimized(true), Vec::<ShellCommand>::new());
         assert!(!state.hidden);
@@ -863,4 +895,64 @@ mod tests {
         assert!(!plain.hidden);
     }
 
+    #[test]
+    fn tray_settings_choose_taskbar_minimize_and_close_to_exit() {
+        // Both tray options off: minimize uses the taskbar and Close exits.
+        let mut state = TrayWindowState::new(true, false);
+        state.set_preferences(false, false);
+        assert_eq!(state.minimize_requested(), vec![ShellCommand::Minimize]);
+        assert!(!state.hidden);
+        assert!(state.observe_minimized(true).is_empty());
+        assert!(!state.hidden);
+        assert!(state.observe_minimized(false).is_empty());
+        assert_eq!(state.close_requested(false, false), None);
+        assert_eq!(state.close_requested(false, true), None);
+        // Tray Exit and update exits still exit.
+        assert_eq!(state.close_requested(true, false), None);
+
+        // Minimize to taskbar with Close to tray on: minimize uses the
+        // taskbar, Close still hides in the tray.
+        let mut mixed = TrayWindowState::new(true, false);
+        mixed.set_preferences(false, true);
+        assert_eq!(mixed.minimize_requested(), vec![ShellCommand::Minimize]);
+        assert_eq!(
+            mixed.close_requested(false, false),
+            Some(vec![ShellCommand::Hide])
+        );
+        assert!(mixed.hidden);
+
+        // Minimize to tray with Close to tray off: minimize hides, Close exits.
+        let mut mixed = TrayWindowState::new(true, false);
+        mixed.set_preferences(true, false);
+        assert_eq!(mixed.minimize_requested(), vec![ShellCommand::Hide]);
+        assert_eq!(mixed.close_requested(false, false), None);
+        assert!(mixed.hidden);
+    }
+
+    #[test]
+    fn close_to_tray_off_latches_exit_for_system_and_titlebar_close() {
+        // Alt+F4 / taskbar Close with Close to tray off: the close is not
+        // hidden and quit is latched, so drive_exit keeps running until the
+        // window closes instead of stopping after CancelClose.
+        let mut state = TrayWindowState::new(true, false);
+        state.set_preferences(true, false);
+        assert_eq!(state.close_requested(false, true), None);
+        assert!(state.quit_requested());
+
+        // The title-bar Close button with Close to tray off does the same.
+        let mut state = TrayWindowState::new(true, false);
+        state.set_preferences(true, false);
+        assert_eq!(state.close_requested(false, false), None);
+        assert!(state.quit_requested());
+
+        // Without a tray, Close exits and latches quit too.
+        let mut state = TrayWindowState::new(false, false);
+        assert_eq!(state.close_requested(false, true), None);
+        assert!(state.quit_requested());
+
+        // Close to tray on hides instead and does not latch quit.
+        let mut state = TrayWindowState::new(true, false);
+        assert!(state.close_requested(false, true).is_some());
+        assert!(!state.quit_requested());
+    }
 }

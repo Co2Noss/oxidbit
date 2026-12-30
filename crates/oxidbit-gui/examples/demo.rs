@@ -1066,6 +1066,8 @@ fn demo_model() -> UiModel {
         tracker_refresh_hours: 6,
         peer_encryption: PeerEncryptionUi::On,
         start_minimized: false,
+        minimize_to_tray: true,
+        close_to_tray: true,
         magnet_handler_registered: true,
         show_external_ip: true,
         show_health_column: false,
