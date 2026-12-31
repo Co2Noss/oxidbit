@@ -28,10 +28,9 @@ use tokio::sync::mpsc;
 use crate::backend::{Backend, Input, smoke_summary};
 use crate::settings::{PersistedSettings, app_config_dir};
 use crate::shell::{
-    CloseRequest, ShellCommand, ShellExit, TrayWindowState, apply_shell_commands,
+    CloseRequest, ShellCommand, ShellExit, TrayPresenter, TrayWindowState, apply_shell_commands,
     gate_closed_warning, tray_signal, tray_texts,
 };
-use crate::window_state::WindowPlacement;
 
 struct Cli {
     help: bool,
@@ -341,17 +340,12 @@ struct BackendApp {
     tray: Option<TrayIcon>,
     signals: TraySignals,
     shell: TrayWindowState,
-    tray_tooltip: String,
-    tray_status: String,
-    tray_visible: bool,
+    tray_presenter: TrayPresenter,
     prev_gate_open: bool,
     prev_vpn_mode: VpnModeUi,
     tray_hint_shown: bool,
     hint_path: std::path::PathBuf,
-    window_path: std::path::PathBuf,
-    last_placement: Option<WindowPlacement>,
-    pending_placement: Option<WindowPlacement>,
-    last_geometry_save: Option<Instant>,
+    placement: window_state::WindowPlacementTracker,
 }
 
 impl BackendApp {
@@ -363,6 +357,7 @@ impl BackendApp {
         start_in_tray: bool,
         tray: Option<TrayIcon>,
         signals: TraySignals,
+        placement: window_state::WindowPlacementTracker,
     ) -> Self {
         let initial = model_rx.borrow().clone();
         let mut shell = TrayWindowState::new(tray.is_some(), start_in_tray);
@@ -372,15 +367,9 @@ impl BackendApp {
             initial.settings.show_tray_icon,
         );
         let texts = tray_texts(&initial);
-        let tray_visible = initial.settings.show_tray_icon;
-        if let Some(tray) = tray.as_ref() {
-            tray.set_visible(tray_visible);
-        }
         let config_dir = app_config_dir();
         let hint_path = config_dir.join("tray-hint-shown");
-        let window_path = config_dir.join("window.json");
         let tray_hint_shown = hint_path.exists();
-        let last_placement = window_state::load(&window_path);
         Self {
             app: OxidBitApp::new(cc, initial.clone()),
             model_rx,
@@ -392,17 +381,12 @@ impl BackendApp {
             tray,
             signals,
             shell,
-            tray_tooltip: texts.tooltip,
-            tray_status: texts.status,
-            tray_visible,
+            tray_presenter: TrayPresenter::new(texts, initial.settings.show_tray_icon),
             prev_gate_open: initial.vpn.gate_open,
             prev_vpn_mode: initial.vpn.mode,
             tray_hint_shown,
             hint_path,
-            window_path,
-            last_placement,
-            pending_placement: last_placement,
-            last_geometry_save: None,
+            placement,
         }
     }
 
@@ -417,7 +401,7 @@ impl BackendApp {
     /// and shows the one-time "still running in the tray" notice.
     fn apply_shell(&mut self, ctx: &egui::Context, commands: Vec<ShellCommand>) {
         if commands.contains(&ShellCommand::Hide) {
-            self.flush_placement();
+            self.placement.flush();
             self.maybe_show_tray_hint();
         }
         apply_shell_commands(ctx, &commands);
@@ -445,75 +429,6 @@ impl BackendApp {
         let _ = std::fs::write(&self.hint_path, b"1\n");
     }
 
-    /// Track the current window placement for `window.json`. Skipped while
-    /// hidden or minimized so the saved placement stays the normal window.
-    fn observe_placement(&mut self, ctx: &egui::Context) {
-        if self.shell.is_hidden() {
-            return;
-        }
-        let viewport = ctx.input(|i| i.viewport().clone());
-        if viewport.minimized.unwrap_or(false) {
-            return;
-        }
-        let Some(size_rect) = viewport.inner_rect.or(viewport.outer_rect) else {
-            return;
-        };
-        let pos_rect = viewport.outer_rect.unwrap_or(size_rect);
-        let maximized = viewport.maximized.unwrap_or(false);
-        let placement = if maximized {
-            match self.pending_placement.or(self.last_placement) {
-                Some(mut normal) => {
-                    normal.maximized = true;
-                    normal
-                }
-                None => WindowPlacement {
-                    x: pos_rect.min.x,
-                    y: pos_rect.min.y,
-                    width: size_rect.width(),
-                    height: size_rect.height(),
-                    maximized: true,
-                },
-            }
-        } else {
-            WindowPlacement {
-                x: pos_rect.min.x,
-                y: pos_rect.min.y,
-                width: size_rect.width(),
-                height: size_rect.height(),
-                maximized: false,
-            }
-        };
-        let Some(placement) = placement.sanitized() else {
-            return;
-        };
-        if self.pending_placement != Some(placement) {
-            self.pending_placement = Some(placement);
-        }
-        if self.pending_placement != self.last_placement {
-            let due = self
-                .last_geometry_save
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
-            if due {
-                self.flush_placement();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(250));
-            }
-        }
-    }
-
-    fn flush_placement(&mut self) {
-        let Some(placement) = self.pending_placement else {
-            return;
-        };
-        if self.last_placement == Some(placement) {
-            return;
-        }
-        self.last_geometry_save = Some(Instant::now());
-        if window_state::save(&self.window_path, &placement) {
-            self.last_placement = Some(placement);
-        }
-    }
-
     /// Route a title-bar or OS close request through the shell: hide in the
     /// tray when Close to tray is on, otherwise latch quit and shut down.
     fn handle_close(&mut self, ctx: &egui::Context, from_system: bool) {
@@ -524,7 +439,7 @@ impl BackendApp {
         {
             CloseRequest::Hide(commands) => self.apply_shell(ctx, commands),
             CloseRequest::Exit => {
-                self.flush_placement();
+                self.placement.flush();
                 self.exit.drive(ctx, &self.input_tx, from_system);
             }
         }
@@ -544,12 +459,6 @@ impl eframe::App for BackendApp {
             snapshot.settings.show_tray_icon,
         );
         apply_shell_commands(ctx, &pref_commands);
-        if let Some(tray) = self.tray.as_ref() {
-            if self.tray_visible != snapshot.settings.show_tray_icon {
-                self.tray_visible = snapshot.settings.show_tray_icon;
-                tray.set_visible(self.tray_visible);
-            }
-        }
 
         if !self.started {
             self.started = true;
@@ -565,17 +474,9 @@ impl eframe::App for BackendApp {
             }
         }
 
-        if let Some(tray) = self.tray.as_ref() {
-            let texts = tray_texts(&snapshot);
-            if texts.tooltip != self.tray_tooltip {
-                self.tray_tooltip = texts.tooltip;
-                tray.set_tooltip(&self.tray_tooltip);
-            }
-            if texts.status != self.tray_status {
-                self.tray_status = texts.status;
-                tray.set_status(&self.tray_status);
-            }
-        }
+        let texts = tray_texts(&snapshot);
+        self.tray_presenter
+            .sync(self.tray.as_ref(), texts, snapshot.settings.show_tray_icon);
         // Activation from a second launch must restore the window even when
         // there is no tray handle at all (spawn failed or tray unavailable).
         if self.signals.show.swap(false, Ordering::SeqCst) {
@@ -613,7 +514,7 @@ impl eframe::App for BackendApp {
         self.prev_gate_open = snapshot.vpn.gate_open;
         self.prev_vpn_mode = snapshot.vpn.mode;
 
-        self.observe_placement(ctx);
+        self.placement.observe(ctx, self.shell.is_hidden());
 
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let commands = self.shell.observe_minimized(minimized);
@@ -624,7 +525,7 @@ impl eframe::App for BackendApp {
             || self.exit.is_shutting_down()
             || self.app.is_exit_requested()
         {
-            self.flush_placement();
+            self.placement.flush();
             self.exit.drive(ctx, &self.input_tx, close_requested);
         } else if close_requested {
             self.handle_close(ctx, true);
@@ -661,7 +562,8 @@ fn run_gui(
     let prefs = PersistedSettings::load(&settings_path);
     let start_minimized = cli.force_minimized || prefs.start_minimized;
     let window_path = app_config_dir().join("window.json");
-    let saved_window = window_state::load(&window_path);
+    let placement_tracker = window_state::WindowPlacementTracker::new(window_path);
+    let saved_window = placement_tracker.saved();
     log::info(
         "app",
         &format!(
@@ -807,6 +709,7 @@ fn run_gui(
     let wake_handle = rt.handle().clone();
     let creator_wake = wake_ctx.clone();
     let creator_signals = signals;
+    let creator_placement = placement_tracker;
     let result = eframe::run_native(
         "OxidBit",
         native_options,
@@ -827,6 +730,7 @@ fn run_gui(
                 start_in_tray,
                 tray,
                 creator_signals,
+                creator_placement,
             )))
         }),
     );

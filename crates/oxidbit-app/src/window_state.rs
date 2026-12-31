@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +71,101 @@ pub(crate) fn save(path: &Path, placement: &WindowPlacement) -> bool {
         return false;
     };
     write_atomic(path, &json).is_ok()
+}
+
+/// Tracks the live window placement and saves it to `window.json` at most
+/// every 800 ms while the window is visible and not minimized.
+pub(crate) struct WindowPlacementTracker {
+    path: PathBuf,
+    last_saved: Option<WindowPlacement>,
+    pending: Option<WindowPlacement>,
+    last_save: Option<Instant>,
+}
+
+impl WindowPlacementTracker {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        let saved = load(&path);
+        Self {
+            path,
+            last_saved: saved,
+            pending: saved,
+            last_save: None,
+        }
+    }
+
+    /// The placement loaded from disk when the tracker was created.
+    pub(crate) fn saved(&self) -> Option<WindowPlacement> {
+        self.last_saved
+    }
+
+    /// Read the current viewport placement and save it when it changed. Skipped
+    /// while hidden in the tray or minimized so the saved placement stays the
+    /// normal window.
+    pub(crate) fn observe(&mut self, ctx: &egui::Context, hidden: bool) {
+        if hidden {
+            return;
+        }
+        let viewport = ctx.input(|i| i.viewport().clone());
+        if viewport.minimized.unwrap_or(false) {
+            return;
+        }
+        let Some(size_rect) = viewport.inner_rect.or(viewport.outer_rect) else {
+            return;
+        };
+        let pos_rect = viewport.outer_rect.unwrap_or(size_rect);
+        let maximized = viewport.maximized.unwrap_or(false);
+        let placement = if maximized {
+            match self.pending.or(self.last_saved) {
+                Some(mut normal) => {
+                    normal.maximized = true;
+                    normal
+                }
+                None => WindowPlacement {
+                    x: pos_rect.min.x,
+                    y: pos_rect.min.y,
+                    width: size_rect.width(),
+                    height: size_rect.height(),
+                    maximized: true,
+                },
+            }
+        } else {
+            WindowPlacement {
+                x: pos_rect.min.x,
+                y: pos_rect.min.y,
+                width: size_rect.width(),
+                height: size_rect.height(),
+                maximized: false,
+            }
+        };
+        let Some(placement) = placement.sanitized() else {
+            return;
+        };
+        self.pending = Some(placement);
+        if self.pending != self.last_saved {
+            let due = self
+                .last_save
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
+            if due {
+                self.flush();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+    }
+
+    /// Write the last observed placement if it differs from the saved one.
+    pub(crate) fn flush(&mut self) {
+        let Some(placement) = self.pending else {
+            return;
+        };
+        if self.last_saved == Some(placement) {
+            return;
+        }
+        self.last_save = Some(Instant::now());
+        if save(&self.path, &placement) {
+            self.last_saved = Some(placement);
+        }
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -223,6 +319,67 @@ mod tests {
         .unwrap();
         assert_eq!((huge.width, huge.height), (MAX_SIZE, MAX_SIZE));
         assert_eq!(sample().sanitized(), Some(sample()));
+    }
+
+    #[test]
+    fn tracker_saves_visible_placement_and_keeps_normal_size_when_maximized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.json");
+        let mut tracker = WindowPlacementTracker::new(path.clone());
+        assert_eq!(tracker.saved(), None);
+        let ctx = egui::Context::default();
+
+        let mut info = egui::ViewportInfo::default();
+        let normal = egui::Rect::from_min_size(egui::pos2(30.0, 40.0), egui::vec2(1400.0, 880.0));
+        info.inner_rect = Some(normal);
+        info.outer_rect = Some(normal);
+        info.minimized = Some(false);
+        info.maximized = Some(false);
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(egui::ViewportId::ROOT, info);
+        ctx.begin_pass(raw);
+        tracker.observe(&ctx, false);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        let expected = WindowPlacement {
+            x: 30.0,
+            y: 40.0,
+            width: 1400.0,
+            height: 880.0,
+            maximized: false,
+        };
+        assert_eq!(tracker.saved(), Some(expected));
+        assert_eq!(load(&path), Some(expected));
+
+        // Maximizing keeps the last normal placement and only sets the flag.
+        let mut info = egui::ViewportInfo::default();
+        let full = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
+        info.inner_rect = Some(full);
+        info.outer_rect = Some(full);
+        info.minimized = Some(false);
+        info.maximized = Some(true);
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(egui::ViewportId::ROOT, info);
+        ctx.begin_pass(raw);
+        // Bypass the 800 ms write throttle for this test step.
+        tracker.last_save = Some(Instant::now() - Duration::from_secs(1));
+        tracker.observe(&ctx, false);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        let maximized = WindowPlacement {
+            maximized: true,
+            ..expected
+        };
+        assert_eq!(tracker.saved(), Some(maximized));
+        assert_eq!(load(&path), Some(maximized));
+
+        // Hidden frames do not overwrite the saved placement.
+        tracker.pending = Some(WindowPlacement {
+            x: 100.0,
+            ..expected
+        });
+        tracker.observe(&ctx, true);
+        assert_eq!(tracker.saved(), Some(maximized));
     }
 
     #[test]

@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use oxidbit_gui::{UiModel, VpnModeUi};
+use oxidbit_platform::{TrayIcon, format_speed};
 use tokio::sync::mpsc;
-use oxidbit_platform::format_speed;
 
 use crate::backend::Input;
 
@@ -321,6 +321,67 @@ pub(crate) fn tray_texts(model: &UiModel) -> TrayTexts {
     }
 }
 
+/// Differences to send to the tray after a model or settings change.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrayUpdate {
+    pub tooltip: Option<String>,
+    pub status: Option<String>,
+    pub visible: Option<bool>,
+}
+
+/// Remembers the last tooltip, status line and visibility sent to the tray
+/// icon, so unchanged values are not sent again.
+pub(crate) struct TrayPresenter {
+    tooltip: String,
+    status: String,
+    visible: bool,
+}
+
+impl TrayPresenter {
+    pub(crate) fn new(texts: TrayTexts, visible: bool) -> Self {
+        Self {
+            tooltip: texts.tooltip,
+            status: texts.status,
+            visible,
+        }
+    }
+
+    /// Return only changed tooltip, status and visibility values.
+    pub(crate) fn update(&mut self, texts: &TrayTexts, visible: bool) -> TrayUpdate {
+        let mut update = TrayUpdate::default();
+        if texts.tooltip != self.tooltip {
+            self.tooltip = texts.tooltip.clone();
+            update.tooltip = Some(self.tooltip.clone());
+        }
+        if texts.status != self.status {
+            self.status = texts.status.clone();
+            update.status = Some(self.status.clone());
+        }
+        if visible != self.visible {
+            self.visible = visible;
+            update.visible = Some(visible);
+        }
+        update
+    }
+
+    /// Send only changed tooltip, status and visibility values to the tray.
+    pub(crate) fn sync(&mut self, tray: Option<&TrayIcon>, texts: TrayTexts, visible: bool) {
+        let update = self.update(&texts, visible);
+        let Some(tray) = tray else {
+            return;
+        };
+        if let Some(tooltip) = update.tooltip.as_deref() {
+            tray.set_tooltip(tooltip);
+        }
+        if let Some(status) = update.status.as_deref() {
+            tray.set_status(status);
+        }
+        if let Some(visible) = update.visible {
+            tray.set_visible(visible);
+        }
+    }
+}
+
 /// True when a VPN-mode gate was open and is now closed while the window is
 /// hidden in the tray. Direct mode on either side never triggers a warning;
 /// switching between two VPN modes does warn if the gate closes.
@@ -613,6 +674,48 @@ mod tests {
         }
         exit.drive(&ctx, &tx, false);
         assert!(rx.try_recv().is_err(), "shutdown must be sent only once");
+    }
+
+    #[test]
+    fn tray_presenter_reports_only_changed_values() {
+        let texts = TrayTexts {
+            tooltip: "OxidBit — s1".to_string(),
+            status: "s1".to_string(),
+        };
+        let mut presenter = TrayPresenter::new(texts.clone(), true);
+        assert_eq!(presenter.update(&texts, true), TrayUpdate::default());
+
+        let changed = TrayTexts {
+            tooltip: "OxidBit — s2".to_string(),
+            status: "s2".to_string(),
+        };
+        let update = presenter.update(&changed, false);
+        assert_eq!(update.tooltip.as_deref(), Some("OxidBit — s2"));
+        assert_eq!(update.status.as_deref(), Some("s2"));
+        assert_eq!(update.visible, Some(false));
+        assert_eq!(presenter.update(&changed, false), TrayUpdate::default());
+    }
+
+    #[test]
+    fn shell_exit_cancels_system_close_and_closes_after_timeout() {
+        use egui::{ViewportCommand, ViewportId};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let mut exit = ShellExit::new();
+        exit.drive(&ctx, &tx, true);
+        let _ = rx.try_recv();
+        let mut output = ctx.run_pass(egui::RawInput::default(), |_| {});
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(commands.contains(&ViewportCommand::CancelClose));
+        assert!(!commands.contains(&ViewportCommand::Close));
+        output.textures_delta.clear();
+
+        exit.shutdown_sent_at = Some(Instant::now() - Duration::from_secs(7));
+        exit.drive(&ctx, &tx, false);
+        let mut output = ctx.run_pass(egui::RawInput::default(), |_| {});
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(commands.contains(&ViewportCommand::Close));
+        output.textures_delta.clear();
     }
 
     #[test]

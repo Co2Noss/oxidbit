@@ -216,16 +216,18 @@ impl StatusNotifierItem {
 
     #[zbus(property)]
     fn icon_name(&self) -> String {
-        // No freedesktop icon theme file is installed for "oxidbit" yet, so
-        // use a standard theme icon that every StatusNotifier host can show.
-        "application-x-executable".to_string()
+        // No freedesktop icon theme file is installed for "oxidbit"; an empty
+        // name tells StatusNotifier hosts to use the embedded IconPixmap.
+        String::new()
     }
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        Vec::new()
+        tray_icon_pixmaps()
     }
 
+    // Optional SNI overlay/attention properties stay empty: the tray has no
+    // overlay badge, attention icon or attention animation.
     #[zbus(property)]
     fn overlay_icon_name(&self) -> String {
         String::new()
@@ -254,8 +256,8 @@ impl StatusNotifierItem {
     #[zbus(property)]
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
         (
-            "oxidbit".to_string(),
-            Vec::new(),
+            String::new(),
+            tray_icon_pixmaps(),
             "OxidBit".to_string(),
             self.shared.tooltip(),
         )
@@ -382,10 +384,32 @@ impl MenuInterface {
     }
 }
 
+// OxidBit icon pixels for StatusNotifierItem `IconPixmap`: ARGB32 in network
+// byte order. These raw files are high-quality bicubic resizes of the 256x256
+// `assets/oxidbit-icon.png` to 16x16, 24x24 and 32x32 with a transparent
+// background; regenerate them if the logo changes.
+const ICON_16: &[u8] = include_bytes!("tray_icon_16.argb");
+const ICON_24: &[u8] = include_bytes!("tray_icon_24.argb");
+const ICON_32: &[u8] = include_bytes!("tray_icon_32.argb");
+
+const _: () = {
+    assert!(ICON_16.len() == 16 * 16 * 4);
+    assert!(ICON_24.len() == 24 * 24 * 4);
+    assert!(ICON_32.len() == 32 * 32 * 4);
+};
+
+fn tray_icon_pixmaps() -> Vec<(i32, i32, Vec<u8>)> {
+    vec![
+        (16, 16, ICON_16.to_vec()),
+        (24, 24, ICON_24.to_vec()),
+        (32, 32, ICON_32.to_vec()),
+    ]
+}
+
 fn tooltip_value(tooltip: &str) -> Value<'static> {
     Value::from((
-        "oxidbit".to_string(),
-        Vec::<(i32, i32, Vec<u8>)>::new(),
+        String::new(),
+        tray_icon_pixmaps(),
         "OxidBit".to_string(),
         tooltip.to_string(),
     ))
