@@ -219,6 +219,8 @@ pub struct TransfersState {
     pub(crate) status_filter: StatusFilter,
     pub(crate) category_filter: CategoryFilter,
     pub(crate) search: String,
+    /// Ctrl/Cmd+F requests focus for the transfer search field on the next frame.
+    pub(crate) focus_search: bool,
     /// Sidebar command-rail search: filters sidebar rows only.
     pub(crate) sidebar_search: String,
     sort_key: SortKey,
@@ -257,6 +259,7 @@ impl Default for TransfersState {
             status_filter: StatusFilter::All,
             category_filter: CategoryFilter::All,
             search: String::new(),
+            focus_search: false,
             sidebar_search: String::new(),
             sort_key: SortKey::Name,
             sort_asc: true,
@@ -466,6 +469,7 @@ pub(crate) fn toolbar(
                 ToolbarTone::Primary,
                 true,
             )
+            .on_hover_text("Add torrent (Ctrl+O)")
             .clicked()
             {
                 state.open_add_modal = true;
@@ -550,6 +554,7 @@ pub(crate) fn toolbar(
                 ToolbarTone::Normal,
                 true,
             )
+            .on_hover_text("Open settings (Ctrl+,)")
             .clicked()
             {
                 state.goto_settings = true;
@@ -573,7 +578,7 @@ pub(crate) fn toolbar(
             egui::Popup::menu(&columns_resp).show(|ui| column_menu(ui, state, actions));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                search_box(ui, &mut state.search);
+                search_box(ui, &mut state.search, &mut state.focus_search);
                 if !state.search.is_empty()
                     && icon_button(
                         ui,
@@ -732,7 +737,7 @@ pub(crate) fn remove_selected(
     }
 }
 
-fn search_box(ui: &mut Ui, value: &mut String) {
+fn search_box(ui: &mut Ui, value: &mut String, focus_request: &mut bool) {
     let id = ui.make_persistent_id("ox_search_edit");
     let focused = ui.memory(|m| m.has_focus(id));
     let frame = Frame::NONE
@@ -746,7 +751,7 @@ fn search_box(ui: &mut Ui, value: &mut String) {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
             paint_icon(ui.painter(), ir, Icon::Search, FAINT);
-            ui.add(
+            let resp = ui.add(
                 egui::TextEdit::singleline(value)
                     .id(id)
                     .frame(Frame::NONE)
@@ -755,8 +760,19 @@ fn search_box(ui: &mut Ui, value: &mut String) {
                     .font(f_reg(11.5))
                     .hint_text(RichText::new("Filter torrents...").color(FAINT)),
             );
+            let _ = resp.on_hover_text("Search transfers (Ctrl+F)");
         });
     });
+    if std::mem::take(focus_request) {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let end = value.chars().count();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(end),
+        )));
+        egui::TextEdit::store_state(ui.ctx(), id, state);
+    }
 }
 
 // ---------------------------------------------------------------------------

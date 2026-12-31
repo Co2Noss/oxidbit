@@ -20,6 +20,12 @@ pub struct SettingsState {
     up_text: String,
     peers_text: String,
     refresh_text: String,
+    max_downloads_text: String,
+    max_seeds_text: String,
+    seed_ratio_text: String,
+    seed_time_text: String,
+    schedule_start_text: String,
+    schedule_stop_text: String,
     error: Option<String>,
 }
 
@@ -36,6 +42,12 @@ impl Default for SettingsState {
             up_text: String::new(),
             peers_text: String::new(),
             refresh_text: String::new(),
+            max_downloads_text: String::new(),
+            max_seeds_text: String::new(),
+            seed_ratio_text: String::new(),
+            seed_time_text: String::new(),
+            schedule_start_text: String::new(),
+            schedule_stop_text: String::new(),
             error: None,
         }
     }
@@ -76,6 +88,12 @@ impl SettingsState {
         self.up_text = src.upload_limit_kib.to_string();
         self.peers_text = src.max_peers_per_torrent.to_string();
         self.refresh_text = src.tracker_refresh_hours.to_string();
+        self.max_downloads_text = src.max_active_downloads.to_string();
+        self.max_seeds_text = src.max_active_seeds.to_string();
+        self.seed_ratio_text = src.seed_ratio_limit.to_string();
+        self.seed_time_text = src.seed_time_limit_minutes.to_string();
+        self.schedule_start_text = src.schedule_start_hour.to_string();
+        self.schedule_stop_text = src.schedule_stop_hour.to_string();
     }
 
     /// Merge backend changes while preserving unrelated unsaved local edits.
@@ -160,6 +178,57 @@ impl SettingsState {
             if new.show_health_column != old.show_health_column {
                 self.draft.show_health_column = new.show_health_column;
             }
+            if new.watch_folder_enabled != old.watch_folder_enabled {
+                self.draft.watch_folder_enabled = new.watch_folder_enabled;
+            }
+            if new.watch_folder != old.watch_folder {
+                self.draft.watch_folder = new.watch_folder.clone();
+            }
+            if new.rss_feeds != old.rss_feeds {
+                self.draft.rss_feeds = new.rss_feeds.clone();
+            }
+            if new.rss_filter != old.rss_filter {
+                self.draft.rss_filter = new.rss_filter.clone();
+            }
+            if new.max_active_downloads != old.max_active_downloads {
+                self.draft.max_active_downloads = new.max_active_downloads;
+                self.max_downloads_text = new.max_active_downloads.to_string();
+            }
+            if new.max_active_seeds != old.max_active_seeds {
+                self.draft.max_active_seeds = new.max_active_seeds;
+                self.max_seeds_text = new.max_active_seeds.to_string();
+            }
+            if new.seed_ratio_limit != old.seed_ratio_limit {
+                self.draft.seed_ratio_limit = new.seed_ratio_limit;
+                self.seed_ratio_text = new.seed_ratio_limit.to_string();
+            }
+            if new.seed_time_limit_minutes != old.seed_time_limit_minutes {
+                self.draft.seed_time_limit_minutes = new.seed_time_limit_minutes;
+                self.seed_time_text = new.seed_time_limit_minutes.to_string();
+            }
+            if new.schedule_enabled != old.schedule_enabled {
+                self.draft.schedule_enabled = new.schedule_enabled;
+            }
+            if new.schedule_start_hour != old.schedule_start_hour {
+                self.draft.schedule_start_hour = new.schedule_start_hour;
+                self.schedule_start_text = new.schedule_start_hour.to_string();
+            }
+            if new.schedule_stop_hour != old.schedule_stop_hour {
+                self.draft.schedule_stop_hour = new.schedule_stop_hour;
+                self.schedule_stop_text = new.schedule_stop_hour.to_string();
+            }
+            if new.notify_on_completion != old.notify_on_completion {
+                self.draft.notify_on_completion = new.notify_on_completion;
+            }
+            if new.open_folder_on_completion != old.open_folder_on_completion {
+                self.draft.open_folder_on_completion = new.open_folder_on_completion;
+            }
+            if new.bind_interface != old.bind_interface {
+                self.draft.bind_interface = new.bind_interface.clone();
+            }
+            if new.proxy_url != old.proxy_url {
+                self.draft.proxy_url = new.proxy_url.clone();
+            }
             self.base = new.clone();
             self.rev = model.settings_rev;
         }
@@ -210,6 +279,84 @@ impl SettingsState {
             return Err("Tracker refresh interval must be between 0 and 168 hours.".to_owned());
         }
         out.tracker_refresh_hours = refresh;
+
+        let max_downloads: u32 = self.max_downloads_text.trim().parse().map_err(|_| {
+            "Max active downloads must be a whole number (0 = unlimited).".to_owned()
+        })?;
+        if max_downloads > 1000 {
+            return Err("Max active downloads must be between 0 and 1000 (0 = unlimited).".to_owned());
+        }
+        out.max_active_downloads = max_downloads;
+        let max_seeds: u32 = self.max_seeds_text.trim().parse().map_err(|_| {
+            "Max active seeds must be a whole number (0 = unlimited).".to_owned()
+        })?;
+        if max_seeds > 1000 {
+            return Err("Max active seeds must be between 0 and 1000 (0 = unlimited).".to_owned());
+        }
+        out.max_active_seeds = max_seeds;
+        let seed_ratio: f64 = self.seed_ratio_text.trim().parse().map_err(|_| {
+            "Seed ratio limit must be a number (0 = off).".to_owned()
+        })?;
+        if !seed_ratio.is_finite() || !(0.0..=100.0).contains(&seed_ratio) {
+            return Err("Seed ratio limit must be between 0 and 100 (0 = off).".to_owned());
+        }
+        out.seed_ratio_limit = seed_ratio;
+        let seed_time: u32 = self.seed_time_text.trim().parse().map_err(|_| {
+            "Seed time limit must be a whole number of minutes (0 = off).".to_owned()
+        })?;
+        if seed_time > 525_600 {
+            return Err("Seed time limit must be at most 525,600 minutes (1 year).".to_owned());
+        }
+        out.seed_time_limit_minutes = seed_time;
+        let start_hour: u32 = self.schedule_start_text.trim().parse().map_err(|_| {
+            "Schedule start hour must be a number between 0 and 23.".to_owned()
+        })?;
+        if start_hour > 23 {
+            return Err("Schedule start hour must be between 0 and 23.".to_owned());
+        }
+        out.schedule_start_hour = start_hour as u8;
+        let stop_hour: u32 = self.schedule_stop_text.trim().parse().map_err(|_| {
+            "Schedule stop hour must be a number between 0 and 23.".to_owned()
+        })?;
+        if stop_hour > 23 {
+            return Err("Schedule stop hour must be between 0 and 23.".to_owned());
+        }
+        out.schedule_stop_hour = stop_hour as u8;
+
+        out.watch_folder = out.watch_folder.trim().to_owned();
+        if out.watch_folder_enabled && out.watch_folder.is_empty() {
+            return Err("Choose a watch folder or turn off Watch folder.".to_owned());
+        }
+        let rss_lines: Vec<&str> = out
+            .rss_feeds
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if rss_lines.len() > 32 {
+            return Err("Use at most 32 RSS feeds.".to_owned());
+        }
+        if rss_lines
+            .iter()
+            .any(|url| (!url.starts_with("https://") && !url.starts_with("http://")) || url.len() > 2048)
+        {
+            return Err("RSS feeds must be http:// or https:// URLs, one per line.".to_owned());
+        }
+        out.rss_feeds = rss_lines.join("\n");
+        out.rss_filter = out.rss_filter.trim().to_owned();
+        if out.rss_filter.chars().count() > 200 {
+            return Err("RSS filter must be at most 200 characters.".to_owned());
+        }
+        out.bind_interface = out.bind_interface.trim().to_owned();
+        if out.bind_interface.len() > 128 || out.bind_interface.chars().any(char::is_control) {
+            return Err("Interface name must be at most 128 characters.".to_owned());
+        }
+        out.proxy_url = out.proxy_url.trim().to_owned();
+        if !out.proxy_url.is_empty()
+            && (!out.proxy_url.starts_with("socks5://") || out.proxy_url.len() > 512)
+        {
+            return Err("Proxy URL must start with socks5:// and be at most 512 characters.".to_owned());
+        }
         Ok(out)
     }
 
@@ -341,6 +488,10 @@ pub(crate) fn settings_view(
                         downloads_card(ui, state, actions);
                         ui.add_space(10.0);
                         connection_card(ui, state);
+                        ui.add_space(10.0);
+                        automation_card(ui, state);
+                        ui.add_space(10.0);
+                        completion_card(ui, state);
                     },
                 );
                 ui.add_space(gap);
@@ -349,6 +500,8 @@ pub(crate) fn settings_view(
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(right_w);
+                        privacy_card(ui, state);
+                        ui.add_space(10.0);
                         trackers_card(ui, state);
                         ui.add_space(10.0);
                         crate::updates::updates_card(ui, version, &model.update, actions);
@@ -551,9 +704,187 @@ fn connection_card(ui: &mut Ui, state: &mut SettingsState) {
         );
         ui.add_space(8.0);
         ui.label(
-            RichText::new("Changing the port, DHT, LSD, limits or peer encryption restarts the torrent engine after the VPN gate verifies, or at once in direct mode.")
+            RichText::new("Changing the port, DHT, LSD, limits, peer encryption, interface binding or proxy restarts the torrent engine after the VPN gate verifies, or at once in direct mode.")
                 .font(f_reg(10.5))
                 .color(FAINT),
+        );
+    });
+}
+
+fn privacy_card(ui: &mut Ui, state: &mut SettingsState) {
+    settings_card(ui, Icon::Shield, BLUE, "Network privacy", |ui| {
+        let w = (ui.available_width() - 22.0).max(60.0);
+        field_label(
+            ui,
+            "Bind to interface",
+            "Linux and macOS only; ignored on Windows. Example: wg0 or tun0. Leave empty to use the default route.",
+        );
+        ui.add_space(3.0);
+        text_input(
+            ui,
+            "ox_set_bind_interface",
+            &mut state.draft.bind_interface,
+            "wg0 or tun0",
+            w,
+        );
+        ui.add_space(8.0);
+        field_label(
+            ui,
+            "SOCKS5 proxy",
+            "Routes peer TCP connections through a proxy. Format: socks5://host:port. UDP trackers and DHT are not proxied. Leave empty for no proxy.",
+        );
+        ui.add_space(3.0);
+        text_input(
+            ui,
+            "ox_set_proxy_url",
+            &mut state.draft.proxy_url,
+            "socks5://127.0.0.1:1080",
+            w,
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Changes to the interface or proxy restart the torrent engine after the VPN gate verifies, or at once in direct mode.")
+                .font(f_reg(10.5))
+                .color(FAINT),
+        );
+    });
+}
+
+fn automation_card(ui: &mut Ui, state: &mut SettingsState) {
+    settings_card(ui, Icon::Clock, TEAL, "Automation", |ui| {
+        let w = ui.available_width();
+        switch_row(
+            ui,
+            w,
+            "Watch folder",
+            "Add new .torrent files from a folder automatically.",
+            &mut state.draft.watch_folder_enabled,
+        );
+        field_label(
+            ui,
+            "Watch folder path",
+            "OxidBit checks this folder while it runs and adds each new .torrent file once.",
+        );
+        ui.add_space(3.0);
+        text_input(
+            ui,
+            "ox_set_watch_folder",
+            &mut state.draft.watch_folder,
+            "C:\\Users\\you\\Torrents\\watch",
+            (w - 22.0).max(60.0),
+        );
+        ui.add_space(10.0);
+        field_label(
+            ui,
+            "RSS feeds",
+            "One http:// or https:// feed URL per line, up to 32 feeds. OxidBit polls about every 15 minutes.",
+        );
+        ui.add_space(3.0);
+        text_area(
+            ui,
+            "ox_set_rss_feeds",
+            &mut state.draft.rss_feeds,
+            "https://example.com/feed.xml",
+            (w - 22.0).max(60.0),
+            3,
+        );
+        ui.add_space(8.0);
+        field_label(
+            ui,
+            "RSS keyword filter",
+            "Space-separated keywords. Empty accepts every item with a magnet or .torrent link.",
+        );
+        ui.add_space(3.0);
+        text_input(
+            ui,
+            "ox_set_rss_filter",
+            &mut state.draft.rss_filter,
+            "linux iso 4k",
+            (w - 22.0).max(60.0),
+        );
+        ui.add_space(10.0);
+        ui.columns(2, |cols| {
+            numeric_field(
+                &mut cols[0],
+                "ox_set_max_downloads",
+                "Max active downloads",
+                "0 = unlimited",
+                &mut state.max_downloads_text,
+            );
+            numeric_field(
+                &mut cols[1],
+                "ox_set_max_seeds",
+                "Max active seeds",
+                "0 = unlimited",
+                &mut state.max_seeds_text,
+            );
+        });
+        ui.add_space(8.0);
+        ui.columns(2, |cols| {
+            numeric_field(
+                &mut cols[0],
+                "ox_set_seed_ratio",
+                "Seed ratio limit",
+                "0 = off. Decimals allowed, e.g. 1.5",
+                &mut state.seed_ratio_text,
+            );
+            numeric_field(
+                &mut cols[1],
+                "ox_set_seed_time",
+                "Seed time limit (minutes)",
+                "0 = off",
+                &mut state.seed_time_text,
+            );
+        });
+        ui.add_space(8.0);
+        switch_row(
+            ui,
+            w,
+            "Schedule",
+            "Pause transfers outside the daily window and resume them when it opens.",
+            &mut state.draft.schedule_enabled,
+        );
+        ui.columns(2, |cols| {
+            numeric_field(
+                &mut cols[0],
+                "ox_set_schedule_start",
+                "Start hour (UTC)",
+                "0-23",
+                &mut state.schedule_start_text,
+            );
+            numeric_field(
+                &mut cols[1],
+                "ox_set_schedule_stop",
+                "Stop hour (UTC)",
+                "0-23. Start == stop means all day",
+                &mut state.schedule_stop_text,
+            );
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Queue limits, seed limits and the schedule apply while the torrent engine runs. Seed ratio is the session upload/download ratio.")
+                .font(f_reg(10.5))
+                .color(FAINT),
+        );
+    });
+}
+
+fn completion_card(ui: &mut Ui, state: &mut SettingsState) {
+    settings_card(ui, Icon::Check, GREEN, "Completion", |ui| {
+        let w = ui.available_width();
+        switch_row(
+            ui,
+            w,
+            "Notify when a download finishes",
+            "Show a system notification through the tray icon.",
+            &mut state.draft.notify_on_completion,
+        );
+        switch_row(
+            ui,
+            w,
+            "Open folder when a download finishes",
+            "Open the completed torrent's folder in your file manager. Turn off to stay in OxidBit.",
+            &mut state.draft.open_folder_on_completion,
         );
     });
 }

@@ -197,7 +197,7 @@ pub enum PeerEncryptionUi {
     Forced,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsUi {
     pub download_dir: String,
     pub listen_port: u16,
@@ -223,6 +223,29 @@ pub struct SettingsUi {
     pub show_external_ip: bool,
     /// Show the Torrent Health column in the transfers table.
     pub show_health_column: bool,
+    /// Automation: watch a folder for new .torrent files.
+    pub watch_folder_enabled: bool,
+    pub watch_folder: String,
+    /// RSS feed URLs, one per line.
+    pub rss_feeds: String,
+    /// Space-separated keywords; empty accepts every RSS item.
+    pub rss_filter: String,
+    /// Queue limits (0 = unlimited).
+    pub max_active_downloads: u32,
+    pub max_active_seeds: u32,
+    /// Seed limits (0 = off).
+    pub seed_ratio_limit: f64,
+    pub seed_time_limit_minutes: u32,
+    /// Daily schedule using UTC hours (start == stop means all day).
+    pub schedule_enabled: bool,
+    pub schedule_start_hour: u8,
+    pub schedule_stop_hour: u8,
+    /// Completion actions.
+    pub notify_on_completion: bool,
+    pub open_folder_on_completion: bool,
+    /// Privacy: bind torrent sockets to an interface and optional SOCKS5 proxy.
+    pub bind_interface: String,
+    pub proxy_url: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

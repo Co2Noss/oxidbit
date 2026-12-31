@@ -6,7 +6,8 @@ use crate::theme::*;
 use crate::trackers::{TrackersState, trackers_view};
 use crate::transfers::{
     CategoryFilter, DetailTab, StatusFilter, TransfersState, clear_torrent_selection,
-    select_single_torrent, status_count, toolbar, tracker_status_color, transfers_view,
+    select_single_torrent, selected_torrent_ids, status_count, toolbar, tracker_status_color,
+    transfers_view,
 };
 use crate::updates::{badge_colors, top_bar_badge_text, top_bar_badge_tooltip};
 use crate::vpn::vpn_view;
@@ -828,6 +829,9 @@ impl OxidBitApp {
             }
             if hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if *view == View::Settings {
+                let _ = resp.on_hover_text("Settings (Ctrl+,)");
             }
             nx += w + nav_gap;
         }
@@ -1788,11 +1792,126 @@ impl OxidBitApp {
     }
 }
 
+impl OxidBitApp {
+    fn has_open_modal(&self) -> bool {
+        self.add_modal_open
+            || self.remove_target.is_some()
+            || self.review_modal_id.is_some()
+            || self.transfers.review_request.is_some()
+            || self.transfers.open_add_modal
+            || self.transfers.remove_request.is_some()
+    }
+
+    /// Global keyboard shortcuts. Ctrl/Cmd+F and Ctrl/Cmd+, also work from a
+    /// focused text field; single-key shortcuts wait until typing stops and no
+    /// modal dialog is open.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.has_open_modal() {
+            return;
+        }
+        let mut cmd_f = false;
+        let mut cmd_comma = false;
+        let mut cmd_o = false;
+        let mut space = false;
+        ctx.input(|i| {
+            for event in &i.events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                let cmd = modifiers.command && !modifiers.alt && !modifiers.shift;
+                if cmd {
+                    match key {
+                        egui::Key::F => cmd_f = true,
+                        egui::Key::Comma => cmd_comma = true,
+                        egui::Key::O => cmd_o = true,
+                        _ => {}
+                    }
+                } else if *key == egui::Key::Space
+                    && !modifiers.command
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.shift
+                {
+                    space = true;
+                }
+            }
+        });
+        if cmd_f {
+            self.view = View::Transfers;
+            self.transfers.focus_search = true;
+        }
+        if cmd_comma {
+            self.view = View::Settings;
+            self.transfers.goto_settings = false;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if cmd_o {
+            self.open_add_modal();
+        }
+        if space && self.view == View::Transfers {
+            self.toggle_selected_by_space();
+        }
+    }
+
+    /// Space toggles pause/resume for the current torrent selection.
+    fn toggle_selected_by_space(&mut self) {
+        let selected: Vec<(usize, TorrentStateUi)> =
+            selected_torrent_ids(&self.model, &self.transfers)
+                .into_iter()
+                .filter_map(|id| {
+                    self.model
+                        .torrents
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| (id, t.state))
+                })
+                .collect();
+        if selected.is_empty() {
+            return;
+        }
+        if selected
+            .iter()
+            .all(|(_, state)| *state == TorrentStateUi::Paused)
+        {
+            let ids: Vec<usize> = selected.iter().map(|(id, _)| *id).collect();
+            if ids.len() == 1 {
+                self.actions.push(UiAction::Resume(ids[0]));
+            } else {
+                self.actions.push(UiAction::ResumeMany(ids));
+            }
+            return;
+        }
+        let active: Vec<usize> = selected
+            .iter()
+            .filter(|(_, state)| state.is_active())
+            .map(|(id, _)| *id)
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        if active.len() == 1 {
+            self.actions.push(UiAction::Pause(active[0]));
+        } else {
+            self.actions.push(UiAction::PauseMany(active));
+        }
+    }
+}
+
 impl eframe::App for OxidBitApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_dropped(&ctx);
         self.sync_selection();
+        self.handle_shortcuts(&ctx);
 
         Panel::top("ox_top")
             .exact_size(TOP_H)
@@ -2016,11 +2135,12 @@ fn sidebar_drop_button(ui: &mut Ui, width: f32) -> Response {
         font,
         TEAL,
     );
-    if hovered {
+    let resp = if hovered {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         resp
-    }
+    };
+    resp.on_hover_text("Add torrent (Ctrl+O)")
 }
 
 fn smart_view_badge(

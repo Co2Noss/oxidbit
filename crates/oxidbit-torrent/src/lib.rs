@@ -37,9 +37,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, FilePriority as EngineFilePriority,
-    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig, TorrentStats, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig,
+    FilePriority as EngineFilePriority, ListenerMode, ListenerOptions, ManagedTorrent, Session,
+    SessionOptions, SessionPersistenceConfig, TorrentStats, TorrentStatsState,
 };
 pub use librqbit::MseMode;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,13 @@ pub struct TorrentConfig {
     pub blocklist_file: Option<PathBuf>,
     /// MSE/PE (protocol encryption) mode for peer connections.
     pub mse_mode: MseMode,
+    /// Optional network interface to bind engine sockets to (Linux/macOS).
+    /// `None` uses the default route. Ignored on Windows; the VPN gate
+    /// controls engine start/stop there.
+    pub bind_interface: Option<String>,
+    /// Optional SOCKS5 proxy URL (`socks5://[user:pass@]host:port`) for peer
+    /// connections. `None` connects directly.
+    pub proxy_url: Option<String>,
 }
 
 impl Default for TorrentConfig {
@@ -103,6 +110,8 @@ impl Default for TorrentConfig {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Enabled,
+            bind_interface: None,
+            proxy_url: None,
         }
     }
 }
@@ -710,7 +719,35 @@ impl TorrentManager {
 
         let mut opts = SessionOptions::default();
         opts.dht = dht;
-        opts.bind_device_name = None; // not supported on Windows; VPN gate controls start/stop
+        // SO_BINDTODEVICE / IP_BOUND_IF are not available on Windows. There
+        // the VPN gate (and the WireGuard adapter route) controls the path,
+        // so the interface binding option is ignored.
+        #[cfg(not(windows))]
+        {
+            opts.bind_device_name = config
+                .bind_interface
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
+        }
+        #[cfg(windows)]
+        {
+            opts.bind_device_name = None;
+        }
+        if let Some(proxy_url) = config
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            // Keep any existing connect options and route peer TCP
+            // connections through the SOCKS5 proxy. Invalid URLs fail in
+            // Session::new_with_opts and surface as StartFailed below.
+            let mut connect = opts.connect.take().unwrap_or_default();
+            connect.proxy_url = Some(proxy_url.to_string());
+            opts.connect = Some(connect);
+        }
         opts.disable_trackers = false;
         opts.fastresume = true;
         opts.persistence = Some(SessionPersistenceConfig::Json {
@@ -2163,6 +2200,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Enabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         manager.start().await.unwrap();
         let added = manager
@@ -2378,6 +2417,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: Some(list),
             mse_mode: MseMode::Enabled,
+            bind_interface: None,
+            proxy_url: None,
         };
         let manager = TorrentManager::new(config);
         manager
@@ -2477,6 +2518,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Enabled,
+            bind_interface: None,
+            proxy_url: None,
         };
         let manager = TorrentManager::new(config);
         assert!(!manager.is_running());
@@ -3229,6 +3272,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         seeder.start().await.unwrap();
         let seeded = seeder
@@ -3265,6 +3310,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         leecher.start().await.unwrap();
         let leecher_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), leech_port);
@@ -3313,6 +3360,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         observer.start().await.unwrap();
         let observer_session = observer.session().unwrap();
@@ -3408,6 +3457,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: seeder_mode,
+            bind_interface: None,
+            proxy_url: None,
         });
         seeder.start().await.unwrap();
         let seeded = seeder
@@ -3451,6 +3502,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: leecher_mode,
+            bind_interface: None,
+            proxy_url: None,
         });
         leecher.start().await.unwrap();
         let session = leecher.session().unwrap();
@@ -3697,6 +3750,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         manager.start().await.unwrap();
         let added = manager
@@ -3846,6 +3901,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         manager.start().await.unwrap();
         manager
@@ -4500,6 +4557,8 @@ mod tests {
                 ipv4_only: true,
                 blocklist_file: None,
                 mse_mode: MseMode::Disabled,
+                bind_interface: None,
+                proxy_url: None,
             })
         };
 
@@ -4778,6 +4837,8 @@ mod tests {
                 ipv4_only: true,
                 blocklist_file: None,
                 mse_mode: MseMode::Disabled,
+                bind_interface: None,
+                proxy_url: None,
             })
         };
 
@@ -4999,6 +5060,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         manager.start().await.unwrap();
         let added = manager
@@ -5123,6 +5186,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         seeder.start().await.unwrap();
         let seeded = seeder
@@ -5165,6 +5230,8 @@ mod tests {
             ipv4_only: true,
             blocklist_file: None,
             mse_mode: MseMode::Disabled,
+            bind_interface: None,
+            proxy_url: None,
         });
         leecher.start().await.unwrap();
         let session = leecher.session().unwrap();

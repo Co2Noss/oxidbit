@@ -5,6 +5,7 @@
 // the app starts. CLI modes attach to the parent console (see `main`).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod automation;
 mod backend;
 mod gate;
 mod log;
@@ -14,13 +15,14 @@ mod settings;
 mod shell;
 mod window_state;
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use oxidbit_gui::{OxidBitApp, UiAction, VpnModeUi};
+use oxidbit_gui::{OxidBitApp, TorrentStateUi, UiAction, VpnModeUi};
 use oxidbit_platform::{InstanceRole, SingleInstance, TrayIcon, TrayOptions};
 use oxidbit_vpn::check_gate;
 use tokio::sync::mpsc;
@@ -343,6 +345,9 @@ struct BackendApp {
     tray_presenter: TrayPresenter,
     prev_gate_open: bool,
     prev_vpn_mode: VpnModeUi,
+    prev_show_tray: bool,
+    tray_last_sync: Option<Instant>,
+    prev_complete: HashMap<usize, bool>,
     tray_hint_shown: bool,
     hint_path: std::path::PathBuf,
     placement: window_state::WindowPlacementTracker,
@@ -384,6 +389,9 @@ impl BackendApp {
             tray_presenter: TrayPresenter::new(texts, initial.settings.show_tray_icon),
             prev_gate_open: initial.vpn.gate_open,
             prev_vpn_mode: initial.vpn.mode,
+            prev_show_tray: initial.settings.show_tray_icon,
+            tray_last_sync: None,
+            prev_complete: HashMap::new(),
             tray_hint_shown,
             hint_path,
             placement,
@@ -394,6 +402,43 @@ impl BackendApp {
         if self.model_rx.has_changed().unwrap_or(false) {
             let model = self.model_rx.borrow_and_update().clone();
             self.app.set_model(model);
+        }
+    }
+
+    /// Notify once when a torrent finishes, then run the optional completion
+    /// action. The first observed model only records existing completed torrents,
+    /// so a restart does not replay notifications for old downloads.
+    fn handle_completions(&mut self, model: &oxidbit_gui::UiModel) {
+        let mut completed = Vec::new();
+        let mut present = HashSet::new();
+        for torrent in &model.torrents {
+            present.insert(torrent.id);
+            let complete = matches!(
+                torrent.state,
+                TorrentStateUi::Completed | TorrentStateUi::Seeding
+            ) || torrent.progress >= 0.999;
+            let previous = self.prev_complete.insert(torrent.id, complete);
+            if complete && previous == Some(false) {
+                completed.push((torrent.name.clone(), torrent.save_path.clone()));
+            }
+        }
+        self.prev_complete.retain(|id, _| present.contains(id));
+        for (name, save_path) in completed {
+            if model.settings.notify_on_completion {
+                if let Some(tray) = self.tray.as_ref() {
+                    let _ = tray.notify("Download complete", &format!("{name} finished"));
+                }
+            }
+            if model.settings.open_folder_on_completion {
+                let path = if !save_path.trim().is_empty() {
+                    save_path
+                } else {
+                    model.settings.download_dir.clone()
+                };
+                if !path.trim().is_empty() {
+                    let _ = oxidbit_platform::open_in_explorer(Path::new(&path));
+                }
+            }
         }
     }
 
@@ -459,6 +504,7 @@ impl eframe::App for BackendApp {
             snapshot.settings.show_tray_icon,
         );
         apply_shell_commands(ctx, &pref_commands);
+        self.handle_completions(&snapshot);
 
         if !self.started {
             self.started = true;
@@ -474,9 +520,22 @@ impl eframe::App for BackendApp {
             }
         }
 
-        let texts = tray_texts(&snapshot);
-        self.tray_presenter
-            .sync(self.tray.as_ref(), texts, snapshot.settings.show_tray_icon);
+        // Routine tray text updates are throttled to once every 2 seconds.
+        // Gate, VPN mode and tray visibility changes sync immediately so the
+        // tray never shows a stale safety state.
+        let force_tray_sync = self.tray_last_sync.is_none()
+            || self.prev_gate_open != snapshot.vpn.gate_open
+            || self.prev_vpn_mode != snapshot.vpn.mode
+            || self.prev_show_tray != snapshot.settings.show_tray_icon;
+        let tray_due = self
+            .tray_last_sync
+            .map_or(true, |last| last.elapsed() >= Duration::from_secs(2));
+        if force_tray_sync || tray_due {
+            let texts = tray_texts(&snapshot);
+            self.tray_presenter
+                .sync(self.tray.as_ref(), texts, snapshot.settings.show_tray_icon);
+            self.tray_last_sync = Some(Instant::now());
+        }
         // Activation from a second launch must restore the window even when
         // there is no tray handle at all (spawn failed or tray unavailable).
         if self.signals.show.swap(false, Ordering::SeqCst) {
@@ -513,6 +572,7 @@ impl eframe::App for BackendApp {
         }
         self.prev_gate_open = snapshot.vpn.gate_open;
         self.prev_vpn_mode = snapshot.vpn.mode;
+        self.prev_show_tray = snapshot.settings.show_tray_icon;
 
         self.placement.observe(ctx, self.shell.is_hidden());
 

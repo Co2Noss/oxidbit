@@ -1073,6 +1073,8 @@ fn demo_model() -> UiModel {
         magnet_handler_registered: true,
         show_external_ip: true,
         show_health_column: false,
+        notify_on_completion: true,
+        ..SettingsUi::default()
     };
 
     if std::env::var("OXIDBIT_DEMO_VPN")

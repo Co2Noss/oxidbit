@@ -165,6 +165,9 @@ pub enum InternalEvent {
     PickedBlocklistFile(Option<PathBuf>),
     PickedWireguardConf(Option<PathBuf>),
     PickedDownloadDir(Option<PathBuf>),
+    RssFetched {
+        bodies: Vec<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,6 +1048,14 @@ pub struct Backend {
     last_history_push: Instant,
     last_publish: Instant,
 
+    // Automation: watch folder, RSS feeds, queue/schedule/seed rules.
+    automation: crate::automation::AutomationState,
+    automation_started: Instant,
+    last_watch_scan: Option<Instant>,
+    last_rss_poll: Option<Instant>,
+    rss_polling: bool,
+    last_queue_enforce: Option<Instant>,
+
     magnet_registered: bool,
     torrent_registered: bool,
     nord_installed: bool,
@@ -1211,6 +1222,12 @@ impl Backend {
             history: VecDeque::new(),
             last_history_push: Instant::now(),
             last_publish: Instant::now() - Duration::from_secs(1),
+            automation: crate::automation::AutomationState::new(),
+            automation_started: Instant::now(),
+            last_watch_scan: None,
+            last_rss_poll: None,
+            rss_polling: false,
+            last_queue_enforce: None,
             magnet_registered,
             torrent_registered,
             nord_installed,
@@ -1934,6 +1951,7 @@ impl Backend {
         self.maybe_start_own_ip_probe();
         self.maybe_start_update_check();
         self.maybe_start_engine().await;
+        self.automation_tick().await;
 
         if self.gate_open
             && self.gate_shared.local_ok()
@@ -1941,6 +1959,71 @@ impl Backend {
             && !self.engine_starting
         {
             self.pump_pending();
+        }
+    }
+
+    /// Watch folder, RSS polling and schedule/queue/seed enforcement. Runs on
+    /// the backend tick; network RSS polls are bounded and infrequent so normal
+    /// input handling is not held up for long.
+    async fn automation_tick(&mut self) {
+        let cfg = crate::automation::AutomationConfig::from_settings(&self.settings);
+        let now = Instant::now();
+
+        if self
+            .last_watch_scan
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5))
+        {
+            self.last_watch_scan = Some(now);
+            if cfg.watch_folder_enabled {
+                let paths = self.automation.scan_watch_folder(&cfg);
+                for path in paths.into_iter().take(20) {
+                    self.enqueue_raw(&path);
+                }
+            }
+        }
+
+        let rss_due = match self.last_rss_poll {
+            Some(last) => now.duration_since(last) >= Duration::from_secs(15 * 60),
+            None => now.duration_since(self.automation_started) >= Duration::from_secs(10),
+        };
+        if rss_due && !cfg.rss_feeds.is_empty() && !self.rss_polling {
+            self.last_rss_poll = Some(now);
+            self.rss_polling = true;
+            let urls = cfg.rss_feeds.clone();
+            let tx = self.input_tx.clone();
+            tokio::spawn(async move {
+                let bodies = crate::automation::fetch_rss(&urls).await;
+                let _ = tx.send(Input::Internal(InternalEvent::RssFetched { bodies }));
+            });
+        }
+
+        if self
+            .last_queue_enforce
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        {
+            self.last_queue_enforce = Some(now);
+            if self.gate_open
+                && self.gate_shared.local_ok()
+                && self.torrent.is_running()
+                && !self.engine_starting
+            {
+                let mut torrents: Vec<TorrentUi> = self
+                    .engine_snapshot
+                    .torrents
+                    .iter()
+                    .cloned()
+                    .map(torrent_to_ui)
+                    .collect();
+                apply_saved_upload_totals(&mut torrents, &self.torrent_stats);
+                let hour = ((now_unix() / 3600) % 24) as u8;
+                let actions = self.automation.enforce(&cfg, &torrents, hour);
+                if !actions.pause.is_empty() {
+                    self.pause_torrents(&actions.pause).await;
+                }
+                if !actions.resume.is_empty() {
+                    self.resume_torrents(&actions.resume).await;
+                }
+            }
         }
     }
 
@@ -4155,6 +4238,14 @@ impl Backend {
 
     async fn handle_internal(&mut self, event: InternalEvent) {
         match event {
+            InternalEvent::RssFetched { bodies } => {
+                self.rss_polling = false;
+                let cfg = crate::automation::AutomationConfig::from_settings(&self.settings);
+                let links = self.automation.process_rss_bodies(&cfg, &bodies);
+                for link in links.into_iter().take(20) {
+                    self.enqueue_raw(&link);
+                }
+            }
             InternalEvent::GateLocal {
                 report,
                 epoch,
@@ -5334,6 +5425,12 @@ mod tests {
             history: VecDeque::new(),
             last_history_push: Instant::now(),
             last_publish: Instant::now(),
+            automation: crate::automation::AutomationState::new(),
+            automation_started: Instant::now(),
+            last_watch_scan: None,
+            last_rss_poll: None,
+            rss_polling: false,
+            last_queue_enforce: None,
             magnet_registered: false,
             torrent_registered: false,
             nord_installed: false,

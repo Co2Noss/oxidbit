@@ -135,6 +135,44 @@ pub struct PersistedSettings {
     /// Windows: launch OxidBit when the user signs in. Off by default.
     #[serde(default)]
     pub start_with_windows: bool,
+    /// Automation: scan a folder for new .torrent files.
+    #[serde(default)]
+    pub watch_folder_enabled: bool,
+    #[serde(default)]
+    pub watch_folder: PathBuf,
+    /// RSS feed URLs, one per line in the UI.
+    #[serde(default)]
+    pub rss_feeds: Vec<String>,
+    /// Space-separated keywords; empty accepts every RSS item.
+    #[serde(default)]
+    pub rss_filter: String,
+    /// Queue limits (0 = unlimited).
+    #[serde(default)]
+    pub max_active_downloads: u32,
+    #[serde(default)]
+    pub max_active_seeds: u32,
+    /// Seed limits (0 = off).
+    #[serde(default)]
+    pub seed_ratio_limit: f64,
+    #[serde(default)]
+    pub seed_time_limit_minutes: u32,
+    /// Daily schedule using local hours (start == stop means all day).
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    #[serde(default)]
+    pub schedule_start_hour: u8,
+    #[serde(default)]
+    pub schedule_stop_hour: u8,
+    /// Completion actions.
+    #[serde(default = "default_true")]
+    pub notify_on_completion: bool,
+    #[serde(default)]
+    pub open_folder_on_completion: bool,
+    /// Privacy: bind torrent sockets to an interface and optional SOCKS5 proxy.
+    #[serde(default)]
+    pub bind_interface: String,
+    #[serde(default)]
+    pub proxy_url: String,
     pub vpn_mode: VpnModeSetting,
     pub baseline_direct_ip: Option<IpAddr>,
     pub wireguard_config_path: Option<PathBuf>,
@@ -165,6 +203,21 @@ impl Default for PersistedSettings {
             close_to_tray: true,
             show_tray_icon: true,
             start_with_windows: false,
+            watch_folder_enabled: false,
+            watch_folder: PathBuf::new(),
+            rss_feeds: Vec::new(),
+            rss_filter: String::new(),
+            max_active_downloads: 0,
+            max_active_seeds: 0,
+            seed_ratio_limit: 0.0,
+            seed_time_limit_minutes: 0,
+            schedule_enabled: false,
+            schedule_start_hour: 0,
+            schedule_stop_hour: 0,
+            notify_on_completion: true,
+            open_folder_on_completion: false,
+            bind_interface: String::new(),
+            proxy_url: String::new(),
             vpn_mode: VpnModeSetting::Direct,
             baseline_direct_ip: None,
             wireguard_config_path: None,
@@ -254,6 +307,46 @@ impl PersistedSettings {
         self.upload_limit_kib = self.upload_limit_kib.min(10_000_000);
         self.max_peers_per_torrent = self.max_peers_per_torrent.min(10_000);
         self.tracker_refresh_hours = self.tracker_refresh_hours.min(168);
+        self.max_active_downloads = self.max_active_downloads.min(1000);
+        self.max_active_seeds = self.max_active_seeds.min(1000);
+        if !self.seed_ratio_limit.is_finite() || self.seed_ratio_limit < 0.0 {
+            self.seed_ratio_limit = 0.0;
+        }
+        self.seed_ratio_limit = self.seed_ratio_limit.min(100.0);
+        self.seed_time_limit_minutes = self.seed_time_limit_minutes.min(525_600);
+        if self.schedule_start_hour > 23 {
+            self.schedule_start_hour = 0;
+        }
+        if self.schedule_stop_hour > 23 {
+            self.schedule_stop_hour = 0;
+        }
+        self.rss_feeds = self
+            .rss_feeds
+            .iter()
+            .map(|f| f.trim().to_string())
+            .filter(|f| {
+                (f.starts_with("https://") || f.starts_with("http://"))
+                    && f.len() <= 2048
+            })
+            .take(32)
+            .collect();
+        self.rss_filter = self.rss_filter.trim().chars().take(200).collect();
+        self.watch_folder = PathBuf::from(
+            self.watch_folder
+                .to_string_lossy()
+                .trim()
+                .chars()
+                .take(4096)
+                .collect::<String>(),
+        );
+        self.bind_interface = self
+            .bind_interface
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        self.proxy_url = self.proxy_url.trim().chars().take(512).collect();
         if self.settings_rev == 0 {
             self.settings_rev = 1;
         }
@@ -301,6 +394,10 @@ impl PersistedSettings {
             ipv4_only: self.ipv4_only,
             blocklist_file: None,
             mse_mode: self.peer_encryption.to_mse_mode(),
+            bind_interface: (!self.bind_interface.trim().is_empty())
+                .then(|| self.bind_interface.trim().to_string()),
+            proxy_url: (!self.proxy_url.trim().is_empty())
+                .then(|| self.proxy_url.trim().to_string()),
         }
     }
 
@@ -331,6 +428,21 @@ impl PersistedSettings {
             magnet_handler_registered: magnet_registered,
             show_external_ip: self.show_external_ip,
             show_health_column: self.show_health_column,
+            watch_folder_enabled: self.watch_folder_enabled,
+            watch_folder: self.watch_folder.to_string_lossy().into_owned(),
+            rss_feeds: self.rss_feeds.join("\n"),
+            rss_filter: self.rss_filter.clone(),
+            max_active_downloads: self.max_active_downloads,
+            max_active_seeds: self.max_active_seeds,
+            seed_ratio_limit: self.seed_ratio_limit,
+            seed_time_limit_minutes: self.seed_time_limit_minutes,
+            schedule_enabled: self.schedule_enabled,
+            schedule_start_hour: self.schedule_start_hour,
+            schedule_stop_hour: self.schedule_stop_hour,
+            notify_on_completion: self.notify_on_completion,
+            open_folder_on_completion: self.open_folder_on_completion,
+            bind_interface: self.bind_interface.clone(),
+            proxy_url: self.proxy_url.clone(),
         }
     }
 
@@ -344,6 +456,9 @@ impl PersistedSettings {
         if !(1024..=65535).contains(&ui.listen_port) {
             return Err("Listen port must be between 1024 and 65535.".to_string());
         }
+        if ui.watch_folder_enabled && ui.watch_folder.trim().is_empty() {
+            return Err("Choose a watch folder or turn off Watch folder.".to_string());
+        }
         if ui.download_limit_kib > 10_000_000 || ui.upload_limit_kib > 10_000_000 {
             return Err("Rate limits must be at most 10,000,000 KiB/s (10 GB/s).".to_string());
         }
@@ -353,6 +468,50 @@ impl PersistedSettings {
         if ui.tracker_refresh_hours > 168 {
             return Err("Tracker refresh interval must be between 0 and 168 hours.".to_string());
         }
+        if ui.max_active_downloads > 1000 || ui.max_active_seeds > 1000 {
+            return Err("Active queue limits must be between 0 and 1000.".to_string());
+        }
+        if !ui.seed_ratio_limit.is_finite()
+            || !(0.0..=100.0).contains(&ui.seed_ratio_limit)
+        {
+            return Err("Seed ratio limit must be between 0 and 100 (0 = off).".to_string());
+        }
+        if ui.seed_time_limit_minutes > 525_600 {
+            return Err("Seed time limit must be at most 525,600 minutes (1 year).".to_string());
+        }
+        if ui.schedule_start_hour > 23 || ui.schedule_stop_hour > 23 {
+            return Err("Schedule hours must be between 0 and 23.".to_string());
+        }
+        let rss_feeds: Vec<String> = ui
+            .rss_feeds
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        if rss_feeds.len() > 32 {
+            return Err("Use at most 32 RSS feeds.".to_string());
+        }
+        if rss_feeds
+            .iter()
+            .any(|url| !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048)
+        {
+            return Err("RSS feeds must be http:// or https:// URLs, one per line.".to_string());
+        }
+        let rss_filter = ui.rss_filter.trim().to_string();
+        if rss_filter.chars().count() > 200 {
+            return Err("RSS filter must be at most 200 characters.".to_string());
+        }
+        let bind_interface = ui.bind_interface.trim().to_string();
+        if bind_interface.len() > 128 || bind_interface.chars().any(char::is_control) {
+            return Err("Interface name must be at most 128 characters.".to_string());
+        }
+        let proxy_url = ui.proxy_url.trim().to_string();
+        if !proxy_url.is_empty()
+            && (!proxy_url.starts_with("socks5://") || proxy_url.len() > 512)
+        {
+            return Err("Proxy URL must start with socks5:// and be at most 512 characters.".to_string());
+        }
         let engine_changed = self.download_dir != Path::new(dir)
             || self.listen_port != ui.listen_port
             || self.download_limit_kib != ui.download_limit_kib
@@ -361,7 +520,9 @@ impl PersistedSettings {
             || self.dht_enabled != ui.dht_enabled
             || self.lsd_enabled != ui.lsd_enabled
             || self.ipv4_only != ui.ipv4_only
-            || self.peer_encryption != PeerEncryptionSetting::from_ui(ui.peer_encryption);
+            || self.peer_encryption != PeerEncryptionSetting::from_ui(ui.peer_encryption)
+            || self.bind_interface.trim() != bind_interface
+            || self.proxy_url.trim() != proxy_url;
         self.download_dir = PathBuf::from(dir);
         self.listen_port = ui.listen_port;
         self.download_limit_kib = ui.download_limit_kib;
@@ -380,6 +541,21 @@ impl PersistedSettings {
         self.start_with_windows = ui.start_with_windows;
         self.show_external_ip = ui.show_external_ip;
         self.show_health_column = ui.show_health_column;
+        self.watch_folder_enabled = ui.watch_folder_enabled;
+        self.watch_folder = PathBuf::from(ui.watch_folder.trim());
+        self.rss_feeds = rss_feeds;
+        self.rss_filter = rss_filter;
+        self.max_active_downloads = ui.max_active_downloads;
+        self.max_active_seeds = ui.max_active_seeds;
+        self.seed_ratio_limit = ui.seed_ratio_limit;
+        self.seed_time_limit_minutes = ui.seed_time_limit_minutes;
+        self.schedule_enabled = ui.schedule_enabled;
+        self.schedule_start_hour = ui.schedule_start_hour;
+        self.schedule_stop_hour = ui.schedule_stop_hour;
+        self.notify_on_completion = ui.notify_on_completion;
+        self.open_folder_on_completion = ui.open_folder_on_completion;
+        self.bind_interface = bind_interface;
+        self.proxy_url = proxy_url;
         Ok(engine_changed)
     }
 
