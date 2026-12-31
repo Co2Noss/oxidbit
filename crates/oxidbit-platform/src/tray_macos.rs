@@ -53,11 +53,17 @@ unsafe extern "C" {
 }
 
 // On Apple platforms the dispatch functions live in libSystem (libdispatch
-// is re-exported there); without this link attribute the release executable
-// fails to link `_dispatch_get_main_queue`.
+// is re-exported there). `dispatch_get_main_queue()` is an inline function in
+// the SDK headers, not an exported symbol; the real symbol is the global
+// `_dispatch_main_q` object.
+#[repr(C)]
+struct DispatchObject {
+    _private: [u8; 0],
+}
+
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
-    fn dispatch_get_main_queue() -> *mut c_void;
+    static _dispatch_main_q: DispatchObject;
     fn dispatch_async_f(
         queue: *mut c_void,
         context: *mut c_void,
@@ -116,8 +122,9 @@ fn on_main_thread() -> bool {
 }
 
 fn main_queue() -> *mut c_void {
-    // SAFETY: dispatch_get_main_queue has no preconditions.
-    unsafe { dispatch_get_main_queue() }
+    // SAFETY: `_dispatch_main_q` is the valid main-queue object exported by
+    // libSystem; `dispatch_async_f`/`dispatch_sync_f` accept this pointer.
+    unsafe { std::ptr::addr_of!(_dispatch_main_q) as *mut c_void }
 }
 
 unsafe fn selector(name: &str) -> *mut c_void {
