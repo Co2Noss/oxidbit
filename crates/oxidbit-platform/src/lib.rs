@@ -1782,6 +1782,10 @@ fn process_forward_line(line: &str, queue: &Arc<Mutex<VecDeque<String>>>) {
 }
 
 fn handle_connection(stream: TcpStream, queue: &Arc<Mutex<VecDeque<String>>>) {
+    // BSD/macOS accepted sockets inherit O_NONBLOCK from the non-blocking
+    // listener, which makes the first read return WouldBlock and drop the
+    // forwarded magnet. Switch the connection back to blocking mode first.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     // Bound the bytes a local client can make us read per connection.
