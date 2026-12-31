@@ -138,6 +138,12 @@ impl SettingsState {
             if new.close_to_tray != old.close_to_tray {
                 self.draft.close_to_tray = new.close_to_tray;
             }
+            if new.show_tray_icon != old.show_tray_icon {
+                self.draft.show_tray_icon = new.show_tray_icon;
+            }
+            if new.start_with_windows != old.start_with_windows {
+                self.draft.start_with_windows = new.start_with_windows;
+            }
             // The backend bumps settings_rev after a handler action. Sync the
             // draft from the real platform state even when the result is still
             // false (for example if only one of the two handlers registered).
@@ -347,7 +353,9 @@ pub(crate) fn settings_view(
                         ui.add_space(10.0);
                         crate::updates::updates_card(ui, version, &model.update, actions);
                         ui.add_space(10.0);
-                        windows_card(ui, model, state, actions);
+                        window_tray_card(ui, state);
+                        ui.add_space(10.0);
+                        handlers_card(ui, model, state, actions);
                         ui.add_space(10.0);
                         about_card(ui, version, model);
                     },
@@ -621,14 +629,84 @@ fn platform_handlers_registered(model: &UiModel) -> bool {
     model.platform.magnet_handler_registered && model.platform.torrent_handler_registered
 }
 
-fn windows_card(
+fn window_tray_card(ui: &mut Ui, state: &mut SettingsState) {
+    let tray_note = if cfg!(windows) {
+        "Minimize to tray and Close to tray apply to the title-bar buttons, Win+Down, Alt+F4 and the taskbar menu. The tray icon menu has Show OxidBit, Pause all, Resume all, Open download folder and Exit OxidBit."
+    } else {
+        "Minimize to tray and Close to tray apply to the title-bar buttons and the window manager's minimize and close actions. The tray icon menu has Show OxidBit, Pause all, Resume all, Open download folder and Exit OxidBit."
+    };
+    settings_card(ui, Icon::Gear, BLUE, "Window and tray", |ui| {
+        let w = ui.available_width();
+        switch_row(
+            ui,
+            w,
+            "Minimize to tray",
+            "Hide OxidBit in the tray when minimized. Turn off to minimize to the taskbar.",
+            &mut state.draft.minimize_to_tray,
+        );
+        switch_row(
+            ui,
+            w,
+            "Close to tray",
+            "Hide OxidBit in the tray when closed. Turn off to exit when you close the window.",
+            &mut state.draft.close_to_tray,
+        );
+        let start_minimized_hint = if state.draft.minimize_to_tray {
+            "Launch OxidBit in the tray instead of showing the main window."
+        } else {
+            "Launch OxidBit minimized to the taskbar instead of showing the main window."
+        };
+        switch_row(
+            ui,
+            w,
+            "Start minimized",
+            start_minimized_hint,
+            &mut state.draft.start_minimized,
+        );
+        switch_row(
+            ui,
+            w,
+            "Show tray icon",
+            "Show the OxidBit icon in the notification area. Turn off to use only the taskbar and exit when the window closes.",
+            &mut state.draft.show_tray_icon,
+        );
+        if cfg!(windows) {
+            switch_row(
+                ui,
+                w,
+                "Start with Windows",
+                "Launch OxidBit when you sign in to Windows. Start minimized decides whether it opens in the tray.",
+                &mut state.draft.start_with_windows,
+            );
+        }
+        ui.add_space(6.0);
+        let (line, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [line.left_center(), line.right_center()],
+            Stroke::new(1.0, BORDER_SOFT),
+        );
+        ui.add_space(4.0);
+        switch_row(
+            ui,
+            w,
+            "Show external IP in status bar",
+            "Shows your public IP at the bottom right when it is known, including Direct connection mode.",
+            &mut state.draft.show_external_ip,
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new(tray_note).font(f_reg(10.5)).color(FAINT));
+    });
+}
+
+fn handlers_card(
     ui: &mut Ui,
     model: &UiModel,
     state: &mut SettingsState,
     actions: &mut Vec<UiAction>,
 ) {
     let card_title = if cfg!(windows) {
-        "Windows integration"
+        "File handlers"
     } else if cfg!(target_os = "linux") {
         "Desktop integration"
     } else {
@@ -652,7 +730,7 @@ fn windows_card(
     } else {
         "File handler registration is not available on this platform."
     };
-    settings_card(ui, Icon::Gear, BLUE, card_title, |ui| {
+    settings_card(ui, Icon::File, TEAL, card_title, |ui| {
         let w = ui.available_width();
         if cfg!(any(windows, target_os = "linux")) {
             let mut handler = state.draft.magnet_handler_registered;
@@ -704,69 +782,6 @@ fn windows_card(
                 .font(f_reg(10.5))
                 .color(FAINT),
         );
-        ui.add_space(6.0);
-        let (line, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().line_segment(
-            [line.left_center(), line.right_center()],
-            Stroke::new(1.0, BORDER_SOFT),
-        );
-        ui.add_space(4.0);
-        if cfg!(windows) {
-            switch_row(
-                ui,
-                w,
-                "Minimize to tray",
-                "Hide OxidBit in the tray when minimized. Turn off to minimize to the taskbar.",
-                &mut state.draft.minimize_to_tray,
-            );
-            switch_row(
-                ui,
-                w,
-                "Close to tray",
-                "Hide OxidBit in the tray when closed. Turn off to exit when you close the window.",
-                &mut state.draft.close_to_tray,
-            );
-        }
-        let start_minimized_hint = if cfg!(windows) {
-            if state.draft.minimize_to_tray {
-                "Launch OxidBit in the tray instead of showing the main window."
-            } else {
-                "Launch OxidBit minimized to the taskbar instead of showing the main window."
-            }
-        } else {
-            "Launch OxidBit minimized instead of showing the main window."
-        };
-        switch_row(
-            ui,
-            w,
-            "Start minimized",
-            start_minimized_hint,
-            &mut state.draft.start_minimized,
-        );
-        ui.add_space(6.0);
-        let (line, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().line_segment(
-            [line.left_center(), line.right_center()],
-            Stroke::new(1.0, BORDER_SOFT),
-        );
-        ui.add_space(4.0);
-        switch_row(
-            ui,
-            w,
-            "Show external IP in status bar",
-            "Shows your public IP at the bottom right when it is known, including Direct connection mode.",
-            &mut state.draft.show_external_ip,
-        );
-        if cfg!(windows) {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Minimize to tray and Close to tray apply to the title-bar buttons, Win+Down, Alt+F4 and the taskbar menu. The tray icon menu always has Show OxidBit and Exit OxidBit.")
-                    .font(f_reg(10.5))
-                    .color(FAINT),
-            );
-        }
     });
 }
 
@@ -832,6 +847,11 @@ fn about_card(ui: &mut Ui, version: &str, model: &UiModel) {
         });
 }
 
+/// Accessible name and description for a custom switch.
+fn switch_accessibility<'a>(title: &'a str, desc: &'a str) -> (&'a str, &'a str) {
+    (title.trim(), desc.trim())
+}
+
 /// Custom toggle row. Returns true when the value changed.
 fn switch_row(ui: &mut Ui, width: f32, title: &str, desc: &str, value: &mut bool) -> bool {
     let height = 44.0;
@@ -854,6 +874,15 @@ fn switch_row(ui: &mut Ui, width: f32, title: &str, desc: &str, value: &mut bool
         *value = !*value;
     }
     let on = *value;
+    // Expose the painted switch to screen readers and UI Automation as a
+    // named switch with a checked state and its description as help text.
+    let (name, description) = switch_accessibility(title, desc);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), on, name)
+    });
+    let _ = ui
+        .ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_description(description));
     let hovered = resp.hovered();
     let p = ui.painter().clone();
     if hovered {
@@ -934,18 +963,29 @@ mod tests {
         model.settings.listen_port = 51413;
         model.settings.minimize_to_tray = true;
         model.settings.close_to_tray = true;
+        model.settings.show_tray_icon = true;
+        model.settings.start_with_windows = false;
         model.settings_rev = 1;
         let mut state = SettingsState::new(&model);
         assert!(!state.dirty());
 
-        // Turning both tray options off saves them in the draft; the backend
-        // stores them without an engine restart.
+        // Turning tray options off and enabling startup saves them in the
+        // draft; the backend stores them without an engine restart.
         state.draft.minimize_to_tray = false;
         state.draft.close_to_tray = false;
+        state.draft.show_tray_icon = false;
+        state.draft.start_with_windows = true;
         let mut actions = Vec::new();
         state.save(&mut actions);
         assert!(
-            matches!(actions.as_slice(), [UiAction::SaveSettings(s)] if !s.minimize_to_tray && !s.close_to_tray),
+            matches!(
+                actions.as_slice(),
+                [UiAction::SaveSettings(s)]
+                    if !s.minimize_to_tray
+                        && !s.close_to_tray
+                        && !s.show_tray_icon
+                        && s.start_with_windows
+            ),
             "unexpected actions: {actions:?}"
         );
 
@@ -953,11 +993,26 @@ mod tests {
         model.settings_rev = 2;
         model.settings.minimize_to_tray = false;
         model.settings.close_to_tray = false;
+        model.settings.show_tray_icon = false;
+        model.settings.start_with_windows = true;
         state.apply_model(&model);
         assert!(!state.dirty());
         let saved = state.collect().unwrap();
         assert!(!saved.minimize_to_tray);
         assert!(!saved.close_to_tray);
+        assert!(!saved.show_tray_icon);
+        assert!(saved.start_with_windows);
+    }
+
+    #[test]
+    fn switch_accessibility_names_the_switch_and_describes_it() {
+        let (name, description) = switch_accessibility(
+            "Minimize to tray",
+            "Hide OxidBit in the tray when minimized.",
+        );
+        assert_eq!(name, "Minimize to tray");
+        assert_eq!(description, "Hide OxidBit in the tray when minimized.");
+        assert_eq!(switch_accessibility("DHT", "  "), ("DHT", ""));
     }
 
     #[test]

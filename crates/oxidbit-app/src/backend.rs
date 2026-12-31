@@ -3931,8 +3931,25 @@ impl Backend {
 
     async fn save_settings_from_ui(&mut self, draft: SettingsUi) {
         let old_hours = self.settings.tracker_refresh_hours;
+        let old_start_with_windows = self.settings.start_with_windows;
         match self.settings.apply_settings_ui(&draft) {
             Ok(engine_changed) => {
+                // Sync the per-user startup entry only when the choice changed.
+                // On failure, roll the option back so the saved settings match
+                // what Windows is actually doing.
+                let start_with_windows_error = if self.settings.start_with_windows
+                    != old_start_with_windows
+                {
+                    match platform::set_start_with_windows(self.settings.start_with_windows) {
+                        Ok(()) => None,
+                        Err(err) => {
+                            self.settings.start_with_windows = old_start_with_windows;
+                            Some(err.to_string())
+                        }
+                    }
+                } else {
+                    None
+                };
                 self.settings_rev = self.settings_rev.wrapping_add(1).max(1);
                 self.settings.settings_rev = self.settings_rev;
                 self.save_settings_now();
@@ -3943,9 +3960,18 @@ impl Backend {
                         Some(now_unix() + self.settings.tracker_refresh_hours as u64 * 3600)
                     };
                 }
+                let was_running = self.torrent.is_running();
                 if engine_changed {
-                    let was_running = self.torrent.is_running();
                     self.apply_engine_config_change().await;
+                }
+                if let Some(err) = start_with_windows_error {
+                    self.notice(
+                        NoticeLevel::Error,
+                        format!(
+                            "Settings saved, but Start with Windows could not be changed: {err}"
+                        ),
+                    );
+                } else if engine_changed {
                     self.notice(
                         NoticeLevel::Success,
                         if self.gate_open && was_running {

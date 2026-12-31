@@ -11,6 +11,8 @@ mod log;
 mod parse;
 mod safety;
 mod settings;
+mod shell;
+mod window_state;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,13 +20,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use oxidbit_gui::{OxidBitApp, VpnModeUi};
+use oxidbit_gui::{OxidBitApp, UiAction, VpnModeUi};
 use oxidbit_platform::{InstanceRole, SingleInstance, TrayIcon, TrayOptions};
 use oxidbit_vpn::check_gate;
 use tokio::sync::mpsc;
 
 use crate::backend::{Backend, Input, smoke_summary};
 use crate::settings::{PersistedSettings, app_config_dir};
+use crate::shell::{
+    CloseRequest, ShellCommand, ShellExit, TrayWindowState, apply_shell_commands,
+    gate_closed_warning, tray_signal, tray_texts,
+};
+use crate::window_state::WindowPlacement;
 
 struct Cli {
     help: bool,
@@ -98,7 +105,7 @@ OPTIONS:\n\
                          Exit code 0 when the final state matches the mode: Direct\n\
                          needs gate open + engine running; VPN modes need closed + stopped.\n\
     --smoke-seconds=N    Duration of the headless run in seconds (3 to 600, default 10).\n\
-    --minimized          Start minimized. On Windows, starts in the tray when Minimize to tray is on.\n\
+    --minimized          Start minimized. Starts in the tray when Show tray icon and Minimize to tray are on.\n\
     -h, --help           Show this help.\n\
     -V, --version        Show the version.\n\
 \n\
@@ -314,178 +321,37 @@ fn run_smoke(cli: Cli, settings_path: &Path, trackers_path: &Path) -> ExitCode {
     }
 }
 
-/// Viewport actions chosen by the window shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShellCommand {
-    Minimize,
-    Unminimize,
-    Hide,
-    Show,
-    Focus,
-    CancelClose,
-}
-
-fn apply_shell_commands(ctx: &egui::Context, commands: &[ShellCommand]) {
-    for command in commands {
-        let command = match command {
-            ShellCommand::Minimize => egui::ViewportCommand::Minimized(true),
-            ShellCommand::Unminimize => egui::ViewportCommand::Minimized(false),
-            ShellCommand::Hide => egui::ViewportCommand::Visible(false),
-            ShellCommand::Show => egui::ViewportCommand::Visible(true),
-            ShellCommand::Focus => egui::ViewportCommand::Focus,
-            ShellCommand::CancelClose => egui::ViewportCommand::CancelClose,
-        };
-        ctx.send_viewport_cmd(command);
-    }
-}
-
-/// Visibility state of the main window. With the tray icon, the Minimize to
-/// tray and Close to tray settings choose whether minimize and close hide the
-/// window in the notification area or keep the normal taskbar minimize and
-/// close-to-exit behavior. Without a tray, the old behavior always stays.
-#[derive(Clone, Copy, Debug)]
-struct TrayWindowState {
-    tray: bool,
-    hidden: bool,
-    minimize_to_tray: bool,
-    close_to_tray: bool,
-    /// After Show, wait until the OS reports the window is no longer minimized
-    /// before a native minimize can hide it again.
-    awaiting_restore: bool,
-    prev_minimized: bool,
-    quit_requested: bool,
-}
-
-impl TrayWindowState {
-    fn new(tray: bool, start_hidden: bool) -> Self {
-        Self {
-            tray,
-            hidden: tray && start_hidden,
-            minimize_to_tray: true,
-            close_to_tray: true,
-            awaiting_restore: false,
-            prev_minimized: false,
-            quit_requested: false,
-        }
-    }
-
-    /// Follow the saved Minimize to tray and Close to tray settings. A change
-    /// applies at once without a restart.
-    fn set_preferences(&mut self, minimize_to_tray: bool, close_to_tray: bool) {
-        self.minimize_to_tray = minimize_to_tray;
-        self.close_to_tray = close_to_tray;
-    }
-
-    fn quit_requested(&self) -> bool {
-        self.quit_requested
-    }
-
-    fn request_quit(&mut self) {
-        self.quit_requested = true;
-    }
-
-    /// Title-bar Minimize: hide to the tray when Minimize to tray is on,
-    /// otherwise minimize normally to the taskbar.
-    fn minimize_requested(&mut self) -> Vec<ShellCommand> {
-        if self.tray && self.minimize_to_tray {
-            self.hide_in_tray()
-        } else {
-            vec![ShellCommand::Minimize]
-        }
-    }
-
-    /// Hide the window in the tray without closing it.
-    fn hide_in_tray(&mut self) -> Vec<ShellCommand> {
-        if self.hidden {
-            return Vec::new();
-        }
-        self.hidden = true;
-        vec![ShellCommand::Hide]
-    }
-
-    /// Tray Show (left-click, double-click, Show menu item, or a second launch).
-    fn show_requested(&mut self) -> Vec<ShellCommand> {
-        if !self.tray {
-            return Vec::new();
-        }
-        self.hidden = false;
-        self.awaiting_restore = true;
-        self.prev_minimized = true;
-        vec![
-            ShellCommand::Unminimize,
-            ShellCommand::Show,
-            ShellCommand::Focus,
-        ]
-    }
-
-    /// Native minimize (taskbar button, Win+Down) hides to the tray once when
-    /// Minimize to tray is on.
-    fn observe_minimized(&mut self, minimized: bool) -> Vec<ShellCommand> {
-        let mut commands = Vec::new();
-        if self.awaiting_restore {
-            if !minimized {
-                self.awaiting_restore = false;
-                self.prev_minimized = false;
-            }
-        } else if self.tray
-            && self.minimize_to_tray
-            && !self.hidden
-            && minimized
-            && !self.prev_minimized
-        {
-            commands = self.hide_in_tray();
-        }
-        self.prev_minimized = minimized;
-        commands
-    }
-
-    /// Close request from the title-bar Close button (`from_system` false) or
-    /// from Windows (Alt+F4, taskbar Close). Returns commands when Close to
-    /// tray is on and the app stays in the tray, or `None` when the app must
-    /// shut down and exit. A close that exits latches `quit_requested` so the
-    /// shell keeps driving the shutdown until the window closes.
-    fn close_requested(&mut self, exit: bool, from_system: bool) -> Option<Vec<ShellCommand>> {
-        if exit || !self.tray || !self.close_to_tray {
-            if !exit {
-                self.quit_requested = true;
-            }
-            return None;
-        }
-        let mut commands = Vec::new();
-        if from_system {
-            commands.push(ShellCommand::CancelClose);
-        }
-        commands.extend(self.hide_in_tray());
-        Some(commands)
-    }
-}
-
-fn tray_signal(
-    flag: Arc<AtomicBool>,
-    wake: Arc<OnceLock<egui::Context>>,
-) -> Box<dyn Fn() + Send + Sync> {
-    Box::new(move || {
-        flag.store(true, Ordering::SeqCst);
-        if let Some(ctx) = wake.get() {
-            ctx.request_repaint();
-        }
-    })
+#[derive(Clone)]
+struct TraySignals {
+    show: Arc<AtomicBool>,
+    exit: Arc<AtomicBool>,
+    pause_all: Arc<AtomicBool>,
+    resume_all: Arc<AtomicBool>,
+    open_downloads: Arc<AtomicBool>,
 }
 
 struct BackendApp {
     app: OxidBitApp,
     model_rx: tokio::sync::watch::Receiver<Arc<oxidbit_gui::UiModel>>,
     input_tx: mpsc::UnboundedSender<Input>,
-    shutdown_done: Arc<AtomicBool>,
-    shutting_down: bool,
-    shutdown_sent_at: Option<Instant>,
+    exit: ShellExit,
     started: bool,
     start_minimized: bool,
     start_in_tray: bool,
     tray: Option<TrayIcon>,
-    tray_show: Arc<AtomicBool>,
-    tray_exit: Arc<AtomicBool>,
+    signals: TraySignals,
     shell: TrayWindowState,
+    tray_tooltip: String,
+    tray_status: String,
+    tray_visible: bool,
+    prev_gate_open: bool,
+    prev_vpn_mode: VpnModeUi,
+    tray_hint_shown: bool,
+    hint_path: std::path::PathBuf,
+    window_path: std::path::PathBuf,
+    last_placement: Option<WindowPlacement>,
+    pending_placement: Option<WindowPlacement>,
+    last_geometry_save: Option<Instant>,
 }
 
 impl BackendApp {
@@ -495,29 +361,48 @@ impl BackendApp {
         input_tx: mpsc::UnboundedSender<Input>,
         start_minimized: bool,
         start_in_tray: bool,
-        minimize_to_tray: bool,
-        close_to_tray: bool,
         tray: Option<TrayIcon>,
-        tray_show: Arc<AtomicBool>,
-        tray_exit: Arc<AtomicBool>,
+        signals: TraySignals,
     ) -> Self {
         let initial = model_rx.borrow().clone();
         let mut shell = TrayWindowState::new(tray.is_some(), start_in_tray);
-        shell.set_preferences(minimize_to_tray, close_to_tray);
+        let _ = shell.set_preferences(
+            initial.settings.minimize_to_tray,
+            initial.settings.close_to_tray,
+            initial.settings.show_tray_icon,
+        );
+        let texts = tray_texts(&initial);
+        let tray_visible = initial.settings.show_tray_icon;
+        if let Some(tray) = tray.as_ref() {
+            tray.set_visible(tray_visible);
+        }
+        let config_dir = app_config_dir();
+        let hint_path = config_dir.join("tray-hint-shown");
+        let window_path = config_dir.join("window.json");
+        let tray_hint_shown = hint_path.exists();
+        let last_placement = window_state::load(&window_path);
         Self {
-            app: OxidBitApp::new(cc, initial),
+            app: OxidBitApp::new(cc, initial.clone()),
             model_rx,
             input_tx,
-            shutdown_done: Arc::new(AtomicBool::new(false)),
-            shutting_down: false,
-            shutdown_sent_at: None,
+            exit: ShellExit::new(),
             started: false,
             start_minimized,
             start_in_tray,
             tray,
-            tray_show,
-            tray_exit,
+            signals,
             shell,
+            tray_tooltip: texts.tooltip,
+            tray_status: texts.status,
+            tray_visible,
+            prev_gate_open: initial.vpn.gate_open,
+            prev_vpn_mode: initial.vpn.mode,
+            tray_hint_shown,
+            hint_path,
+            window_path,
+            last_placement,
+            pending_placement: last_placement,
+            last_geometry_save: None,
         }
     }
 
@@ -528,26 +413,120 @@ impl BackendApp {
         }
     }
 
-    /// Tell the backend to shut down, then close the window when it finishes.
-    fn drive_exit(&mut self, ctx: &egui::Context, close_requested: bool) {
-        if !self.shutting_down {
-            self.shutting_down = true;
-            self.shutdown_sent_at = Some(Instant::now());
-            let _ = self
-                .input_tx
-                .send(Input::Shutdown(self.shutdown_done.clone()));
+    /// Apply shell commands. A real hide-to-tray saves the window placement
+    /// and shows the one-time "still running in the tray" notice.
+    fn apply_shell(&mut self, ctx: &egui::Context, commands: Vec<ShellCommand>) {
+        if commands.contains(&ShellCommand::Hide) {
+            self.flush_placement();
+            self.maybe_show_tray_hint();
         }
-        let finished = self.shutdown_done.load(Ordering::SeqCst)
-            || self
-                .shutdown_sent_at
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(6));
-        if finished {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else {
-            if close_requested {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        apply_shell_commands(ctx, &commands);
+    }
+
+    fn maybe_show_tray_hint(&mut self) {
+        if self.tray_hint_shown || !self.shell.tray_active() {
+            return;
+        }
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        let delivered = tray.notify(
+            "OxidBit is still running",
+            "Click the tray icon to reopen OxidBit. Choose Exit OxidBit in the tray menu to quit.",
+        );
+        if !delivered {
+            // Keep the hint pending so the next hide can try again.
+            return;
+        }
+        self.tray_hint_shown = true;
+        if let Some(parent) = self.hint_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&self.hint_path, b"1\n");
+    }
+
+    /// Track the current window placement for `window.json`. Skipped while
+    /// hidden or minimized so the saved placement stays the normal window.
+    fn observe_placement(&mut self, ctx: &egui::Context) {
+        if self.shell.is_hidden() {
+            return;
+        }
+        let viewport = ctx.input(|i| i.viewport().clone());
+        if viewport.minimized.unwrap_or(false) {
+            return;
+        }
+        let Some(size_rect) = viewport.inner_rect.or(viewport.outer_rect) else {
+            return;
+        };
+        let pos_rect = viewport.outer_rect.unwrap_or(size_rect);
+        let maximized = viewport.maximized.unwrap_or(false);
+        let placement = if maximized {
+            match self.pending_placement.or(self.last_placement) {
+                Some(mut normal) => {
+                    normal.maximized = true;
+                    normal
+                }
+                None => WindowPlacement {
+                    x: pos_rect.min.x,
+                    y: pos_rect.min.y,
+                    width: size_rect.width(),
+                    height: size_rect.height(),
+                    maximized: true,
+                },
             }
-            ctx.request_repaint_after(Duration::from_millis(80));
+        } else {
+            WindowPlacement {
+                x: pos_rect.min.x,
+                y: pos_rect.min.y,
+                width: size_rect.width(),
+                height: size_rect.height(),
+                maximized: false,
+            }
+        };
+        let Some(placement) = placement.sanitized() else {
+            return;
+        };
+        if self.pending_placement != Some(placement) {
+            self.pending_placement = Some(placement);
+        }
+        if self.pending_placement != self.last_placement {
+            let due = self
+                .last_geometry_save
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
+            if due {
+                self.flush_placement();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+    }
+
+    fn flush_placement(&mut self) {
+        let Some(placement) = self.pending_placement else {
+            return;
+        };
+        if self.last_placement == Some(placement) {
+            return;
+        }
+        self.last_geometry_save = Some(Instant::now());
+        if window_state::save(&self.window_path, &placement) {
+            self.last_placement = Some(placement);
+        }
+    }
+
+    /// Route a title-bar or OS close request through the shell: hide in the
+    /// tray when Close to tray is on, otherwise latch quit and shut down.
+    fn handle_close(&mut self, ctx: &egui::Context, from_system: bool) {
+        let exit_requested = self.app.is_exit_requested();
+        match self
+            .exit
+            .request_close(&mut self.shell, exit_requested, from_system)
+        {
+            CloseRequest::Hide(commands) => self.apply_shell(ctx, commands),
+            CloseRequest::Exit => {
+                self.flush_placement();
+                self.exit.drive(ctx, &self.input_tx, from_system);
+            }
         }
     }
 }
@@ -557,13 +536,21 @@ impl eframe::App for BackendApp {
     /// in the tray, so tray clicks and exit requests work while hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_model();
-        {
-            let model = self.model_rx.borrow();
-            self.shell.set_preferences(
-                model.settings.minimize_to_tray,
-                model.settings.close_to_tray,
-            );
+        let snapshot = self.model_rx.borrow().clone();
+
+        let pref_commands = self.shell.set_preferences(
+            snapshot.settings.minimize_to_tray,
+            snapshot.settings.close_to_tray,
+            snapshot.settings.show_tray_icon,
+        );
+        apply_shell_commands(ctx, &pref_commands);
+        if let Some(tray) = self.tray.as_ref() {
+            if self.tray_visible != snapshot.settings.show_tray_icon {
+                self.tray_visible = snapshot.settings.show_tray_icon;
+                tray.set_visible(self.tray_visible);
+            }
         }
+
         if !self.started {
             self.started = true;
             if self.start_minimized {
@@ -577,32 +564,70 @@ impl eframe::App for BackendApp {
                 }
             }
         }
-        if self.tray.is_some() {
-            if self.tray_exit.swap(false, Ordering::SeqCst) {
-                self.shell.request_quit();
+
+        if let Some(tray) = self.tray.as_ref() {
+            let texts = tray_texts(&snapshot);
+            if texts.tooltip != self.tray_tooltip {
+                self.tray_tooltip = texts.tooltip;
+                tray.set_tooltip(&self.tray_tooltip);
             }
-            if self.tray_show.swap(false, Ordering::SeqCst) {
-                let commands = self.shell.show_requested();
-                apply_shell_commands(ctx, &commands);
+            if texts.status != self.tray_status {
+                self.tray_status = texts.status;
+                tray.set_status(&self.tray_status);
             }
         }
+        // Activation from a second launch must restore the window even when
+        // there is no tray handle at all (spawn failed or tray unavailable).
+        if self.signals.show.swap(false, Ordering::SeqCst) {
+            let commands = self.shell.show_requested();
+            self.apply_shell(ctx, commands);
+        }
+        if self.tray.is_some() {
+            if self.signals.exit.swap(false, Ordering::SeqCst) {
+                self.shell.request_quit();
+            }
+            if self.signals.pause_all.swap(false, Ordering::SeqCst) {
+                let _ = self.input_tx.send(Input::Ui(UiAction::PauseAll));
+            }
+            if self.signals.resume_all.swap(false, Ordering::SeqCst) {
+                let _ = self.input_tx.send(Input::Ui(UiAction::ResumeAll));
+            }
+            if self.signals.open_downloads.swap(false, Ordering::SeqCst) {
+                let _ = self
+                    .input_tx
+                    .send(Input::Ui(UiAction::OpenPath(String::new())));
+            }
+        }
+
+        if gate_closed_warning(
+            self.prev_gate_open,
+            self.prev_vpn_mode,
+            snapshot.vpn.gate_open,
+            snapshot.vpn.mode,
+            self.shell.is_hidden(),
+        ) {
+            if let Some(tray) = self.tray.as_ref() {
+                let _ = tray.notify("OxidBit", "VPN gate closed. The torrent engine stopped.");
+            }
+        }
+        self.prev_gate_open = snapshot.vpn.gate_open;
+        self.prev_vpn_mode = snapshot.vpn.mode;
+
+        self.observe_placement(ctx);
+
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let commands = self.shell.observe_minimized(minimized);
-        apply_shell_commands(ctx, &commands);
+        self.apply_shell(ctx, commands);
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        let exit = self.shell.quit_requested() || self.app.is_exit_requested();
-        if exit || self.shutting_down {
-            self.drive_exit(ctx, close_requested);
+        if self.shell.quit_requested()
+            || self.exit.is_shutting_down()
+            || self.app.is_exit_requested()
+        {
+            self.flush_placement();
+            self.exit.drive(ctx, &self.input_tx, close_requested);
         } else if close_requested {
-            if let Some(commands) = self.shell.close_requested(false, true) {
-                apply_shell_commands(ctx, &commands);
-            } else {
-                self.drive_exit(ctx, true);
-            }
-        } else if self.tray.is_none() && self.app.is_close_requested() {
-            // Title-bar Close on a platform without a tray.
-            self.drive_exit(ctx, false);
+            self.handle_close(ctx, true);
         }
     }
 
@@ -616,16 +641,11 @@ impl eframe::App for BackendApp {
         let ctx = ui.ctx().clone();
         if self.app.take_minimize_request() {
             let commands = self.shell.minimize_requested();
-            apply_shell_commands(&ctx, &commands);
+            self.apply_shell(&ctx, commands);
         }
         if self.app.is_close_requested() {
-            let exit = self.shell.quit_requested() || self.app.is_exit_requested();
-            if let Some(commands) = self.shell.close_requested(exit, false) {
-                self.app.clear_close_request();
-                apply_shell_commands(&ctx, &commands);
-            } else {
-                self.drive_exit(&ctx, false);
-            }
+            self.app.clear_close_request();
+            self.handle_close(&ctx, false);
         }
 
         // Backend model changes wake the renderer through the watch-task below;
@@ -640,6 +660,8 @@ fn run_gui(
 ) -> ExitCode {
     let prefs = PersistedSettings::load(&settings_path);
     let start_minimized = cli.force_minimized || prefs.start_minimized;
+    let window_path = app_config_dir().join("window.json");
+    let saved_window = window_state::load(&window_path);
     log::info(
         "app",
         &format!(
@@ -683,15 +705,20 @@ fn run_gui(
     let backend_task = rt.spawn(backend.run(input_rx));
 
     let wake_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
-    let tray_show = Arc::new(AtomicBool::new(false));
-    let tray_exit = Arc::new(AtomicBool::new(false));
+    let signals = TraySignals {
+        show: Arc::new(AtomicBool::new(false)),
+        exit: Arc::new(AtomicBool::new(false)),
+        pause_all: Arc::new(AtomicBool::new(false)),
+        resume_all: Arc::new(AtomicBool::new(false)),
+        open_downloads: Arc::new(AtomicBool::new(false)),
+    };
 
     // Forward magnet links sent by later OxidBit launches, and show the window
     // when another launch arrives, even while it is hidden in the tray.
     if let Some(instance) = &instance {
         let weak = Arc::downgrade(instance);
         let tx = input_tx.clone();
-        let show = tray_show.clone();
+        let show = signals.show.clone();
         let wake = wake_ctx.clone();
         let _ = std::thread::Builder::new()
             .name("oxidbit-forward".to_string())
@@ -714,12 +741,21 @@ fn run_gui(
             });
     }
 
+    let initial_model = model_rx.borrow().clone();
+    let initial_texts = tray_texts(&initial_model);
     let tray = match TrayIcon::spawn(TrayOptions {
-        tooltip: "OxidBit".to_string(),
+        tooltip: initial_texts.tooltip,
+        status: initial_texts.status,
         show_label: "Show OxidBit".to_string(),
+        pause_label: "Pause all".to_string(),
+        resume_label: "Resume all".to_string(),
+        open_downloads_label: "Open download folder".to_string(),
         exit_label: "Exit OxidBit".to_string(),
-        on_show: tray_signal(tray_show.clone(), wake_ctx.clone()),
-        on_exit: tray_signal(tray_exit.clone(), wake_ctx.clone()),
+        on_show: tray_signal(signals.show.clone(), wake_ctx.clone()),
+        on_pause_all: tray_signal(signals.pause_all.clone(), wake_ctx.clone()),
+        on_resume_all: tray_signal(signals.resume_all.clone(), wake_ctx.clone()),
+        on_open_downloads: tray_signal(signals.open_downloads.clone(), wake_ctx.clone()),
+        on_exit: tray_signal(signals.exit.clone(), wake_ctx.clone()),
     }) {
         Ok(tray) => Some(tray),
         Err(err) => {
@@ -727,27 +763,42 @@ fn run_gui(
             None
         }
     };
+    let show_tray_icon = prefs.show_tray_icon;
     let minimize_to_tray = prefs.minimize_to_tray;
     let close_to_tray = prefs.close_to_tray;
-    let start_in_tray = start_minimized && tray.is_some() && minimize_to_tray;
+    if let Some(tray) = tray.as_ref() {
+        tray.set_visible(show_tray_icon);
+    }
+    let start_in_tray = start_minimized && tray.is_some() && show_tray_icon && minimize_to_tray;
     log::info(
         "app",
         &format!(
-            "tray icon {} (minimize to tray: {minimize_to_tray}, close to tray: {close_to_tray}, start in tray: {start_in_tray})",
-            if tray.is_some() { "enabled" } else { "disabled" }
+            "tray icon {} (show tray icon: {show_tray_icon}, minimize to tray: {minimize_to_tray}, close to tray: {close_to_tray}, start in tray: {start_in_tray})",
+            if tray.is_some() {
+                "enabled"
+            } else {
+                "disabled"
+            }
         ),
     );
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OxidBit")
+        .with_app_id("OxidBit")
+        .with_icon(oxidbit_gui::window_icon())
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_visible(!start_in_tray)
+        .with_inner_size([1600.0, 900.0])
+        .with_min_inner_size([window_state::MIN_WIDTH, window_state::MIN_HEIGHT]);
+    if let Some(placement) = saved_window {
+        viewport = viewport
+            .with_position(egui::pos2(placement.x, placement.y))
+            .with_inner_size([placement.width, placement.height])
+            .with_maximized(placement.maximized);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OxidBit")
-            .with_app_id("OxidBit")
-            .with_icon(oxidbit_gui::window_icon())
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_visible(!start_in_tray)
-            .with_inner_size([1600.0, 900.0])
-            .with_min_inner_size([1180.0, 720.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -755,8 +806,7 @@ fn run_gui(
     let creator_tx = input_tx.clone();
     let wake_handle = rt.handle().clone();
     let creator_wake = wake_ctx.clone();
-    let creator_show = tray_show.clone();
-    let creator_exit = tray_exit.clone();
+    let creator_signals = signals;
     let result = eframe::run_native(
         "OxidBit",
         native_options,
@@ -775,11 +825,8 @@ fn run_gui(
                 creator_tx,
                 start_minimized,
                 start_in_tray,
-                minimize_to_tray,
-                close_to_tray,
                 tray,
-                creator_show,
-                creator_exit,
+                creator_signals,
             )))
         }),
     );
@@ -801,158 +848,5 @@ fn run_gui(
             log::error("app", &msg);
             ExitCode::from(2)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ShellCommand, TrayWindowState};
-
-    #[test]
-    fn minimize_hides_to_tray_and_show_restores() {
-        let mut state = TrayWindowState::new(true, false);
-        assert_eq!(state.minimize_requested(), vec![ShellCommand::Hide]);
-        assert!(state.hidden);
-        // A second minimize cannot run while hidden.
-        assert!(state.minimize_requested().is_empty());
-        assert_eq!(
-            state.show_requested(),
-            vec![
-                ShellCommand::Unminimize,
-                ShellCommand::Show,
-                ShellCommand::Focus
-            ]
-        );
-        assert!(!state.hidden);
-        // Show is a no-op without a tray.
-        let mut plain = TrayWindowState::new(false, false);
-        assert!(plain.show_requested().is_empty());
-    }
-
-    #[test]
-    fn native_minimize_hides_once_and_restore_waits_for_unminimize() {
-        let mut state = TrayWindowState::new(true, false);
-        assert!(state.observe_minimized(false).is_empty());
-        assert_eq!(state.observe_minimized(true), vec![ShellCommand::Hide]);
-        assert!(state.hidden);
-        // Staying minimized while hidden does not send another Hide.
-        assert!(state.observe_minimized(true).is_empty());
-        // Show restores the window, but a stale "minimized" report must not
-        // hide it again before Windows reports the restore.
-        let _ = state.show_requested();
-        assert!(state.observe_minimized(true).is_empty());
-        assert!(!state.hidden);
-        assert!(state.observe_minimized(false).is_empty());
-        // Once the window is visible again, a new native minimize hides it.
-        assert_eq!(state.observe_minimized(true), vec![ShellCommand::Hide]);
-        assert!(state.hidden);
-    }
-
-    #[test]
-    fn close_hides_to_tray_unless_exit_is_requested() {
-        let mut state = TrayWindowState::new(true, false);
-        assert_eq!(
-            state.close_requested(false, false),
-            Some(vec![ShellCommand::Hide])
-        );
-        assert!(state.hidden);
-        // A system close while hidden is cancelled without another Hide.
-        assert_eq!(
-            state.close_requested(false, true),
-            Some(vec![ShellCommand::CancelClose])
-        );
-        // A system close while visible cancels the close and hides.
-        let mut visible = TrayWindowState::new(true, false);
-        assert_eq!(
-            visible.close_requested(false, true),
-            Some(vec![ShellCommand::CancelClose, ShellCommand::Hide])
-        );
-        assert!(visible.hidden);
-        // Update installer exit and tray Exit always exit.
-        assert_eq!(visible.close_requested(true, false), None);
-        let mut quitting = TrayWindowState::new(true, false);
-        quitting.request_quit();
-        assert!(quitting.quit_requested());
-        assert_eq!(quitting.close_requested(true, true), None);
-    }
-
-    #[test]
-    fn without_tray_minimize_and_close_keep_taskbar_behavior() {
-        let mut state = TrayWindowState::new(false, false);
-        assert_eq!(state.minimize_requested(), vec![ShellCommand::Minimize]);
-        assert!(!state.hidden);
-        assert_eq!(state.close_requested(false, false), None);
-        assert_eq!(state.close_requested(false, true), None);
-        assert_eq!(state.observe_minimized(true), Vec::<ShellCommand>::new());
-        assert!(!state.hidden);
-    }
-
-    #[test]
-    fn start_minimized_starts_hidden_only_with_a_tray() {
-        let tray = TrayWindowState::new(true, true);
-        assert!(tray.hidden);
-        let plain = TrayWindowState::new(false, true);
-        assert!(!plain.hidden);
-    }
-
-    #[test]
-    fn tray_settings_choose_taskbar_minimize_and_close_to_exit() {
-        // Both tray options off: minimize uses the taskbar and Close exits.
-        let mut state = TrayWindowState::new(true, false);
-        state.set_preferences(false, false);
-        assert_eq!(state.minimize_requested(), vec![ShellCommand::Minimize]);
-        assert!(!state.hidden);
-        assert!(state.observe_minimized(true).is_empty());
-        assert!(!state.hidden);
-        assert!(state.observe_minimized(false).is_empty());
-        assert_eq!(state.close_requested(false, false), None);
-        assert_eq!(state.close_requested(false, true), None);
-        // Tray Exit and update exits still exit.
-        assert_eq!(state.close_requested(true, false), None);
-
-        // Minimize to taskbar with Close to tray on: minimize uses the
-        // taskbar, Close still hides in the tray.
-        let mut mixed = TrayWindowState::new(true, false);
-        mixed.set_preferences(false, true);
-        assert_eq!(mixed.minimize_requested(), vec![ShellCommand::Minimize]);
-        assert_eq!(
-            mixed.close_requested(false, false),
-            Some(vec![ShellCommand::Hide])
-        );
-        assert!(mixed.hidden);
-
-        // Minimize to tray with Close to tray off: minimize hides, Close exits.
-        let mut mixed = TrayWindowState::new(true, false);
-        mixed.set_preferences(true, false);
-        assert_eq!(mixed.minimize_requested(), vec![ShellCommand::Hide]);
-        assert_eq!(mixed.close_requested(false, false), None);
-        assert!(mixed.hidden);
-    }
-
-    #[test]
-    fn close_to_tray_off_latches_exit_for_system_and_titlebar_close() {
-        // Alt+F4 / taskbar Close with Close to tray off: the close is not
-        // hidden and quit is latched, so drive_exit keeps running until the
-        // window closes instead of stopping after CancelClose.
-        let mut state = TrayWindowState::new(true, false);
-        state.set_preferences(true, false);
-        assert_eq!(state.close_requested(false, true), None);
-        assert!(state.quit_requested());
-
-        // The title-bar Close button with Close to tray off does the same.
-        let mut state = TrayWindowState::new(true, false);
-        state.set_preferences(true, false);
-        assert_eq!(state.close_requested(false, false), None);
-        assert!(state.quit_requested());
-
-        // Without a tray, Close exits and latches quit too.
-        let mut state = TrayWindowState::new(false, false);
-        assert_eq!(state.close_requested(false, true), None);
-        assert!(state.quit_requested());
-
-        // Close to tray on hides instead and does not latch quit.
-        let mut state = TrayWindowState::new(true, false);
-        assert!(state.close_requested(false, true).is_some());
-        assert!(!state.quit_requested());
     }
 }

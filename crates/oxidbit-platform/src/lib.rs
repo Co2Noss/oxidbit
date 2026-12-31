@@ -28,8 +28,10 @@
 //! a handler that belongs to another application. The Linux desktop entry uses
 //! `X-OxidBit-Owned=true` for the same reason.
 
+mod startup;
 mod tray;
 
+pub use startup::set_start_with_windows;
 pub use tray::{TrayIcon, TrayOptions};
 
 use std::collections::VecDeque;

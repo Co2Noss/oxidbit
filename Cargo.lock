@@ -4227,6 +4227,7 @@ dependencies = [
  "wayland-sys",
  "windows-sys 0.59.0",
  "winreg",
+ "zbus",
 ]
 
 [[package]]

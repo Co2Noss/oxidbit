@@ -210,10 +210,14 @@ pub struct SettingsUi {
     pub tracker_refresh_hours: u32,
     pub peer_encryption: PeerEncryptionUi,
     pub start_minimized: bool,
-    /// Windows: Minimize hides the window in the tray instead of the taskbar.
+    /// Minimize hides the window in the tray instead of the taskbar.
     pub minimize_to_tray: bool,
-    /// Windows: Close hides the window in the tray instead of exiting.
+    /// Close hides the window in the tray instead of exiting.
     pub close_to_tray: bool,
+    /// Show the notification-area tray icon.
+    pub show_tray_icon: bool,
+    /// Windows: launch OxidBit when the user signs in.
+    pub start_with_windows: bool,
     pub magnet_handler_registered: bool,
     /// Show the external IP in the bottom-right status bar.
     pub show_external_ip: bool,

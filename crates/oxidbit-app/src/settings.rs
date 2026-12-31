@@ -123,12 +123,18 @@ pub struct PersistedSettings {
     #[serde(default)]
     pub show_health_column: bool,
     pub start_minimized: bool,
-    /// Windows: Minimize hides the window in the tray instead of the taskbar.
+    /// Minimize hides the window in the tray instead of the taskbar.
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
-    /// Windows: Close hides the window in the tray instead of exiting.
+    /// Close hides the window in the tray instead of exiting.
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Show the notification-area tray icon. On by default.
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    /// Windows: launch OxidBit when the user signs in. Off by default.
+    #[serde(default)]
+    pub start_with_windows: bool,
     pub vpn_mode: VpnModeSetting,
     pub baseline_direct_ip: Option<IpAddr>,
     pub wireguard_config_path: Option<PathBuf>,
@@ -157,6 +163,8 @@ impl Default for PersistedSettings {
             start_minimized: false,
             minimize_to_tray: true,
             close_to_tray: true,
+            show_tray_icon: true,
+            start_with_windows: false,
             vpn_mode: VpnModeSetting::Direct,
             baseline_direct_ip: None,
             wireguard_config_path: None,
@@ -318,6 +326,8 @@ impl PersistedSettings {
             start_minimized: self.start_minimized,
             minimize_to_tray: self.minimize_to_tray,
             close_to_tray: self.close_to_tray,
+            show_tray_icon: self.show_tray_icon,
+            start_with_windows: self.start_with_windows,
             magnet_handler_registered: magnet_registered,
             show_external_ip: self.show_external_ip,
             show_health_column: self.show_health_column,
@@ -366,6 +376,8 @@ impl PersistedSettings {
         // UI-only options: no engine restart.
         self.minimize_to_tray = ui.minimize_to_tray;
         self.close_to_tray = ui.close_to_tray;
+        self.show_tray_icon = ui.show_tray_icon;
+        self.start_with_windows = ui.start_with_windows;
         self.show_external_ip = ui.show_external_ip;
         self.show_health_column = ui.show_health_column;
         Ok(engine_changed)
@@ -533,31 +545,49 @@ mod tests {
         let old: PersistedSettings = serde_json::from_str(r#"{"listen_port": 51515}"#).unwrap();
         assert!(old.minimize_to_tray);
         assert!(old.close_to_tray);
-        assert!(PersistedSettings::default().minimize_to_tray);
-        assert!(PersistedSettings::default().close_to_tray);
-        let off: PersistedSettings =
-            serde_json::from_str(r#"{"minimize_to_tray": false, "close_to_tray": false}"#)
-                .unwrap();
+        assert!(old.show_tray_icon);
+        assert!(!old.start_with_windows);
+        let defaults = PersistedSettings::default();
+        assert!(defaults.minimize_to_tray);
+        assert!(defaults.close_to_tray);
+        assert!(defaults.show_tray_icon);
+        assert!(!defaults.start_with_windows);
+        let off: PersistedSettings = serde_json::from_str(
+            r#"{"minimize_to_tray": false, "close_to_tray": false, "show_tray_icon": false, "start_with_windows": true}"#,
+        )
+        .unwrap();
         assert!(!off.minimize_to_tray);
         assert!(!off.close_to_tray);
+        assert!(!off.show_tray_icon);
+        assert!(off.start_with_windows);
 
         // Saving the tray choices copies them and does not restart the engine.
         let mut s = PersistedSettings::default();
         let mut ui = s.to_settings_ui(false);
         assert!(ui.minimize_to_tray);
         assert!(ui.close_to_tray);
+        assert!(ui.show_tray_icon);
+        assert!(!ui.start_with_windows);
         ui.minimize_to_tray = false;
         ui.close_to_tray = false;
+        ui.show_tray_icon = false;
+        ui.start_with_windows = true;
         assert!(!s.apply_settings_ui(&ui).unwrap());
         assert!(!s.minimize_to_tray);
         assert!(!s.close_to_tray);
+        assert!(!s.show_tray_icon);
+        assert!(s.start_with_windows);
         let ui = s.to_settings_ui(false);
         assert!(!ui.minimize_to_tray);
         assert!(!ui.close_to_tray);
+        assert!(!ui.show_tray_icon);
+        assert!(ui.start_with_windows);
         let back: PersistedSettings =
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert!(!back.minimize_to_tray);
         assert!(!back.close_to_tray);
+        assert!(!back.show_tray_icon);
+        assert!(back.start_with_windows);
     }
 
     #[test]

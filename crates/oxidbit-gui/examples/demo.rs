@@ -1068,6 +1068,8 @@ fn demo_model() -> UiModel {
         start_minimized: false,
         minimize_to_tray: true,
         close_to_tray: true,
+        show_tray_icon: true,
+        start_with_windows: false,
         magnet_handler_registered: true,
         show_external_ip: true,
         show_health_column: false,
