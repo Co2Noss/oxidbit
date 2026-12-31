@@ -52,6 +52,10 @@ unsafe extern "C" {
     fn objc_msgSend();
 }
 
+// On Apple platforms the dispatch functions live in libSystem (libdispatch
+// is re-exported there); without this link attribute the release executable
+// fails to link `_dispatch_get_main_queue`.
+#[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     fn dispatch_get_main_queue() -> *mut c_void;
     fn dispatch_async_f(
