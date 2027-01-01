@@ -7,6 +7,7 @@
 
 mod app;
 mod flags;
+mod i18n;
 mod peerblock;
 mod settings;
 mod statistics;
@@ -17,6 +18,7 @@ mod updates;
 mod vpn;
 
 pub use app::OxidBitApp;
+pub use i18n::{LanguageUi, tr};
 pub use theme::install_theme;
 
 /// RGBA icon for the native window and taskbar.
@@ -246,6 +248,15 @@ pub struct SettingsUi {
     /// Privacy: bind torrent sockets to an interface and optional SOCKS5 proxy.
     pub bind_interface: String,
     pub proxy_url: String,
+    /// Peer exchange (BEP 11). Takes effect after an engine restart.
+    pub pex_enabled: bool,
+    /// Completion: move finished torrent data to another folder.
+    pub move_completed_enabled: bool,
+    pub move_completed_dir: String,
+    /// Completion: extract .zip, .tar, .tar.gz and .gz archives.
+    pub extract_completed_enabled: bool,
+    /// Interface language for the main window.
+    pub language: LanguageUi,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -376,6 +387,8 @@ pub struct TorrentUi {
     pub error: Option<String>,
     pub added_unix: u64,
     pub sequential: bool,
+    /// User-defined label shown as a chip in the transfers list.
+    pub label: String,
 }
 
 /// Per-file download priority shown in the Files tab.
@@ -621,6 +634,13 @@ pub enum UiAction {
         file_index: usize,
         priority: FilePriorityUi,
     },
+    /// Set the custom label of one or more torrents (empty clears it).
+    SetLabel { ids: Vec<usize>, label: String },
+    /// Turn sequential download on or off for one or more torrents.
+    SetSequential { ids: Vec<usize>, enabled: bool },
+    OpenLogsFolder,
+    ClearLogs,
+    ClearHistory,
     RefreshTrackers,
     ToggleTrackerSource { id: String, enabled: bool },
     AddTrackerSource { url: String, name: Option<String> },

@@ -60,6 +60,8 @@ where
     pub priority_pieces: I,
     /// File download priority ordering.
     pub file_priorities: &'a FilePriorities,
+    /// Request pieces from the start of each file to the end.
+    pub sequential: bool,
     /// File metadata for iterating pieces.
     pub file_infos: &'a FileInfos,
     /// Returns true if the peer has the given piece.
@@ -146,7 +148,7 @@ impl PieceTracker {
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
         let queued: Vec<_> = self
             .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
+            .iter_queued_pieces(req.file_priorities, req.file_infos, req.sequential)
             .collect();
 
         for piece in queued {
@@ -394,6 +396,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true, // Peer has all pieces
             can_steal: |_| true,
         });
@@ -427,6 +430,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |p| p.get() >= 2,
             can_steal: |_| true,
         });
@@ -455,6 +459,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -488,6 +493,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -516,6 +522,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |p| p == piece, // Only has the failed piece
             can_steal: |_| true,
         });
@@ -545,6 +552,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -557,6 +565,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -571,6 +580,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -610,6 +620,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -619,6 +630,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -636,6 +648,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -674,6 +687,7 @@ mod tests {
             priority_pieces: priority.into_iter(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         });
@@ -700,6 +714,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| false, // Peer has nothing
             can_steal: |_| true,
         });
@@ -748,6 +763,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -764,6 +780,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |_| true,
             can_steal: |_| true,
         }) {
@@ -786,6 +803,7 @@ mod tests {
             priority_pieces: std::iter::empty(),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
+            sequential: false,
             peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4
             can_steal: |_| true,
         });

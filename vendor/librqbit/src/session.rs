@@ -154,6 +154,7 @@ pub struct Session {
     pub peer_limit: Option<usize>,
     client_name_and_version: String,
     mse_mode: MseMode,
+    disable_pex: bool,
 }
 
 /// A 40 character hex string is a v1 info hash. Checking the length alone
@@ -493,6 +494,10 @@ pub struct SessionOptions {
     /// How MSE (Message Stream Encryption) is applied to peer connections.
     /// Defaults to [`MseMode::Disabled`].
     pub mse_mode: MseMode,
+
+    /// Disable peer exchange (PEX, BEP 11). When true, OxidBit sends no PEX
+    /// messages and ignores incoming PEX messages.
+    pub disable_pex: bool,
 }
 
 impl Default for SessionOptions {
@@ -522,6 +527,7 @@ impl Default for SessionOptions {
             ipv4_only: false,
             client_name_and_version: None,
             mse_mode: MseMode::default(),
+            disable_pex: false,
         }
     }
 }
@@ -833,6 +839,7 @@ impl Session {
                 peer_limit: opts.peer_limit,
                 client_name_and_version,
                 mse_mode: opts.mse_mode,
+                disable_pex: opts.disable_pex,
 
                 #[cfg(feature = "disable-upload")]
                 _disable_upload: opts.disable_upload,
@@ -1436,6 +1443,7 @@ impl Session {
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
                     mse_mode: self.mse_mode,
+                    disable_pex: self.disable_pex,
                     allow_overwrite: opts.overwrite,
                     output_folder,
                     ratelimits: opts.ratelimits,
@@ -1464,6 +1472,7 @@ impl Session {
                     state: ManagedTorrentState::Initializing(initializing),
                     only_files,
                     file_priorities: None,
+                    sequential: false,
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,

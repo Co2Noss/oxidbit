@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxidbit_gui::{PeerEncryptionUi, SettingsUi, VpnModeUi};
+use oxidbit_gui::{LanguageUi, PeerEncryptionUi, SettingsUi, VpnModeUi};
 use oxidbit_torrent::{MseMode, TorrentConfig};
 use oxidbit_vpn::{GateConfig, GateMode, WgConfig, WgSummary};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,36 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLanguage {
+    #[default]
+    English,
+    German,
+    Spanish,
+    French,
+}
+
+impl UiLanguage {
+    pub fn to_ui(self) -> LanguageUi {
+        match self {
+            Self::English => LanguageUi::English,
+            Self::German => LanguageUi::German,
+            Self::Spanish => LanguageUi::Spanish,
+            Self::French => LanguageUi::French,
+        }
+    }
+
+    pub fn from_ui(language: LanguageUi) -> Self {
+        match language {
+            LanguageUi::English => Self::English,
+            LanguageUi::German => Self::German,
+            LanguageUi::Spanish => Self::Spanish,
+            LanguageUi::French => Self::French,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedSettings {
@@ -173,6 +203,20 @@ pub struct PersistedSettings {
     pub bind_interface: String,
     #[serde(default)]
     pub proxy_url: String,
+    /// Peer exchange (PEX, BEP 11). On by default.
+    #[serde(default = "default_true")]
+    pub pex_enabled: bool,
+    /// Completion: move finished torrent data to another folder.
+    #[serde(default)]
+    pub move_completed_enabled: bool,
+    #[serde(default)]
+    pub move_completed_dir: PathBuf,
+    /// Completion: extract .zip, .tar, .tar.gz and .gz archives next to the data.
+    #[serde(default)]
+    pub extract_completed_enabled: bool,
+    /// Interface language for the main window.
+    #[serde(default)]
+    pub language: UiLanguage,
     pub vpn_mode: VpnModeSetting,
     pub baseline_direct_ip: Option<IpAddr>,
     pub wireguard_config_path: Option<PathBuf>,
@@ -218,6 +262,11 @@ impl Default for PersistedSettings {
             open_folder_on_completion: false,
             bind_interface: String::new(),
             proxy_url: String::new(),
+            pex_enabled: true,
+            move_completed_enabled: false,
+            move_completed_dir: PathBuf::new(),
+            extract_completed_enabled: false,
+            language: UiLanguage::English,
             vpn_mode: VpnModeSetting::Direct,
             baseline_direct_ip: None,
             wireguard_config_path: None,
@@ -347,6 +396,14 @@ impl PersistedSettings {
             .take(128)
             .collect();
         self.proxy_url = self.proxy_url.trim().chars().take(512).collect();
+        self.move_completed_dir = PathBuf::from(
+            self.move_completed_dir
+                .to_string_lossy()
+                .trim()
+                .chars()
+                .take(4096)
+                .collect::<String>(),
+        );
         if self.settings_rev == 0 {
             self.settings_rev = 1;
         }
@@ -398,6 +455,7 @@ impl PersistedSettings {
                 .then(|| self.bind_interface.trim().to_string()),
             proxy_url: (!self.proxy_url.trim().is_empty())
                 .then(|| self.proxy_url.trim().to_string()),
+            pex_enabled: self.pex_enabled,
         }
     }
 
@@ -443,6 +501,11 @@ impl PersistedSettings {
             open_folder_on_completion: self.open_folder_on_completion,
             bind_interface: self.bind_interface.clone(),
             proxy_url: self.proxy_url.clone(),
+            pex_enabled: self.pex_enabled,
+            move_completed_enabled: self.move_completed_enabled,
+            move_completed_dir: self.move_completed_dir.to_string_lossy().into_owned(),
+            extract_completed_enabled: self.extract_completed_enabled,
+            language: self.language.to_ui(),
         }
     }
 
@@ -512,6 +575,16 @@ impl PersistedSettings {
         {
             return Err("Proxy URL must start with socks5:// and be at most 512 characters.".to_string());
         }
+        let move_dir = ui.move_completed_dir.trim();
+        if ui.move_completed_enabled && move_dir.is_empty() {
+            return Err(
+                "Choose a folder for completed downloads or turn off Move completed downloads."
+                    .to_string(),
+            );
+        }
+        if move_dir.chars().count() > 4096 {
+            return Err("Move completed folder must be at most 4096 characters.".to_string());
+        }
         let engine_changed = self.download_dir != Path::new(dir)
             || self.listen_port != ui.listen_port
             || self.download_limit_kib != ui.download_limit_kib
@@ -522,7 +595,8 @@ impl PersistedSettings {
             || self.ipv4_only != ui.ipv4_only
             || self.peer_encryption != PeerEncryptionSetting::from_ui(ui.peer_encryption)
             || self.bind_interface.trim() != bind_interface
-            || self.proxy_url.trim() != proxy_url;
+            || self.proxy_url.trim() != proxy_url
+            || self.pex_enabled != ui.pex_enabled;
         self.download_dir = PathBuf::from(dir);
         self.listen_port = ui.listen_port;
         self.download_limit_kib = ui.download_limit_kib;
@@ -556,6 +630,11 @@ impl PersistedSettings {
         self.open_folder_on_completion = ui.open_folder_on_completion;
         self.bind_interface = bind_interface;
         self.proxy_url = proxy_url;
+        self.pex_enabled = ui.pex_enabled;
+        self.move_completed_enabled = ui.move_completed_enabled;
+        self.move_completed_dir = PathBuf::from(move_dir);
+        self.extract_completed_enabled = ui.extract_completed_enabled;
+        self.language = UiLanguage::from_ui(ui.language);
         Ok(engine_changed)
     }
 

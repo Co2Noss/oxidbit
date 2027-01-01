@@ -229,6 +229,21 @@ impl SettingsState {
             if new.proxy_url != old.proxy_url {
                 self.draft.proxy_url = new.proxy_url.clone();
             }
+            if new.pex_enabled != old.pex_enabled {
+                self.draft.pex_enabled = new.pex_enabled;
+            }
+            if new.move_completed_enabled != old.move_completed_enabled {
+                self.draft.move_completed_enabled = new.move_completed_enabled;
+            }
+            if new.move_completed_dir != old.move_completed_dir {
+                self.draft.move_completed_dir = new.move_completed_dir.clone();
+            }
+            if new.extract_completed_enabled != old.extract_completed_enabled {
+                self.draft.extract_completed_enabled = new.extract_completed_enabled;
+            }
+            if new.language != old.language {
+                self.draft.language = new.language;
+            }
             self.base = new.clone();
             self.rev = model.settings_rev;
         }
@@ -357,6 +372,16 @@ impl SettingsState {
         {
             return Err("Proxy URL must start with socks5:// and be at most 512 characters.".to_owned());
         }
+        out.move_completed_dir = out.move_completed_dir.trim().to_owned();
+        if out.move_completed_enabled && out.move_completed_dir.is_empty() {
+            return Err(
+                "Choose a folder for completed downloads or turn off Move completed downloads."
+                    .to_owned(),
+            );
+        }
+        if out.move_completed_dir.chars().count() > 4096 {
+            return Err("Move completed folder must be at most 4096 characters.".to_owned());
+        }
         Ok(out)
     }
 
@@ -400,6 +425,7 @@ pub(crate) fn settings_view(
         model.version.trim()
     };
 
+    let lang = state.draft.language;
     ScrollArea::vertical()
         .id_salt("ox_settings_scroll")
         .auto_shrink([false, false])
@@ -411,14 +437,14 @@ pub(crate) fn settings_view(
                 ui.vertical(|ui| {
                     page_header(
                         ui,
-                        "Settings",
+                        tr(lang, "Settings"),
                         "Tune downloads, engine behavior and system integration.",
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(
                         ui,
-                        "Save Changes",
+                        tr(lang, "Save Changes"),
                         Some(Icon::Check),
                         ButtonKind::Primary,
                         dirty,
@@ -429,7 +455,7 @@ pub(crate) fn settings_view(
                     }
                     if button(
                         ui,
-                        "Reset",
+                        tr(lang, "Reset"),
                         Some(Icon::Refresh),
                         ButtonKind::Secondary,
                         dirty,
@@ -441,7 +467,7 @@ pub(crate) fn settings_view(
                     if dirty {
                         dot_pill(
                             ui,
-                            "Unsaved changes",
+                            tr(lang, "Unsaved changes"),
                             YELLOW,
                             YELLOW_SOFT,
                             Some(YELLOW_BORDER),
@@ -450,7 +476,7 @@ pub(crate) fn settings_view(
                     } else {
                         dot_pill(
                             ui,
-                            "All changes saved",
+                            tr(lang, "All changes saved"),
                             GREEN,
                             GREEN_SOFT,
                             Some(GREEN_BORDER),
@@ -500,9 +526,13 @@ pub(crate) fn settings_view(
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(right_w);
+                        language_card(ui, state);
+                        ui.add_space(10.0);
                         privacy_card(ui, state);
                         ui.add_space(10.0);
                         trackers_card(ui, state);
+                        ui.add_space(10.0);
+                        logs_card(ui, state, actions);
                         ui.add_space(10.0);
                         crate::updates::updates_card(ui, version, &model.update, actions);
                         ui.add_space(10.0);
@@ -566,7 +596,8 @@ fn numeric_field(ui: &mut Ui, id: &str, label: &str, hint: &str, value: &mut Str
 }
 
 fn downloads_card(ui: &mut Ui, state: &mut SettingsState, actions: &mut Vec<UiAction>) {
-    settings_card(ui, Icon::Download, TEAL, "Downloads", |ui| {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Download, TEAL, tr(lang, "Downloads"), |ui| {
         field_label(
             ui,
             "Download folder",
@@ -589,7 +620,7 @@ fn downloads_card(ui: &mut Ui, state: &mut SettingsState, actions: &mut Vec<UiAc
             );
             if button_sized(
                 ui,
-                "Browse",
+                tr(lang, "Browse"),
                 Some(Icon::Folder),
                 ButtonKind::Secondary,
                 true,
@@ -629,7 +660,8 @@ fn downloads_card(ui: &mut Ui, state: &mut SettingsState, actions: &mut Vec<UiAc
 }
 
 fn connection_card(ui: &mut Ui, state: &mut SettingsState) {
-    settings_card(ui, Icon::Globe, ACCENT, "Connection", |ui| {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Globe, ACCENT, tr(lang, "Connection"), |ui| {
         ui.columns(2, |cols| {
             numeric_field(
                 &mut cols[0],
@@ -686,6 +718,13 @@ fn connection_card(ui: &mut Ui, state: &mut SettingsState) {
         changed |= switch_row(
             ui,
             w,
+            tr(lang, "Peer exchange (PEX)"),
+            tr(lang, "Allow peers to share peer addresses (BEP 11)."),
+            &mut state.draft.pex_enabled,
+        );
+        changed |= switch_row(
+            ui,
+            w,
             "IPv4 only",
             "Avoids IPv6 leaks on networks with partial IPv6 support.",
             &mut state.draft.ipv4_only,
@@ -704,7 +743,7 @@ fn connection_card(ui: &mut Ui, state: &mut SettingsState) {
         );
         ui.add_space(8.0);
         ui.label(
-            RichText::new("Changing the port, DHT, LSD, limits, peer encryption, interface binding or proxy restarts the torrent engine after the VPN gate verifies, or at once in direct mode.")
+            RichText::new("Changing the port, DHT, LSD, PEX, limits, peer encryption, interface binding or proxy restarts the torrent engine after the VPN gate verifies, or at once in direct mode.")
                 .font(f_reg(10.5))
                 .color(FAINT),
         );
@@ -712,7 +751,8 @@ fn connection_card(ui: &mut Ui, state: &mut SettingsState) {
 }
 
 fn privacy_card(ui: &mut Ui, state: &mut SettingsState) {
-    settings_card(ui, Icon::Shield, BLUE, "Network privacy", |ui| {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Shield, BLUE, tr(lang, "Network privacy"), |ui| {
         let w = (ui.available_width() - 22.0).max(60.0);
         field_label(
             ui,
@@ -751,7 +791,8 @@ fn privacy_card(ui: &mut Ui, state: &mut SettingsState) {
 }
 
 fn automation_card(ui: &mut Ui, state: &mut SettingsState) {
-    settings_card(ui, Icon::Clock, TEAL, "Automation", |ui| {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Clock, TEAL, tr(lang, "Automation"), |ui| {
         let w = ui.available_width();
         switch_row(
             ui,
@@ -870,7 +911,8 @@ fn automation_card(ui: &mut Ui, state: &mut SettingsState) {
 }
 
 fn completion_card(ui: &mut Ui, state: &mut SettingsState) {
-    settings_card(ui, Icon::Check, GREEN, "Completion", |ui| {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Check, GREEN, tr(lang, "Completion"), |ui| {
         let w = ui.available_width();
         switch_row(
             ui,
@@ -885,6 +927,109 @@ fn completion_card(ui: &mut Ui, state: &mut SettingsState) {
             "Open folder when a download finishes",
             "Open the completed torrent's folder in your file manager. Turn off to stay in OxidBit.",
             &mut state.draft.open_folder_on_completion,
+        );
+        ui.add_space(6.0);
+        switch_row(
+            ui,
+            w,
+            tr(lang, "Move completed downloads"),
+            "Move finished torrent data out of the download folder, then remove the finished torrent from the list.",
+            &mut state.draft.move_completed_enabled,
+        );
+        field_label(
+            ui,
+            tr(lang, "Move folder"),
+            "Target folder. It must be outside the torrent download folder. Existing files are never overwritten.",
+        );
+        ui.add_space(3.0);
+        text_input(
+            ui,
+            "ox_set_move_completed_dir",
+            &mut state.draft.move_completed_dir,
+            "D:\\\\Completed",
+            (w - 22.0).max(60.0),
+        );
+        ui.add_space(8.0);
+        switch_row(
+            ui,
+            w,
+            tr(lang, "Extract completed archives"),
+            tr(lang, "Extract .zip, .tar, .tar.gz and .gz archives next to the data."),
+            &mut state.draft.extract_completed_enabled,
+        );
+    });
+}
+
+fn language_card(ui: &mut Ui, state: &mut SettingsState) {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Globe, ACCENT, tr(lang, "Language"), |ui| {
+        field_label(
+            ui,
+            tr(lang, "Interface language"),
+            tr(lang, "Applies after saving settings."),
+        );
+        ui.add_space(4.0);
+        let w = ui.available_width();
+        let gap = 6.0;
+        let btn_w = ((w - gap) * 0.5).max(70.0);
+        for pair in LanguageUi::ALL.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &option in pair {
+                    let selected = state.draft.language == option;
+                    let kind = if selected {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    };
+                    if button_full(ui, option.native_name(), None, kind, true, btn_w).clicked()
+                        && !selected
+                    {
+                        state.draft.language = option;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+    });
+}
+
+fn logs_card(ui: &mut Ui, state: &mut SettingsState, actions: &mut Vec<UiAction>) {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::File, TEAL, tr(lang, "Logs and history"), |ui| {
+        let w = ui.available_width();
+        let gap = 6.0;
+        let btn_w = ((w - gap * 2.0) / 3.0).max(90.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            if button_full(ui, tr(lang, "Open logs folder"), None, ButtonKind::Secondary, true, btn_w)
+                .clicked()
+            {
+                actions.push(UiAction::OpenLogsFolder);
+            }
+            if button_full(ui, tr(lang, "Clear logs"), None, ButtonKind::Secondary, true, btn_w)
+                .clicked()
+            {
+                actions.push(UiAction::ClearLogs);
+            }
+            if button_full(
+                ui,
+                tr(lang, "Clear speed history"),
+                None,
+                ButtonKind::Secondary,
+                true,
+                btn_w,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::ClearHistory);
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(lang, "Logs are stored locally in the OxidBit config folder."))
+                .font(f_reg(10.5))
+                .color(FAINT),
         );
     });
 }
@@ -933,7 +1078,8 @@ fn peer_encryption_row(ui: &mut Ui, width: f32, value: &mut PeerEncryptionUi) {
 }
 
 fn trackers_card(ui: &mut Ui, state: &mut SettingsState) {
-    settings_card(ui, Icon::Globe, TEAL, "Trackers", |ui| {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Globe, TEAL, tr(lang, "Trackers"), |ui| {
         let w = ((ui.available_width() * 0.42).clamp(130.0, 220.0) - 22.0).max(80.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -966,7 +1112,8 @@ fn window_tray_card(ui: &mut Ui, state: &mut SettingsState) {
     } else {
         "Minimize to tray and Close to tray apply to the title-bar buttons and the window manager's minimize and close actions. The tray icon menu has Show OxidBit, Pause all, Resume all, Open download folder and Exit OxidBit."
     };
-    settings_card(ui, Icon::Gear, BLUE, "Window and tray", |ui| {
+    let lang = state.draft.language;
+    settings_card(ui, Icon::Gear, BLUE, tr(lang, "Window and tray"), |ui| {
         let w = ui.available_width();
         switch_row(
             ui,

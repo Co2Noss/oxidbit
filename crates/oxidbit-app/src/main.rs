@@ -5,8 +5,10 @@
 // the app starts. CLI modes attach to the parent console (see `main`).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod archive;
 mod automation;
 mod backend;
+mod completion;
 mod gate;
 mod log;
 mod parse;
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use oxidbit_gui::{OxidBitApp, TorrentStateUi, UiAction, VpnModeUi};
+use oxidbit_gui::{OxidBitApp, TorrentStateUi, UiAction, VpnModeUi, tr};
 use oxidbit_platform::{InstanceRole, SingleInstance, TrayIcon, TrayOptions};
 use oxidbit_vpn::check_gate;
 use tokio::sync::mpsc;
@@ -423,10 +425,14 @@ impl BackendApp {
             }
         }
         self.prev_complete.retain(|id, _| present.contains(id));
+        let lang = model.settings.language;
         for (name, save_path) in completed {
             if model.settings.notify_on_completion {
                 if let Some(tray) = self.tray.as_ref() {
-                    let _ = tray.notify("Download complete", &format!("{name} finished"));
+                    let _ = tray.notify(
+                        tr(lang, "Download complete"),
+                        &format!("{name} {}", tr(lang, "finished")),
+                    );
                 }
             }
             if model.settings.open_folder_on_completion {
@@ -567,7 +573,10 @@ impl eframe::App for BackendApp {
             self.shell.is_hidden(),
         ) {
             if let Some(tray) = self.tray.as_ref() {
-                let _ = tray.notify("OxidBit", "VPN gate closed. The torrent engine stopped.");
+                let _ = tray.notify(
+                    "OxidBit",
+                    tr(snapshot.settings.language, "VPN gate closed. The torrent engine stopped."),
+                );
             }
         }
         self.prev_gate_open = snapshot.vpn.gate_open;
@@ -705,14 +714,15 @@ fn run_gui(
 
     let initial_model = model_rx.borrow().clone();
     let initial_texts = tray_texts(&initial_model);
+    let lang = prefs.language.to_ui();
     let tray = match TrayIcon::spawn(TrayOptions {
         tooltip: initial_texts.tooltip,
         status: initial_texts.status,
-        show_label: "Show OxidBit".to_string(),
-        pause_label: "Pause all".to_string(),
-        resume_label: "Resume all".to_string(),
-        open_downloads_label: "Open download folder".to_string(),
-        exit_label: "Exit OxidBit".to_string(),
+        show_label: tr(lang, "Show OxidBit").to_string(),
+        pause_label: tr(lang, "Pause all").to_string(),
+        resume_label: tr(lang, "Resume all").to_string(),
+        open_downloads_label: tr(lang, "Open download folder").to_string(),
+        exit_label: tr(lang, "Exit OxidBit").to_string(),
         on_show: tray_signal(signals.show.clone(), wake_ctx.clone()),
         on_pause_all: tray_signal(signals.pause_all.clone(), wake_ctx.clone()),
         on_resume_all: tray_signal(signals.resume_all.clone(), wake_ctx.clone()),

@@ -130,6 +130,9 @@ pub(crate) struct TorrentStateLocked {
     // The sorted file list in which order to download them.
     file_priorities: FilePriorities,
 
+    // Request pieces from the start of each file to the end.
+    sequential: bool,
+
     // If this is None, then it was already used
     fatal_errors_tx: Option<tokio::sync::oneshot::Sender<anyhow::Error>>,
 
@@ -230,6 +233,7 @@ impl TorrentStateLive {
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
         file_order: Option<Vec<usize>>,
+        sequential: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
         let session = paused
@@ -278,6 +282,7 @@ impl TorrentStateLive {
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
                 file_priorities,
+                sequential,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
             }),
@@ -832,6 +837,11 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    /// Turn sequential piece ordering on or off for a live torrent.
+    pub(crate) fn update_sequential(&self, sequential: bool) {
+        self.lock_write("update_sequential").sequential = sequential;
+    }
+
     /// Replace the file download order and selection for a live torrent.
     ///
     /// `file_priorities` is a permutation of file indices, highest priority
@@ -968,6 +978,10 @@ impl TorrentStateLive {
         let mut connected = Vec::with_capacity(MAX_SENT_PEERS);
         let mut dropped = Vec::with_capacity(MAX_SENT_PEERS);
         let mut peer_view_of_live_peers = HashSet::new();
+
+        if self.shared.options.disable_pex {
+            return Ok(());
+        }
 
         // Wait 10 seconds before sending the first message to assure that peer will stay with us
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1145,7 +1159,13 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                 }
             }
             Message::Extended(ExtendedMessage::UtPex(pex)) => {
-                if self.state.metadata.info.info().private {
+                if self.state.shared.options.disable_pex {
+                    trace!(
+                        id = self.state.shared.id,
+                        "PEX is disabled; ignoring PEX message from {}",
+                        self.addr
+                    );
+                } else if self.state.metadata.info.info().private {
                     warn!(
                         id = self.state.shared.id,
                         info_hash = ?self.state.shared.info_hash,
@@ -1223,7 +1243,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             }
         }
 
-        if !self.state.metadata.info.info().private && hs.m.ut_pex.is_some() {
+        if !self.state.shared.options.disable_pex
+            && !self.state.metadata.info.info().private
+            && hs.m.ut_pex.is_some()
+        {
             spawn_with_cancel(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -1488,6 +1511,7 @@ impl PeerHandler {
                 let TorrentStateLocked {
                     pieces,
                     file_priorities,
+                    sequential,
                     ..
                 } = &mut **g;
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
@@ -1496,6 +1520,7 @@ impl PeerHandler {
                     peer_avg_time: self.counters.average_piece_download_time(),
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                     file_priorities,
+                    sequential: *sequential,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
                     can_steal: |p| {

@@ -43,6 +43,32 @@ pub(crate) fn init() {
     });
 }
 
+/// Folder that holds the rotating application log files.
+pub(crate) fn logs_dir() -> PathBuf {
+    app_config_dir().join("logs")
+}
+
+/// Delete all application log files (`oxidbit.log` and its rotated copies).
+/// Returns how many files were removed.
+pub(crate) fn clear() -> Result<usize, String> {
+    clear_in(&logs_dir())
+}
+
+fn clear_in(dir: &Path) -> Result<usize, String> {
+    let path = dir.join(LOG_FILE_NAME);
+    let mut removed = 0usize;
+    for candidate in log_paths(&path) {
+        match fs::remove_file(&candidate) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("cannot remove {}: {err}", candidate.display()));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Append one redacted log line. Never panics.
 pub(crate) fn write(level: &str, category: &str, message: &str) {
     if cfg!(test) {
@@ -417,6 +443,20 @@ mod tests {
         for path in log_paths(&dir.path().join("oxidbit.log")) {
             assert!(fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= 64);
         }
+    }
+
+    #[test]
+    fn clear_removes_current_and_rotated_logs_and_ignores_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(LOG_FILE_NAME);
+        fs::write(&log, b"line\n").unwrap();
+        fs::write(dir.path().join("oxidbit.log.1"), b"old\n").unwrap();
+        fs::write(dir.path().join("unrelated.txt"), b"keep").unwrap();
+        assert_eq!(clear_in(dir.path()).unwrap(), 2);
+        assert!(!log.exists());
+        assert!(!dir.path().join("oxidbit.log.1").exists());
+        assert!(dir.path().join("unrelated.txt").exists());
+        assert_eq!(clear_in(dir.path()).unwrap(), 0);
     }
 
     #[test]

@@ -240,6 +240,8 @@ pub struct TransfersState {
     pub(crate) open_add_modal: bool,
     /// Pending Remove dialog: torrent ids and a short label.
     pub(crate) remove_request: Option<(Vec<usize>, String)>,
+    /// Pending Set Label dialog: torrent ids and the current label (single row).
+    pub(crate) label_request: Option<(Vec<usize>, String)>,
     pub(crate) goto_settings: bool,
     pub(crate) flags: FlagCache,
     /// Cheap fingerprint of the model fields that affect table filter/sort.
@@ -270,6 +272,7 @@ impl Default for TransfersState {
             review_request: None,
             open_add_modal: false,
             remove_request: None,
+            label_request: None,
             goto_settings: false,
             flags: FlagCache::default(),
             order_cache_signature: None,
@@ -441,6 +444,7 @@ pub(crate) fn toolbar(
     state: &mut TransfersState,
     actions: &mut Vec<UiAction>,
 ) {
+    let lang = model.settings.language;
     let rect = ui.max_rect();
     let p = ui.painter().clone();
     p.rect_filled(rect, CornerRadius::ZERO, TOP);
@@ -463,7 +467,7 @@ pub(crate) fn toolbar(
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
             if toolbar_button(
                 ui,
-                "Add Magnet / Torrent",
+                tr(lang, "Add Magnet / Torrent"),
                 Icon::Plus,
                 WHITE,
                 ToolbarTone::Primary,
@@ -500,7 +504,7 @@ pub(crate) fn toolbar(
             };
             if toolbar_button(
                 ui,
-                "Resume",
+                tr(lang, "Resume"),
                 Icon::Play,
                 GREEN,
                 ToolbarTone::Normal,
@@ -516,7 +520,7 @@ pub(crate) fn toolbar(
             }
             if toolbar_button(
                 ui,
-                "Pause",
+                tr(lang, "Pause"),
                 Icon::Pause,
                 YELLOW,
                 ToolbarTone::Normal,
@@ -535,7 +539,7 @@ pub(crate) fn toolbar(
                 .and_then(|id| model.pending.iter().find(|p| p.id == id));
             if toolbar_button(
                 ui,
-                "Remove",
+                tr(lang, "Remove"),
                 Icon::Trash,
                 RED,
                 ToolbarTone::Danger,
@@ -548,7 +552,7 @@ pub(crate) fn toolbar(
             toolbar_separator(ui);
             if toolbar_button(
                 ui,
-                "Settings",
+                tr(lang, "Settings"),
                 Icon::Gear,
                 MUTED,
                 ToolbarTone::Normal,
@@ -561,7 +565,7 @@ pub(crate) fn toolbar(
             }
             let columns_resp = toolbar_button(
                 ui,
-                "Columns",
+                tr(lang, "Columns"),
                 Icon::File,
                 MUTED,
                 ToolbarTone::Normal,
@@ -1148,6 +1152,7 @@ fn table_order_signature(model: &UiModel, state: &TransfersState) -> u64 {
         if searching {
             hash_lower(&mut h, &t.name);
             hash_lower(&mut h, &t.info_hash);
+            hash_lower(&mut h, &t.label);
             hash_lower(&mut h, t.state.label());
             hash_lower(&mut h, t.category.label());
             for tr in &t.trackers {
@@ -1175,6 +1180,7 @@ fn filtered_sorted_indices(model: &UiModel, state: &TransfersState) -> Vec<usize
                 return true;
             }
             t.name.to_lowercase().contains(&query)
+                || t.label.to_lowercase().contains(&query)
                 || t.info_hash.to_lowercase().contains(&query)
                 || t.state.label().to_lowercase().contains(&query)
                 || t.category.label().to_lowercase().contains(&query)
@@ -1253,7 +1259,14 @@ fn table_panel(
     // Header row.
     ui.painter().rect_filled(header_rect, CornerRadius::ZERO, PANEL);
     let cols = Columns::new(header_rect, state.show_health_column);
-    paint_table_header(ui, header_rect, &cols, state, actions);
+    paint_table_header(
+        ui,
+        header_rect,
+        &cols,
+        state,
+        actions,
+        model.settings.language,
+    );
     let line_y = header_rect.bottom() - 0.5;
     ui.painter().line_segment(
         [
@@ -1324,28 +1337,44 @@ fn paint_table_header(
     cols: &Columns,
     state: &mut TransfersState,
     actions: &mut Vec<UiAction>,
+    lang: LanguageUi,
 ) {
     let mut entries: Vec<(&str, Rect, Align2, SortKey)> = vec![
-        ("Name", cols.name, Align2::LEFT_CENTER, SortKey::Name),
-        ("Size", cols.size, Align2::RIGHT_CENTER, SortKey::Size),
+        (tr(lang, "Name"), cols.name, Align2::LEFT_CENTER, SortKey::Name),
+        (tr(lang, "Size"), cols.size, Align2::RIGHT_CENTER, SortKey::Size),
         (
-            "Progress",
+            tr(lang, "Progress"),
             cols.progress,
             Align2::LEFT_CENTER,
             SortKey::Progress,
         ),
-        ("Status", cols.status, Align2::LEFT_CENTER, SortKey::Status),
+        (
+            tr(lang, "Status"),
+            cols.status,
+            Align2::LEFT_CENTER,
+            SortKey::Status,
+        ),
     ];
     if let Some(health) = cols.health {
-        entries.push(("Health", health, Align2::LEFT_CENTER, SortKey::Health));
+        entries.push((tr(lang, "Health"), health, Align2::LEFT_CENTER, SortKey::Health));
     }
     entries.extend([
-        ("Seeds", cols.seeds, Align2::RIGHT_CENTER, SortKey::Seeds),
-        ("Peers", cols.peers, Align2::RIGHT_CENTER, SortKey::Peers),
-        ("Down Speed", cols.down, Align2::RIGHT_CENTER, SortKey::Down),
-        ("Up Speed", cols.up, Align2::RIGHT_CENTER, SortKey::Up),
-        ("ETA", cols.eta, Align2::RIGHT_CENTER, SortKey::Eta),
-        ("Ratio", cols.ratio, Align2::RIGHT_CENTER, SortKey::Ratio),
+        (tr(lang, "Seeds"), cols.seeds, Align2::RIGHT_CENTER, SortKey::Seeds),
+        (tr(lang, "Peers"), cols.peers, Align2::RIGHT_CENTER, SortKey::Peers),
+        (
+            tr(lang, "Down Speed"),
+            cols.down,
+            Align2::RIGHT_CENTER,
+            SortKey::Down,
+        ),
+        (
+            tr(lang, "Up Speed"),
+            cols.up,
+            Align2::RIGHT_CENTER,
+            SortKey::Up,
+        ),
+        (tr(lang, "ETA"), cols.eta, Align2::RIGHT_CENTER, SortKey::Eta),
+        (tr(lang, "Ratio"), cols.ratio, Align2::RIGHT_CENTER, SortKey::Ratio),
     ]);
     let painter = ui.painter().clone();
     for (i, (label, r, align, key)) in entries.iter().enumerate() {
@@ -1647,10 +1676,41 @@ fn torrent_row(
     let cy = rect.center().y;
     let sc = state_color(t.state);
 
-    // Name
+    // Name, with an optional custom label chip on the right of the cell.
     let name_rect = cols.name;
     let name_font = if selected { f_semi(12.0) } else { f_reg(12.0) };
-    let fitted_name = fit_text(&p, &t.name, &name_font, name_rect.width() - 4.0);
+    let mut name_right = name_rect.right() - 4.0;
+    if !t.label.trim().is_empty() {
+        let chip_font = f_semi(9.5);
+        let chip_text = fit_text(&p, t.label.trim(), &chip_font, 96.0);
+        let chip_w = (measure(&p, &chip_text, &chip_font) + 12.0).min((name_rect.width() * 0.45).max(24.0));
+        let chip_rect = Rect::from_min_size(
+            Pos2::new(name_rect.right() - chip_w, cy - 8.0),
+            Vec2::new(chip_w, 16.0),
+        );
+        p.rect_filled(chip_rect, CornerRadius::same(4), PANEL2);
+        p.rect_stroke(
+            chip_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, BORDER),
+            StrokeKind::Inside,
+        );
+        draw_fit(
+            &p,
+            chip_rect.shrink2(Vec2::new(5.0, 0.0)),
+            Align2::CENTER_CENTER,
+            &chip_text,
+            chip_font,
+            ACCENT,
+        );
+        name_right = chip_rect.left() - 6.0;
+    }
+    let fitted_name = fit_text(
+        &p,
+        &t.name,
+        &name_font,
+        (name_right - name_rect.left()).max(18.0),
+    );
     p.with_clip_rect(rect).text(
         Pos2::new(name_rect.left(), cy),
         Align2::LEFT_CENTER,
@@ -1696,8 +1756,14 @@ fn torrent_row(
     );
 
     // Status
+    let lang = model.settings.language;
     let st_rect = cols.status;
-    let st_label = fit_text(&p, t.state.label(), &f_semi(11.5), st_rect.width() - 2.0);
+    let st_label = fit_text(
+        &p,
+        tr(lang, t.state.label()),
+        &f_semi(11.5),
+        st_rect.width() - 2.0,
+    );
     p.text(
         Pos2::new(st_rect.left(), cy),
         Align2::LEFT_CENTER,
@@ -1841,12 +1907,14 @@ fn torrent_row(
     let mut menu_remove = false;
     let mut menu_copy: Option<String> = None;
     let mut menu_folder: Option<String> = None;
+    let mut menu_label = false;
+    let mut menu_sequential = false;
     let gate_open = model.vpn.gate_open;
     resp.context_menu(|ui| {
         ui.set_min_width(176.0);
         if button_sized(
             ui,
-            "Reannounce Trackers",
+            tr(lang, "Reannounce Trackers"),
             Some(Icon::Refresh),
             ButtonKind::Ghost,
             true,
@@ -1862,7 +1930,7 @@ fn torrent_row(
         if !resume_targets.is_empty()
             && button_sized(
                 ui,
-                "Resume",
+                tr(lang, "Resume"),
                 Some(Icon::Play),
                 ButtonKind::Ghost,
                 gate_open,
@@ -1878,7 +1946,7 @@ fn torrent_row(
         if !pause_targets.is_empty()
             && button_sized(
                 ui,
-                "Pause",
+                tr(lang, "Pause"),
                 Some(Icon::Pause),
                 ButtonKind::Ghost,
                 true,
@@ -1893,7 +1961,7 @@ fn torrent_row(
         }
         if button_sized(
             ui,
-            "Remove",
+            tr(lang, "Remove"),
             Some(Icon::Trash),
             ButtonKind::DangerGhost,
             true,
@@ -1908,7 +1976,7 @@ fn torrent_row(
         }
         if button_sized(
             ui,
-            "Copy Info Hash",
+            tr(lang, "Copy Info Hash"),
             Some(Icon::Copy),
             ButtonKind::Ghost,
             true,
@@ -1923,7 +1991,7 @@ fn torrent_row(
         }
         if button_sized(
             ui,
-            "Open Folder",
+            tr(lang, "Open Folder"),
             Some(Icon::Folder),
             ButtonKind::Ghost,
             !t.save_path.is_empty(),
@@ -1934,6 +2002,41 @@ fn torrent_row(
         .clicked()
         {
             menu_folder = Some(t.save_path.clone());
+            ui.close();
+        }
+        if button_sized(
+            ui,
+            tr(lang, "Set Label…"),
+            Some(Icon::File),
+            ButtonKind::Ghost,
+            true,
+            26.0,
+            12.0,
+            166.0,
+        )
+        .clicked()
+        {
+            menu_label = true;
+            ui.close();
+        }
+        let sequential_label = if t.sequential {
+            tr(lang, "Sequential: On")
+        } else {
+            tr(lang, "Sequential: Off")
+        };
+        if button_sized(
+            ui,
+            sequential_label,
+            Some(Icon::Check),
+            ButtonKind::Ghost,
+            true,
+            26.0,
+            12.0,
+            166.0,
+        )
+        .clicked()
+        {
+            menu_sequential = true;
             ui.close();
         }
     });
@@ -1967,6 +2070,27 @@ fn torrent_row(
     if let Some(path) = menu_folder {
         actions.push(UiAction::OpenPath(path));
     }
+    if menu_label {
+        let initial = if targets.len() == 1 {
+            t.label.clone()
+        } else {
+            String::new()
+        };
+        state.label_request = Some((targets.clone(), initial));
+    }
+    if menu_sequential {
+        let all_sequential = targets.iter().all(|id| {
+            model
+                .torrents
+                .iter()
+                .find(|x| x.id == *id)
+                .is_some_and(|x| x.sequential)
+        });
+        actions.push(UiAction::SetSequential {
+            ids: targets.clone(),
+            enabled: !all_sequential,
+        });
+    }
 
     let truncated = fitted_name.ends_with('…');
     if resp.clicked() {
@@ -1977,7 +2101,11 @@ fn torrent_row(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if truncated && resp.hovered() {
-        resp.on_hover_text(format!("{}\n{}", t.name, t.info_hash));
+        if t.label.trim().is_empty() {
+            resp.on_hover_text(format!("{}\n{}", t.name, t.info_hash));
+        } else {
+            resp.on_hover_text(format!("{}\n[{}]\n{}", t.name, t.label.trim(), t.info_hash));
+        }
     }
 }
 
@@ -2123,7 +2251,7 @@ fn detail_panel(
     let cy = header_rect.center().y;
     let tab_font = f_semi(11.5);
     for (i, tab) in DetailTab::ALL.iter().enumerate() {
-        let mut label = tab.label().to_owned();
+        let mut label = tr(model.settings.language, tab.label()).to_owned();
         if let Some(t) = selected {
             match tab {
                 DetailTab::Peers if peer_row_count(t) > 0 => {
@@ -2288,7 +2416,9 @@ fn detail_panel(
     };
 
     match state.detail_tab {
-        DetailTab::General => detail_general(ui, content, t, actions),
+        DetailTab::General => {
+            detail_general(ui, content, t, actions, model.settings.language)
+        }
         DetailTab::SpeedGraph => detail_speed_graph(ui, content, model, t),
         DetailTab::Pieces => detail_pieces(ui, content, t),
         DetailTab::Peers => detail_peers(ui, content, t, state),
@@ -2297,7 +2427,13 @@ fn detail_panel(
     }
 }
 
-fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAction>) {
+fn detail_general(
+    ui: &mut Ui,
+    rect: Rect,
+    t: &TorrentUi,
+    actions: &mut Vec<UiAction>,
+    lang: LanguageUi,
+) {
     let mut body = rect;
     if let Some(err) = &t.error {
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 28.0));
@@ -2353,9 +2489,9 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
     let active_secs = now.saturating_sub(t.added_unix);
     let rows: [(&str, String, Color32); 4] = [
         ("Time Active", format_duration(active_secs), TEXT_SOFT),
-        ("Downloaded", format_bytes(t.downloaded_bytes), TEAL),
-        ("Uploaded", format_bytes(t.uploaded_bytes), GREEN),
-        ("Share Ratio", format_ratio(t.ratio), TEXT),
+        (tr(lang, "Downloaded"), format_bytes(t.downloaded_bytes), TEAL),
+        (tr(lang, "Uploaded"), format_bytes(t.uploaded_bytes), GREEN),
+        (tr(lang, "Share Ratio"), format_ratio(t.ratio), TEXT),
     ];
     let rows_top = left.top() + 38.0;
     let rows_bottom = left.bottom() - 12.0;
@@ -2417,7 +2553,7 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
     p.text(
         Pos2::new(right.left() + 14.0, y),
         Align2::LEFT_CENTER,
-        "Save Path",
+        tr(lang, "Save Path"),
         f_reg(11.5),
         MUTED,
     );
@@ -2464,7 +2600,7 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
         p.text(
             Pos2::new(right.left() + 14.0, y),
             Align2::LEFT_CENTER,
-            "Piece Size",
+            tr(lang, "Piece Size"),
             f_reg(11.5),
             MUTED,
         );
@@ -2515,7 +2651,7 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
         p.text(
             copy_r.center(),
             Align2::CENTER_CENTER,
-            "Copy",
+            tr(lang, "Copy"),
             f_semi(9.5),
             if copy_hovered { TEXT } else { TEXT_SOFT },
         );
@@ -2544,28 +2680,48 @@ fn detail_general(ui: &mut Ui, rect: Rect, t: &TorrentUi, actions: &mut Vec<UiAc
             ACCENT,
         );
     }
-    // Row 3: Sequential download
+    // Row 3: Sequential download toggle
     let y = y_for(3);
     if y < right.bottom() - 6.0 {
         p.text(
             Pos2::new(right.left() + 14.0, y),
             Align2::LEFT_CENTER,
-            "Sequential Download",
+            tr(lang, "Sequential Download"),
             f_reg(11.5),
             MUTED,
         );
-        let label = if t.sequential { "Enabled" } else { "Disabled" };
+        let toggle_r = Rect::from_min_max(
+            Pos2::new(right.left() + 132.0, y - 9.0),
+            Pos2::new(right.right() - 14.0, y + 9.0),
+        );
+        let toggle = ui.interact(
+            toggle_r,
+            ui.scope_id().with("ox_seq_toggle"),
+            Sense::click(),
+        );
+        if toggle.hovered() {
+            p.rect_filled(toggle_r, CornerRadius::same(4), HOVER);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let value = if t.sequential {
+            tr(lang, "Enabled")
+        } else {
+            tr(lang, "Disabled")
+        };
         draw_fit(
             &p,
-            Rect::from_min_max(
-                Pos2::new(right.left() + 132.0, y - 9.0),
-                Pos2::new(right.right() - 14.0, y + 9.0),
-            ),
+            toggle_r.shrink2(Vec2::new(4.0, 0.0)),
             Align2::RIGHT_CENTER,
-            label,
+            value,
             f_mono(10.5),
             if t.sequential { TEAL } else { MUTED },
         );
+        if toggle.clicked() {
+            actions.push(UiAction::SetSequential {
+                ids: vec![t.id],
+                enabled: !t.sequential,
+            });
+        }
     }
 }
 

@@ -159,6 +159,10 @@ pub(crate) struct ManagedTorrentLocked {
     /// Per-file priorities set by `update_file_priorities`. Kept across
     /// pause/unpause and applied when an initializing torrent goes live.
     pub(crate) file_priorities: Option<Vec<FilePriority>>,
+
+    /// Download pieces from the start of each file to the end (sequential
+    /// download). Kept across pause/unpause and applied when live starts.
+    pub(crate) sequential: bool,
 }
 
 #[derive(Default)]
@@ -168,6 +172,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
     pub mse_mode: crate::mse::MseMode,
+    pub disable_pex: bool,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
@@ -323,6 +328,26 @@ impl ManagedTorrent {
 
     pub fn only_files(&self) -> Option<Vec<usize>> {
         self.locked.read().only_files.clone()
+    }
+
+    /// True when pieces are requested sequentially from the start of each file.
+    pub fn sequential(&self) -> bool {
+        self.locked.read().sequential
+    }
+
+    /// Turn sequential download on or off for this torrent. Takes effect on
+    /// the next piece request, including for live torrents, and survives
+    /// pause/unpause and initialization.
+    pub fn set_sequential(&self, sequential: bool) {
+        let mut g = self.locked.write();
+        if g.sequential == sequential {
+            return;
+        }
+        g.sequential = sequential;
+        if let ManagedTorrentState::Live(live) = &g.state {
+            live.update_sequential(sequential);
+        }
+        drop(g);
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {
@@ -510,7 +535,8 @@ impl ManagedTorrent {
                         .file_priorities
                         .as_deref()
                         .map(file_order_from_levels);
-                    let live = TorrentStateLive::new(paused, tx, token.clone(), file_order)?;
+                    let live =
+                        TorrentStateLive::new(paused, tx, token.clone(), file_order, g.sequential)?;
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 

@@ -405,6 +405,9 @@ pub struct OxidBitApp {
     add_input: String,
     add_error: Option<String>,
     remove_target: Option<RemoveTarget>,
+    /// Pending Set Label dialog: torrent ids and the label draft.
+    label_target: Option<Vec<usize>>,
+    label_input: String,
     review_modal_id: Option<u64>,
     review_dismissed: BTreeSet<u64>,
     /// Title-bar Minimize was clicked. The app shell hides to the tray or minimizes.
@@ -432,6 +435,8 @@ impl OxidBitApp {
             add_input: String::new(),
             add_error: None,
             remove_target: None,
+            label_target: None,
+            label_input: String::new(),
             review_modal_id: None,
             review_dismissed: BTreeSet::new(),
             minimize_requested: false,
@@ -631,6 +636,7 @@ impl OxidBitApp {
     // -----------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        let lang = self.model.settings.language;
         let rect = ui.max_rect();
         let painter = ui.painter().clone();
         let cy = rect.center().y;
@@ -706,7 +712,7 @@ impl OxidBitApp {
         let nav_font = f_semi(11.5);
         let nav_widths: Vec<f32> = items
             .iter()
-            .map(|v| measure(&painter, v.label(), &nav_font) + 18.0)
+            .map(|v| measure(&painter, tr(lang, v.label()), &nav_font) + 18.0)
             .collect();
         let nav_gap = 2.0;
         let nav_total: f32 = nav_widths.iter().sum::<f32>() + nav_gap * (items.len() - 1) as f32;
@@ -813,7 +819,7 @@ impl OxidBitApp {
             painter.text(
                 nr.center(),
                 Align2::CENTER_CENTER,
-                view.label(),
+                tr(lang, view.label()),
                 nav_font.clone(),
                 color,
             );
@@ -930,6 +936,7 @@ impl OxidBitApp {
     // -----------------------------------------------------------------------
 
     fn sidebar(&mut self, ui: &mut Ui) {
+        let lang = self.model.settings.language;
         let rect = ui.max_rect();
         let painter = ui.painter().clone();
         painter.rect_filled(rect, CornerRadius::ZERO, SIDE);
@@ -963,9 +970,9 @@ impl OxidBitApp {
             |ui| {
                 ui.set_width(inner_w);
                 ui.add_space(6.0);
-                sidebar_search_field(ui, &mut self.transfers.sidebar_search, inner_w);
+                sidebar_search_field(ui, &mut self.transfers.sidebar_search, inner_w, lang);
                 ui.add_space(5.0);
-                let drop = sidebar_drop_button(ui, inner_w);
+                let drop = sidebar_drop_button(ui, inner_w, lang);
                 header_bottom = drop.rect.bottom();
                 if drop.clicked() {
                     open_add = true;
@@ -1012,12 +1019,20 @@ impl OxidBitApp {
                         sidebar_throughput(ui, row_w, model);
                         ui.add_space(6.0);
 
-                        sidebar_section_header(ui, row_w, "SMART VIEWS", Some("LIVE"));
+                        sidebar_section_header(
+                            ui,
+                            row_w,
+                            tr(lang, "SMART VIEWS"),
+                            Some(tr(lang, "LIVE")),
+                        );
                         ui.add_space(2.0);
                         let mut smart_rows = 0usize;
                         for filter in StatusFilter::ALL {
-                            let label = filter.label();
-                            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                            let label = tr(lang, filter.label());
+                            if !query.is_empty()
+                                && !label.to_lowercase().contains(&query)
+                                && !filter.label().to_lowercase().contains(&query)
+                            {
                                 continue;
                             }
                             let count = status_count(&model.torrents, filter);
@@ -1048,7 +1063,7 @@ impl OxidBitApp {
                         }
 
                         ui.add_space(6.0);
-                        sidebar_section_header(ui, row_w, "WORKSPACES & DISK", None);
+                        sidebar_section_header(ui, row_w, tr(lang, "WORKSPACES & DISK"), None);
                         ui.add_space(2.0);
                         let mut category_rows = 0usize;
                         let all_selected = *view == View::Transfers
@@ -1059,7 +1074,7 @@ impl OxidBitApp {
                             if category_row(
                                 ui,
                                 row_w,
-                                "All",
+                                tr(lang, "All"),
                                 &format_bytes(bytes),
                                 model.torrents.len(),
                                 all_selected,
@@ -1107,7 +1122,7 @@ impl OxidBitApp {
                         }
 
                         ui.add_space(6.0);
-                        sidebar_section_header(ui, row_w, "TRACKER HEALTH", None);
+                        sidebar_section_header(ui, row_w, tr(lang, "TRACKER HEALTH"), None);
                         ui.add_space(2.0);
                         let selected_details: Vec<&TrackerUi> = transfers
                             .selected_id
@@ -1560,6 +1575,80 @@ impl OxidBitApp {
         }
     }
 
+    fn draw_label_modal(&mut self, ctx: &egui::Context) {
+        let Some(ids) = self.label_target.clone() else {
+            return;
+        };
+        let lang = self.model.settings.language;
+        let mut close = false;
+        let mut saved = false;
+        let modal = egui::Modal::new(Id::unique("ox_label_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(2, 5, 9, 190))
+            .frame(
+                Frame::NONE
+                    .fill(PANEL2)
+                    .stroke(Stroke::new(1.0, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(margin(22, 22, 18, 18))
+                    .shadow(Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new(tr(lang, "Set label")).font(f_bold(16.0)).color(TEXT));
+                ui.add_space(4.0);
+                let hint = if ids.len() > 1 {
+                    format!("{} ({} torrents)", tr(lang, "Label"), ids.len())
+                } else {
+                    tr(lang, "Label").to_string()
+                };
+                ui.label(RichText::new(hint).font(f_semi(11.0)).color(TEXT_SOFT));
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.label_input)
+                        .id(Id::unique("ox_label_input"))
+                        .hint_text(tr(lang, "No label"))
+                        .desired_width(400.0)
+                        .char_limit(48)
+                        .font(f_reg(12.5))
+                        .text_color(TEXT),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    saved = true;
+                }
+                ui.add_space(14.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 32.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if button(ui, tr(lang, "Save"), Some(Icon::Check), ButtonKind::Primary, true)
+                            .clicked()
+                        {
+                            saved = true;
+                        }
+                        if button(ui, tr(lang, "Cancel"), None, ButtonKind::Secondary, true)
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    },
+                );
+            });
+        if saved {
+            self.actions.push(UiAction::SetLabel {
+                ids,
+                label: self.label_input.clone(),
+            });
+            self.label_target = None;
+        } else if close || modal.should_close() {
+            self.label_target = None;
+        }
+    }
+
     /// Keep the safety dialog in sync with held pending rows. A newly held
     /// torrent opens the dialog once; closing it lets the user reopen it by
     /// clicking the row.
@@ -1581,7 +1670,11 @@ impl OxidBitApp {
                 self.review_modal_id = Some(id);
             }
         }
-        if self.review_modal_id.is_none() && self.remove_target.is_none() && !self.add_modal_open {
+        if self.review_modal_id.is_none()
+            && self.remove_target.is_none()
+            && self.label_target.is_none()
+            && !self.add_modal_open
+        {
             self.review_modal_id = reviewable
                 .iter()
                 .copied()
@@ -1796,6 +1889,7 @@ impl OxidBitApp {
     fn has_open_modal(&self) -> bool {
         self.add_modal_open
             || self.remove_target.is_some()
+            || self.label_target.is_some()
             || self.review_modal_id.is_some()
             || self.transfers.review_request.is_some()
             || self.transfers.open_add_modal
@@ -1998,6 +2092,10 @@ impl eframe::App for OxidBitApp {
                 delete_files: false,
             });
         }
+        if let Some((ids, label)) = self.transfers.label_request.take() {
+            self.label_input = label;
+            self.label_target = Some(ids);
+        }
         if std::mem::take(&mut self.transfers.goto_settings) {
             self.view = View::Settings;
         }
@@ -2005,6 +2103,7 @@ impl eframe::App for OxidBitApp {
         self.sync_review_state();
         self.draw_add_modal(&ctx);
         self.draw_remove_modal(&ctx);
+        self.draw_label_modal(&ctx);
         self.draw_safety_modal(&ctx);
         draw_toasts(&ctx, &self.model);
 
@@ -2074,7 +2173,12 @@ fn sidebar_empty_row(ui: &mut Ui, width: f32, text: &str) {
     );
 }
 
-fn sidebar_search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
+fn sidebar_search_field(
+    ui: &mut Ui,
+    value: &mut String,
+    width: f32,
+    lang: LanguageUi,
+) -> Response {
     let id = ui.make_persistent_id("ox_sidebar_search_edit");
     let focused = ui.memory(|m| m.has_focus(id));
     let frame = Frame::NONE
@@ -2096,14 +2200,16 @@ fn sidebar_search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response
                         .desired_width(ui.available_width())
                         .text_color(TEXT)
                         .font(f_reg(11.0))
-                        .hint_text(RichText::new("Jump to view, category...").color(FAINT)),
+                        .hint_text(
+                            RichText::new(tr(lang, "Jump to view, category...")).color(FAINT),
+                        ),
                 );
             });
         })
         .response
 }
 
-fn sidebar_drop_button(ui: &mut Ui, width: f32) -> Response {
+fn sidebar_drop_button(ui: &mut Ui, width: f32, lang: LanguageUi) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
     #[cfg(test)]
     ui.ctx().memory_mut(|m| {
@@ -2123,7 +2229,7 @@ fn sidebar_drop_button(ui: &mut Ui, width: f32) -> Response {
     );
     dashed_rect(p, rect.shrink(0.5), if hovered { TEAL } else { fade(TEAL, 125) });
     let font = f_semi(10.5);
-    let text = "Drop Magnet / .torrent";
+    let text = tr(lang, "Drop Magnet / .torrent");
     let total = 12.0 + 5.0 + measure(p, text, &font);
     let tx = rect.center().x - total * 0.5;
     let ir = Rect::from_center_size(Pos2::new(tx + 6.0, rect.center().y), Vec2::splat(12.0));
@@ -3198,6 +3304,8 @@ mod tests {
             add_input: String::new(),
             add_error: None,
             remove_target: None,
+            label_target: None,
+            label_input: String::new(),
             review_modal_id: None,
             review_dismissed: BTreeSet::new(),
             minimize_requested: false,

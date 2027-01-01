@@ -237,15 +237,34 @@ impl ChunkTracker {
         &'a self,
         file_priorities: &'a FilePriorities,
         file_infos: &'a FileInfos,
+        sequential: bool,
     ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
-        file_priorities
-            .iter()
-            .filter_map(|p| Some((*p, file_infos.get(*p)?)))
-            .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
-            .flat_map(|(_id, f)| f.iter_piece_priorities())
-            .filter(|id| self.queue_pieces[*id])
-            .filter_map(|id| id.try_into().ok())
-            .filter_map(|id| self.lengths.validate_piece_index(id))
+        let mut out = Vec::new();
+        for &file_id in file_priorities.iter() {
+            let Some(file) = file_infos.get(file_id) else {
+                continue;
+            };
+            if self.per_file_bytes[file_id] == file.len {
+                continue;
+            }
+            let pieces: Vec<usize> = if sequential {
+                file.piece_range_usize().collect()
+            } else {
+                file.iter_piece_priorities().collect()
+            };
+            for id in pieces {
+                if !self.queue_pieces[id] {
+                    continue;
+                }
+                let Ok(id) = id.try_into() else {
+                    continue;
+                };
+                if let Some(valid) = self.lengths.validate_piece_index(id) {
+                    out.push(valid);
+                }
+            }
+        }
+        out.into_iter()
     }
 
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
@@ -703,7 +722,13 @@ mod tests {
         let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
         let queued = |ct: &ChunkTracker, order: &[usize]| -> Vec<usize> {
             let order = order.to_vec();
-            ct.iter_queued_pieces(&order, &files)
+            ct.iter_queued_pieces(&order, &files, false)
+                .map(|p| p.get() as usize)
+                .collect()
+        };
+        let sequential = |ct: &ChunkTracker, order: &[usize]| -> Vec<usize> {
+            let order = order.to_vec();
+            ct.iter_queued_pieces(&order, &files, true)
                 .map(|p| p.get() as usize)
                 .collect()
         };
@@ -719,6 +744,10 @@ mod tests {
         ct.update_only_files(&files, &HashSet::from_iter([0, 1]))
             .unwrap();
         assert_eq!(queued(&ct, &[1, 0]), vec![2, 3, 0, 1]);
+        // Sequential order within each file is piece index ascending, while the
+        // file priority order still decides which file goes first.
+        assert_eq!(sequential(&ct, &[0, 1]), vec![0, 1, 2, 3]);
+        assert_eq!(sequential(&ct, &[1, 0]), vec![2, 3, 0, 1]);
     }
 
     // Between its last chunk arriving and its hash passing, a piece is neither queued,

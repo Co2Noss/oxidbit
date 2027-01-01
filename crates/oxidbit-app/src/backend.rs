@@ -130,6 +130,11 @@ pub enum InternalEvent {
         label: String,
         message: String,
     },
+    CompletionActionsDone {
+        info_hash: String,
+        name: String,
+        report: crate::completion::CompletionReport,
+    },
     AddDone {
         pending_id: u64,
         manager_gen: u64,
@@ -299,6 +304,108 @@ impl FilePriorityStore {
 
 fn info_hash_key(info_hash: &str) -> String {
     info_hash.trim().to_ascii_lowercase()
+}
+
+const MAX_LABEL_CHARS: usize = 48;
+
+fn normalize_label(label: &str) -> String {
+    let cleaned: String = label.chars().filter(|c| !c.is_control()).collect();
+    cleaned
+        .trim()
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// User options that survive restarts, keyed by lower-case info hash.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedTorrentOptions {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    sequential: bool,
+}
+
+/// Custom labels and sequential download choices saved across restarts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct TorrentOptionsStore {
+    #[serde(default)]
+    torrents: BTreeMap<String, SavedTorrentOptions>,
+}
+
+impl TorrentOptionsStore {
+    fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn to_json(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec_pretty(self).map_err(|e| e.to_string())
+    }
+
+    fn get(&self, info_hash: &str) -> Option<&SavedTorrentOptions> {
+        self.torrents.get(&info_hash_key(info_hash))
+    }
+
+    fn label(&self, info_hash: &str) -> &str {
+        self.get(info_hash)
+            .map(|entry| entry.label.as_str())
+            .unwrap_or("")
+    }
+
+    fn set_label(&mut self, info_hash: &str, label: String) -> bool {
+        let key = info_hash_key(info_hash);
+        if label.is_empty() {
+            let Some(entry) = self.torrents.get_mut(&key) else {
+                return false;
+            };
+            if entry.label.is_empty() {
+                return false;
+            }
+            entry.label.clear();
+            if !entry.sequential {
+                self.torrents.remove(&key);
+            }
+            return true;
+        }
+        let entry = self.torrents.entry(key).or_default();
+        if entry.label == label {
+            return false;
+        }
+        entry.label = label;
+        true
+    }
+
+    fn set_sequential(&mut self, info_hash: &str, sequential: bool) -> bool {
+        let key = info_hash_key(info_hash);
+        if !sequential {
+            let Some(entry) = self.torrents.get_mut(&key) else {
+                return false;
+            };
+            if !entry.sequential {
+                return false;
+            }
+            entry.sequential = false;
+            if entry.label.is_empty() {
+                self.torrents.remove(&key);
+            }
+            return true;
+        }
+        let entry = self.torrents.entry(key).or_default();
+        if entry.sequential {
+            return false;
+        }
+        entry.sequential = true;
+        true
+    }
+
+    fn remove(&mut self, info_hash: &str) -> bool {
+        self.torrents.remove(&info_hash_key(info_hash)).is_some()
+    }
 }
 
 /// Saved upload total for one torrent, keyed by its lower-case info hash.
@@ -645,6 +752,7 @@ fn torrent_to_ui(v: TorrentView) -> TorrentUi {
         error: v.error,
         added_unix: v.added_unix,
         sequential: v.sequential,
+        label: String::new(),
     }
 }
 
@@ -972,6 +1080,8 @@ pub struct Backend {
     trackers_path: PathBuf,
     file_priorities_path: PathBuf,
     file_priorities: FilePriorityStore,
+    torrent_options_path: PathBuf,
+    torrent_options: TorrentOptionsStore,
     torrent_stats_path: PathBuf,
     torrent_stats: TorrentStatsStore,
     torrent_stats_dirty: bool,
@@ -989,6 +1099,12 @@ pub struct Backend {
     /// Info hashes of cancelled adds that must be removed from the next
     /// restored engine session (the engine was stopped when cancel arrived).
     cancel_hashes: Vec<String>,
+
+    /// Completion actions: last known finished state per lower-case info hash,
+    /// torrents with a move/extract job in flight, and first-snapshot guard.
+    completion_prev: HashMap<String, bool>,
+    completion_pending: HashSet<String>,
+    completion_initialized: bool,
 
     torrent: TorrentManager,
     manager_gen: u64,
@@ -1087,6 +1203,8 @@ impl Backend {
             .unwrap_or_else(TrackerManager::new);
         let file_priorities_path = trackers_path.with_file_name("file-priorities.json");
         let file_priorities = FilePriorityStore::load(&file_priorities_path);
+        let torrent_options_path = trackers_path.with_file_name("torrent-options.json");
+        let torrent_options = TorrentOptionsStore::load(&torrent_options_path);
         let torrent_stats_path = trackers_path.with_file_name("torrent-stats.json");
         let torrent_stats = TorrentStatsStore::load(&torrent_stats_path);
 
@@ -1161,6 +1279,8 @@ impl Backend {
             trackers_path,
             file_priorities_path,
             file_priorities,
+            torrent_options_path,
+            torrent_options,
             torrent_stats_path,
             torrent_stats,
             torrent_stats_dirty: false,
@@ -1173,6 +1293,9 @@ impl Backend {
             add_aborts: HashMap::new(),
             recent_adds: HashMap::new(),
             cancel_hashes: Vec::new(),
+            completion_prev: HashMap::new(),
+            completion_pending: HashSet::new(),
+            completion_initialized: false,
             torrent,
             manager_gen: 1,
             library: Vec::new(),
@@ -1444,6 +1567,27 @@ impl Backend {
         }
     }
 
+    fn persist_torrent_options(&mut self) {
+        match self.torrent_options.to_json() {
+            Ok(bytes) => self.persistence.write(
+                self.torrent_options_path.clone(),
+                "torrent options",
+                bytes,
+            ),
+            Err(err) => {
+                crate::log::write(
+                    "error",
+                    "persistence",
+                    &format!("Could not encode torrent options: {err}"),
+                );
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("Could not save torrent labels: {err}"),
+                );
+            }
+        }
+    }
+
     fn persist_torrent_stats(&mut self) {
         self.torrent_stats_dirty = false;
         self.last_torrent_stats_save = Some(Instant::now());
@@ -1562,6 +1706,255 @@ impl Backend {
         if changed {
             self.refresh_engine_view_full().await;
         }
+    }
+
+    /// Restore saved sequential download choices after the engine starts.
+    async fn apply_saved_torrent_options(&mut self) {
+        if !self.torrent.is_running() {
+            return;
+        }
+        let targets: Vec<(usize, String)> = self
+            .library
+            .iter()
+            .filter(|t| {
+                self.torrent_options
+                    .get(&t.info_hash)
+                    .is_some_and(|entry| entry.sequential)
+            })
+            .map(|t| (t.id, t.info_hash.clone()))
+            .collect();
+        let mut changed = false;
+        for (id, info_hash) in targets {
+            match self.torrent.set_sequential(id, true) {
+                Ok(()) => changed = true,
+                Err(err) => self.notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Could not restore sequential download for {}: {err}",
+                        truncate_chars(&info_hash, 12)
+                    ),
+                ),
+            }
+        }
+        if changed {
+            self.refresh_engine_view_full().await;
+        }
+    }
+
+    async fn set_sequential_many(&mut self, ids: &[usize], enabled: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let hashes: Vec<(usize, String)> = ids
+            .iter()
+            .filter_map(|id| {
+                self.library
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .or_else(|| self.engine_snapshot.torrents.iter().find(|t| t.id == *id))
+                    .map(|t| (*id, t.info_hash.clone()))
+            })
+            .collect();
+        let mut changed = false;
+        let mut first_error: Option<String> = None;
+        for (id, hash) in hashes {
+            changed |= self.torrent_options.set_sequential(&hash, enabled);
+            if self.torrent.is_running() {
+                if let Err(err) = self.torrent.set_sequential(id, enabled) {
+                    first_error.get_or_insert_with(|| err.to_string());
+                }
+            }
+        }
+        if changed {
+            self.persist_torrent_options();
+        }
+        if self.torrent.is_running() {
+            self.refresh_engine_view_full().await;
+        }
+        if let Some(err) = first_error {
+            self.notice(
+                NoticeLevel::Error,
+                format!("Could not change sequential download: {err}"),
+            );
+        }
+        self.publish_model();
+    }
+
+    fn set_labels(&mut self, ids: &[usize], label: &str) {
+        if ids.is_empty() {
+            return;
+        }
+        let label = normalize_label(label);
+        let hashes: Vec<String> = ids
+            .iter()
+            .filter_map(|id| {
+                self.library
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .or_else(|| self.engine_snapshot.torrents.iter().find(|t| t.id == *id))
+                    .map(|t| t.info_hash.clone())
+            })
+            .collect();
+        let mut changed = false;
+        for hash in hashes {
+            changed |= self.torrent_options.set_label(&hash, label.clone());
+        }
+        if changed {
+            self.persist_torrent_options();
+            self.publish_model();
+        }
+    }
+
+    async fn maybe_schedule_completions(&mut self) {
+        if !self.torrent.is_running() {
+            self.completion_initialized = false;
+            self.completion_prev.clear();
+            return;
+        }
+        if !(self.settings.move_completed_enabled || self.settings.extract_completed_enabled) {
+            self.completion_prev.clear();
+            return;
+        }
+        let mut live: HashSet<String> = HashSet::new();
+        let mut jobs: Vec<(usize, String, String, String, Vec<String>)> = Vec::new();
+        for t in &self.engine_snapshot.torrents {
+            let key = info_hash_key(&t.info_hash);
+            live.insert(key.clone());
+            let complete = matches!(t.state, TorrentState::Completed | TorrentState::Seeding)
+                || t.progress >= 0.9999;
+            let previous = self.completion_prev.insert(key.clone(), complete);
+            if !self.completion_initialized || previous.is_none() {
+                // First snapshot records existing finished torrents so a restart
+                // does not move or extract old downloads again.
+                continue;
+            }
+            if complete && previous == Some(false) && !self.completion_pending.contains(&key) {
+                jobs.push((
+                    t.id,
+                    key,
+                    t.name.clone(),
+                    t.save_path.clone(),
+                    t.files.iter().map(|f| f.name.clone()).collect(),
+                ));
+            }
+        }
+        self.completion_initialized = true;
+        self.completion_prev.retain(|key, _| live.contains(key));
+        for (id, key, name, save_path, file_names) in jobs {
+            self.completion_pending.insert(key.clone());
+            let move_to = self
+                .settings
+                .move_completed_enabled
+                .then(|| self.settings.move_completed_dir.clone());
+            if move_to.is_some() {
+                if let Err(err) = self.torrent.pause(id).await {
+                    self.notice(
+                        NoticeLevel::Warning,
+                        format!("Could not pause {name} before moving it: {err}"),
+                    );
+                    self.completion_pending.remove(&key);
+                    continue;
+                }
+            }
+            let extract = self.settings.extract_completed_enabled;
+            let tx = self.input_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let report = crate::completion::run_completion(
+                    Path::new(&save_path),
+                    &file_names,
+                    &name,
+                    move_to.as_deref(),
+                    extract,
+                );
+                let _ = tx.send(Input::Internal(InternalEvent::CompletionActionsDone {
+                    info_hash: key,
+                    name,
+                    report,
+                }));
+            });
+        }
+    }
+
+    async fn handle_completion_actions_done(
+        &mut self,
+        info_hash: &str,
+        name: &str,
+        mut report: crate::completion::CompletionReport,
+    ) {
+        let key = info_hash_key(info_hash);
+        self.completion_pending.remove(&key);
+        let moved = report.moved_to.is_some();
+        let mut removed = false;
+        if moved {
+            if self.torrent.is_running() {
+                if let Some(id) = self.torrent.info_hash_to_id(info_hash) {
+                    match self.torrent.remove(id, false).await {
+                        Ok(()) => {
+                            self.library.retain(|t| t.id != id);
+                            removed = true;
+                        }
+                        Err(err) => report.errors.push(format!(
+                            "Files were moved, but the torrent could not be removed: {err}"
+                        )),
+                    }
+                } else {
+                    removed = true;
+                }
+            } else {
+                // The engine stopped while the blocking job ran. Drop the held
+                // entry and queue its hash so the next restored session removes
+                // the torrent instead of pointing at files that moved away.
+                self.library
+                    .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                if !self
+                    .cancel_hashes
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(info_hash))
+                {
+                    self.cancel_hashes.push(info_hash.to_owned());
+                }
+                removed = true;
+            }
+            if removed {
+                let options_changed = self.torrent_options.remove(info_hash);
+                let priorities_changed = self.file_priorities.remove(info_hash);
+                let stats_changed = self.torrent_stats.remove(info_hash);
+                self.uploaded_seen.remove(&key);
+                if priorities_changed {
+                    self.persist_file_priorities();
+                }
+                if stats_changed {
+                    self.persist_torrent_stats();
+                }
+                if options_changed {
+                    self.persist_torrent_options();
+                }
+                if self.torrent.is_running() {
+                    self.refresh_engine_view().await;
+                }
+            }
+        } else if self.torrent.is_running() {
+            // A failed move paused the torrent first. Resume it so a bad
+            // destination never leaves the torrent stuck in a paused state.
+            if let Some(id) = self.torrent.info_hash_to_id(info_hash) {
+                if self.torrent.resume(id).await.is_ok() {
+                    self.refresh_engine_view().await;
+                }
+            }
+        }
+        if !report.errors.is_empty() {
+            let detail = report.errors.first().cloned().unwrap_or_default();
+            self.notice(NoticeLevel::Warning, format!("{name}: {detail}"));
+        } else {
+            let summary = report.summary();
+            if !summary.is_empty() {
+                self.notice(
+                    NoticeLevel::Success,
+                    format!("{name}: {summary}"),
+                );
+            }
+        }
+        self.publish_model();
     }
 
     async fn set_file_priority(&mut self, id: usize, file_index: usize, priority: FilePriorityUi) {
@@ -1742,6 +2135,7 @@ impl Backend {
                 self.refresh_engine_view_full().await;
                 self.apply_cancel_hashes().await;
                 self.apply_saved_file_priorities().await;
+                self.apply_saved_torrent_options().await;
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -1925,6 +2319,7 @@ impl Backend {
 
     async fn on_tick(&mut self) {
         self.refresh_engine_view().await;
+        self.maybe_schedule_completions().await;
 
         if self.last_history_push.elapsed() >= Duration::from_millis(500) {
             let (down_bps, up_bps) = self.session_rates();
@@ -2229,6 +2624,7 @@ impl Backend {
         let mut first_error = None;
         let mut priorities_changed = false;
         let mut stats_changed = false;
+        let mut options_changed = false;
         for &id in ids {
             match self.torrent.remove(id, delete_files).await {
                 Ok(()) => {
@@ -2236,6 +2632,7 @@ impl Backend {
                     if let Some(hash) = hashes.get(&id) {
                         priorities_changed |= self.file_priorities.remove(hash);
                         stats_changed |= self.torrent_stats.remove(hash);
+                        options_changed |= self.torrent_options.remove(hash);
                         self.uploaded_seen.remove(&info_hash_key(hash));
                     }
                     removed += 1;
@@ -2252,6 +2649,9 @@ impl Backend {
         }
         if stats_changed {
             self.persist_torrent_stats();
+        }
+        if options_changed {
+            self.persist_torrent_options();
         }
         if let Some(err) = first_error {
             let failed = ids.len().saturating_sub(removed);
@@ -2478,6 +2878,44 @@ impl Backend {
                 priority,
             } => {
                 self.set_file_priority(id, file_index, priority).await;
+            }
+            UiAction::SetLabel { ids, label } => {
+                self.set_labels(&ids, &label);
+            }
+            UiAction::SetSequential { ids, enabled } => {
+                self.set_sequential_many(&ids, enabled).await;
+            }
+            UiAction::OpenLogsFolder => {
+                let dir = crate::log::logs_dir();
+                let result = fs::create_dir_all(&dir)
+                    .map_err(|e| format!("Could not open logs folder: {e}"))
+                    .and_then(|_| {
+                        platform::open_in_explorer(&dir)
+                            .map_err(|e| format!("Could not open logs folder: {e}"))
+                    });
+                if let Err(err) = result {
+                    self.notice(NoticeLevel::Error, err);
+                }
+            }
+            UiAction::ClearLogs => match crate::log::clear() {
+                Ok(removed) => self.notice(
+                    NoticeLevel::Success,
+                    if removed == 1 {
+                        "Cleared 1 log file.".to_string()
+                    } else {
+                        format!("Cleared {removed} log files.")
+                    },
+                ),
+                Err(err) => self.notice(
+                    NoticeLevel::Error,
+                    format!("Could not clear logs: {err}"),
+                ),
+            },
+            UiAction::ClearHistory => {
+                self.history.clear();
+                self.last_history_push = Instant::now();
+                self.notice(NoticeLevel::Info, "Speed history cleared.");
+                self.publish_model();
             }
             UiAction::PauseAll => {
                 if !self.torrent.is_running() {
@@ -3422,6 +3860,9 @@ impl Backend {
         if self.torrent_stats.remove(info_hash) {
             self.persist_torrent_stats();
         }
+        if self.torrent_options.remove(info_hash) {
+            self.persist_torrent_options();
+        }
         self.uploaded_seen.remove(&info_hash_key(info_hash));
         if self.torrent.is_running() {
             if let Some(id) = self.torrent.info_hash_to_id(info_hash) {
@@ -4140,6 +4581,7 @@ impl Backend {
         }
         let mut removed = 0usize;
         let mut stats_changed = false;
+        let mut options_changed = false;
         for id in finished {
             let hash = self
                 .engine_snapshot
@@ -4151,6 +4593,7 @@ impl Backend {
                 self.library.retain(|t| t.id != id);
                 if let Some(hash) = hash {
                     stats_changed |= self.torrent_stats.remove(&hash);
+                    options_changed |= self.torrent_options.remove(&hash);
                     self.uploaded_seen.remove(&info_hash_key(&hash));
                 }
                 removed += 1;
@@ -4158,6 +4601,9 @@ impl Backend {
         }
         if stats_changed {
             self.persist_torrent_stats();
+        }
+        if options_changed {
+            self.persist_torrent_options();
         }
         if removed > 0 {
             self.notice(
@@ -4285,6 +4731,14 @@ impl Backend {
                     format!("Could not save {label}: {message}"),
                 );
                 self.publish_model();
+            }
+            InternalEvent::CompletionActionsDone {
+                info_hash,
+                name,
+                report,
+            } => {
+                self.handle_completion_actions_done(&info_hash, &name, report)
+                    .await;
             }
             InternalEvent::AddDone {
                 pending_id,
@@ -4458,6 +4912,9 @@ impl Backend {
             self.library.iter().cloned().map(held_view).collect()
         };
         apply_saved_upload_totals(&mut torrents, &self.torrent_stats);
+        for t in &mut torrents {
+            t.label = self.torrent_options.label(&t.info_hash).to_string();
+        }
 
         let (down_bps, up_bps) = self.session_rates();
         let (session_dl, session_ul) = if running {
@@ -5320,6 +5777,82 @@ mod tests {
 
     const TEST_MAGNET: &str = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_move_with_extract_error_still_removes_moved_torrent() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        manager.stop().await;
+        let mut backend = test_backend(root.path(), manager);
+        backend
+            .torrent_options
+            .set_label("def456", "Archive".to_string());
+        let mut view = sample_view(TorrentState::Seeding, 1.0);
+        view.info_hash = "def456".to_string();
+        backend.library.push(view);
+        let report = crate::completion::CompletionReport {
+            moved_to: Some(root.path().join("completed")),
+            moved_entries: vec!["data.tar.gz".to_string()],
+            errors: vec!["Cannot extract 'data.tar.gz': bad archive".to_string()],
+            ..Default::default()
+        };
+        backend
+            .handle_completion_actions_done("def456", "Archive", report)
+            .await;
+        assert!(backend.library.is_empty());
+        assert!(backend.cancel_hashes.iter().any(|h| h == "def456"));
+        assert!(backend.torrent_options.get("def456").is_none());
+        assert!(backend.notices.iter().any(|(n, _)| {
+            n.message.contains("Archive") && n.message.contains("Cannot extract")
+        }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_move_while_engine_stopped_queues_removal_for_next_start() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = test_manager(root.path()).await;
+        manager.stop().await;
+        let mut backend = test_backend(root.path(), manager);
+        backend
+            .torrent_options
+            .set_label("abc123", "Linux".to_string());
+        let mut view = sample_view(TorrentState::Seeding, 1.0);
+        view.info_hash = "abc123".to_string();
+        backend.library.push(view);
+        let report = crate::completion::CompletionReport {
+            moved_to: Some(root.path().join("completed")),
+            moved_entries: vec!["data".to_string()],
+            ..Default::default()
+        };
+        backend
+            .handle_completion_actions_done("abc123", "Linux ISO", report)
+            .await;
+        assert!(backend.library.is_empty());
+        assert!(backend.cancel_hashes.iter().any(|h| h == "abc123"));
+        assert!(backend.torrent_options.get("abc123").is_none());
+        assert!(backend
+            .notices
+            .iter()
+            .any(|(n, _)| n.message.contains("Linux ISO")));
+    }
+
+    #[test]
+    fn torrent_options_store_keeps_labels_and_sequential_and_prunes_empty_entries() {
+        let mut store = TorrentOptionsStore::default();
+        let hash = "ABCDEF0123456789";
+        assert!(store.set_label(hash, "Linux".to_string()));
+        assert!(!store.set_label("abcdef0123456789", "Linux".to_string()));
+        assert_eq!(store.label("abcdef0123456789"), "Linux");
+        assert!(store.set_sequential(hash, true));
+        assert!(store.get(hash).is_some_and(|entry| entry.sequential));
+        assert!(store.set_label(hash, String::new()));
+        assert!(store.get(hash).is_some_and(|entry| entry.sequential && entry.label.is_empty()));
+        assert!(store.set_sequential(hash, false));
+        assert!(store.get(hash).is_none());
+        let json = String::from_utf8(store.to_json().unwrap()).unwrap();
+        let reloaded: TorrentOptionsStore = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.get(hash).is_none());
+    }
+
     fn minimal_torrent(name: &str) -> Vec<u8> {
         format!(
             "d4:infod6:lengthi4e4:name{}:{}12:piece lengthi16384e6:pieces20:{}ee",
@@ -5364,6 +5897,8 @@ mod tests {
             trackers_path: root.join("trackers.json"),
             file_priorities_path: root.join("file-priorities.json"),
             file_priorities: FilePriorityStore::load(&root.join("file-priorities.json")),
+            torrent_options_path: root.join("torrent-options.json"),
+            torrent_options: TorrentOptionsStore::load(&root.join("torrent-options.json")),
             torrent_stats_path: root.join("torrent-stats.json"),
             torrent_stats: TorrentStatsStore::load(&root.join("torrent-stats.json")),
             torrent_stats_dirty: false,
@@ -5376,6 +5911,9 @@ mod tests {
             add_aborts: HashMap::new(),
             recent_adds: HashMap::new(),
             cancel_hashes: Vec::new(),
+            completion_prev: HashMap::new(),
+            completion_pending: HashSet::new(),
+            completion_initialized: false,
             torrent: manager,
             manager_gen: 1,
             library: Vec::new(),

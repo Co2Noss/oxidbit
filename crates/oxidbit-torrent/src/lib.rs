@@ -85,6 +85,9 @@ pub struct TorrentConfig {
     /// Optional SOCKS5 proxy URL (`socks5://[user:pass@]host:port`) for peer
     /// connections. `None` connects directly.
     pub proxy_url: Option<String>,
+    /// Enable peer exchange (PEX, BEP 11). When false the engine sends no PEX
+    /// messages and ignores incoming PEX messages.
+    pub pex_enabled: bool,
 }
 
 impl Default for TorrentConfig {
@@ -112,6 +115,7 @@ impl Default for TorrentConfig {
             mse_mode: MseMode::Enabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         }
     }
 }
@@ -390,6 +394,7 @@ struct TorrentBase {
     save_path: String,
     error: Option<String>,
     added_unix: u64,
+    sequential: bool,
 }
 
 impl TorrentBase {
@@ -433,7 +438,7 @@ impl TorrentBase {
             pieces,
             error: self.error,
             added_unix: self.added_unix,
-            sequential: false,
+            sequential: self.sequential,
         }
     }
 }
@@ -773,6 +778,7 @@ impl TorrentManager {
         opts.client_name_and_version = Some(format!("OxidBit/{}", env!("CARGO_PKG_VERSION")));
         opts.peer_id = Some(oxidbit_peer_id());
         opts.mse_mode = config.mse_mode;
+        opts.disable_pex = !config.pex_enabled;
 
         let session = Session::new_with_opts(config.download_dir.clone(), opts)
             .await
@@ -1302,6 +1308,7 @@ impl TorrentManager {
             save_path,
             error,
             added_unix,
+            sequential: handle.sequential(),
         }
     }
 
@@ -1323,6 +1330,17 @@ impl TorrentManager {
         let session = self.session().ok_or(TorrentError::NotRunning)?;
         let handle = self.handle(&session, id)?;
         Ok(handle.reannounce_trackers(tracker))
+    }
+
+    /// Turn sequential download on or off for one torrent. Pieces of each
+    /// selected file are then requested from the start of the file to the end,
+    /// in file-priority order. Takes effect on the next piece request and
+    /// survives pause/resume.
+    pub fn set_sequential(&self, id: usize, sequential: bool) -> Result<(), TorrentError> {
+        let session = self.session().ok_or(TorrentError::NotRunning)?;
+        let handle = self.handle(&session, id)?;
+        handle.set_sequential(sequential);
+        Ok(())
     }
 
     /// Set the download priority of one file of a torrent.
@@ -2202,6 +2220,7 @@ mod tests {
             mse_mode: MseMode::Enabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         manager.start().await.unwrap();
         let added = manager
@@ -2419,6 +2438,7 @@ mod tests {
             mse_mode: MseMode::Enabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         };
         let manager = TorrentManager::new(config);
         manager
@@ -2520,6 +2540,7 @@ mod tests {
             mse_mode: MseMode::Enabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         };
         let manager = TorrentManager::new(config);
         assert!(!manager.is_running());
@@ -3274,6 +3295,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         seeder.start().await.unwrap();
         let seeded = seeder
@@ -3312,6 +3334,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         leecher.start().await.unwrap();
         let leecher_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), leech_port);
@@ -3362,6 +3385,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         observer.start().await.unwrap();
         let observer_session = observer.session().unwrap();
@@ -3459,6 +3483,7 @@ mod tests {
             mse_mode: seeder_mode,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         seeder.start().await.unwrap();
         let seeded = seeder
@@ -3504,6 +3529,7 @@ mod tests {
             mse_mode: leecher_mode,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         leecher.start().await.unwrap();
         let session = leecher.session().unwrap();
@@ -3752,6 +3778,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         manager.start().await.unwrap();
         let added = manager
@@ -3903,6 +3930,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         manager.start().await.unwrap();
         manager
@@ -4559,6 +4587,7 @@ mod tests {
                 mse_mode: MseMode::Disabled,
                 bind_interface: None,
                 proxy_url: None,
+                pex_enabled: true,
             })
         };
 
@@ -4839,6 +4868,7 @@ mod tests {
                 mse_mode: MseMode::Disabled,
                 bind_interface: None,
                 proxy_url: None,
+                pex_enabled: true,
             })
         };
 
@@ -5062,6 +5092,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         manager.start().await.unwrap();
         let added = manager
@@ -5188,6 +5219,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         seeder.start().await.unwrap();
         let seeded = seeder
@@ -5232,6 +5264,7 @@ mod tests {
             mse_mode: MseMode::Disabled,
             bind_interface: None,
             proxy_url: None,
+            pex_enabled: true,
         });
         leecher.start().await.unwrap();
         let session = leecher.session().unwrap();

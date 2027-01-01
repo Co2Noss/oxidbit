@@ -439,7 +439,14 @@ fn torrent(
         pieces,
         error: None,
         added_unix: now.saturating_sub(added_secs_ago),
-        sequential: false,
+        sequential: id == 7,
+        label: if id == 7 {
+            "Work".into()
+        } else if id % 4 == 0 {
+            "Archive".into()
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -1074,6 +1081,11 @@ fn demo_model() -> UiModel {
         show_external_ip: true,
         show_health_column: false,
         notify_on_completion: true,
+        pex_enabled: true,
+        move_completed_enabled: false,
+        move_completed_dir: "D:\\Completed".into(),
+        extract_completed_enabled: true,
+        language: LanguageUi::English,
         ..SettingsUi::default()
     };
 
